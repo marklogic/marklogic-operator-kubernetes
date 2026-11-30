@@ -407,6 +407,26 @@ func writeMountedCandidate(t *testing.T, data map[string]string) string {
 	return dir
 }
 
+func updateMountedCandidate(t *testing.T, dir string, data map[string]string) {
+	t.Helper()
+	revision := filepath.Join(dir, "..rev2")
+	if err := os.Mkdir(revision, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range data {
+		if err := os.WriteFile(filepath.Join(revision, name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := filepath.Join(dir, "..data.next")
+	if err := os.Symlink("..rev2", next); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, filepath.Join(dir, "..data")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestFetchCandidateReadsTheAPIAndVerifiesIt(t *testing.T) {
 	now := time.Now()
 	server := newCandidateServer(t, candidateData("commit", "7-abc-1", "global\n"))
@@ -524,6 +544,25 @@ func TestCandidateSourceFallsBackToTheMountedCopyAndRecovers(t *testing.T) {
 	now = now.Add(candidateFallbackRetry)
 	if c, err := source.get(context.Background()); err != nil || c.phase != "commit" {
 		t.Fatalf("the API must be used again once it works: %+v %v", c, err)
+	}
+}
+
+func TestCandidateSourceRefreshesMountedCopyWhileAPIIsForbidden(t *testing.T) {
+	now := time.Now()
+	server := newCandidateServer(t, candidateData("commit", "5-x-1", "global\n"))
+	server.status = http.StatusForbidden
+	mounted := writeMountedCandidate(t, candidateData("prepare", "5-x-1", "global\n"))
+	source := newSource(t, server, mounted, &now)
+
+	if c, err := source.get(context.Background()); err != nil || c.phase != "prepare" {
+		t.Fatalf("the initial mounted candidate was not read: %+v %v", c, err)
+	}
+
+	updateMountedCandidate(t, mounted, candidateData("commit", "5-x-1", "global\n"))
+	now = now.Add(candidateFallbackRetry)
+	c, err := source.get(context.Background())
+	if err != nil || c.phase != "commit" {
+		t.Fatalf("the updated mounted phase was not read while API access remained forbidden: %+v %v", c, err)
 	}
 }
 

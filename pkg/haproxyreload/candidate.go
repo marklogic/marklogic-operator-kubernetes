@@ -117,10 +117,11 @@ type candidateSource struct {
 	dir       string
 	now       func() time.Time
 
-	cached     candidate
-	haveCached bool
-	nextFetch  time.Time
-	lastAPIErr string
+	cached       candidate
+	haveCached   bool
+	haveAPICache bool
+	nextFetch    time.Time
+	lastAPIErr   string
 }
 
 func (s *candidateSource) get(ctx context.Context) (candidate, error) {
@@ -132,6 +133,7 @@ func (s *candidateSource) get(ctx context.Context) (candidate, error) {
 	if err == nil {
 		s.lastAPIErr = ""
 		s.cached, s.haveCached = c, true
+		s.haveAPICache = true
 		s.nextFetch = now.Add(candidatePollActive)
 		if c.phase == "idle" {
 			s.nextFetch = now.Add(candidatePollIdle)
@@ -143,7 +145,7 @@ func (s *candidateSource) get(ctx context.Context) (candidate, error) {
 		s.lastAPIErr = err.Error()
 	}
 	s.nextFetch = now.Add(candidateFallbackRetry)
-	if s.haveCached {
+	if s.haveCached && s.haveAPICache {
 		return s.cached, nil
 	}
 	c, mountErr := readCandidate(s.dir)
