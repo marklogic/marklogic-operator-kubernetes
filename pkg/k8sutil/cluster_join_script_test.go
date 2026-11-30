@@ -10,7 +10,7 @@ import (
 )
 
 func TestClusterJoinScript(t *testing.T) {
-	for _, tool := range []string{"bash"} {
+	for _, tool := range []string{"bash", "python3"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("script integration test requires %s", tool)
 		}
@@ -44,11 +44,13 @@ func TestClusterJoinScript(t *testing.T) {
 		{"truncated-zip", "standalone", true, false, 0, 0, -1},
 		{"corrupt-zip", "standalone", true, false, 0, 0, -1},
 		{"incomplete-host-record", "incomplete", true, false, 0, 0, -1},
-		// The MarkLogic server image has python3 but no unzip.
+		{"mismatched-inner-tag", "mismatched", true, false, 0, 0, 0},
+		{"doctype-local-xml", "doctype", true, false, 0, 0, 0},
+		// The MarkLogic server image has python3 but no unzip or xmllint.
 		{"partial-join-python3", "standalone", false, false, 1, 1, -1},
 		{"truncated-zip-python3", "standalone", true, false, 0, 0, -1},
 		{"corrupt-zip-python3", "standalone", true, false, 0, 0, -1},
-		{"no-zip-validator", "standalone", true, false, 0, 0, -1},
+		{"python3-unavailable", "standalone", true, false, 0, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -57,7 +59,7 @@ func TestClusterJoinScript(t *testing.T) {
 			switch {
 			case strings.HasSuffix(tc.name, "-python3"):
 				zipTools = []string{"python3"}
-			case tc.name == "no-zip-validator":
+			case tc.name == "python3-unavailable":
 				scenario = "partial-join"
 				zipTools = []string{}
 			}
@@ -113,6 +115,14 @@ func TestClusterJoinScript(t *testing.T) {
 			if tc.state == "incomplete" {
 				xml = `<hosts xmlns="http://marklogic.com/xdmp/hosts">` + self +
 					`<host><host-id>100</host-id></host></hosts>`
+			}
+			if tc.state == "mismatched" {
+				xml = realHostsDocument(strings.Replace(self,
+					"<host-mode>normal</host-mode>", "<host-mode>normal</wrong-tag>", 1))
+			}
+			if tc.state == "doctype" {
+				xml = strings.Replace(realHostsDocument(self), "\n<hosts",
+					"\n<!DOCTYPE hosts [<!ENTITY x \"y\">]>\n<hosts", 1)
 			}
 			if err := os.WriteFile(filepath.Join(dir, "hosts.xml"), []byte(xml), 0600); err != nil {
 				t.Fatal(err)
@@ -245,11 +255,11 @@ func realHostRecord(id, name string) string {
 }
 
 // restrictedPath returns a PATH holding only the tools the join script and
-// harness need, plus extra, so tests can simulate an image without unzip.
+// harness need, plus extra, so tests can simulate an image without unzip or python3.
 func restrictedPath(t *testing.T, extra ...string) string {
 	t.Helper()
 	dir := t.TempDir()
-	tools := append([]string{"bash", "cat", "grep", "head", "mktemp", "paste", "rm", "sed",
+	tools := append([]string{"bash", "cat", "cut", "grep", "head", "mktemp", "paste", "rm", "sed",
 		"sleep", "touch", "tr", "wc"}, extra...)
 	for _, tool := range tools {
 		path, err := exec.LookPath(tool)

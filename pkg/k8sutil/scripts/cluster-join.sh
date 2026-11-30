@@ -34,52 +34,63 @@ cluster_join_xml_values() {
     return 0
 }
 
-# Require a complete hosts document and one complete identity record per host.
-cluster_join_hosts_valid() {
-    local file=$1 xml hosts_open hosts_close host_open host_close host_ids host_names record
-    local record_count record_hosts record_ids record_names
+# Parse hosts.xml with a real XML parser and print one "host-id<TAB>host-name"
+# line per host. The document must be well-formed, have a <hosts> root and
+# contain at least one <host>, each with exactly one numeric host-id and one
+# non-empty host-name. The MarkLogic server image ships python3 but not
+# xmllint. Returns 0 valid, 1 missing/malformed, 2 no parser available.
+cluster_join_hosts_records() {
+    local file=$1
     [[ -r "$file" ]] || return 1
-    # MarkLogic writes an XML declaration before the root element; ignore it and comments.
-    xml=$(tr -d '\r\n' < "$file" | sed -E 's/<\?[^>]*\?>//g; s/<!--[^>]*-->//g') || return 1
-    [[ "$xml" =~ ^[[:space:]]*\<([A-Za-z0-9_-]+:)?hosts([[:space:]][^>]*)?\>.*\</([A-Za-z0-9_-]+:)?hosts\>[[:space:]]*$ ]] || return 1
-    hosts_open=$(grep -oE '<([A-Za-z0-9_-]+:)?hosts([[:space:]][^>]*)?>' <<< "$xml" | wc -l | tr -d ' ')
-    hosts_close=$(grep -oE '</([A-Za-z0-9_-]+:)?hosts>' <<< "$xml" | wc -l | tr -d ' ')
-    host_open=$(grep -oE '<([A-Za-z0-9_-]+:)?host([[:space:]][^>]*)?>' <<< "$xml" | wc -l | tr -d ' ')
-    host_close=$(grep -oE '</([A-Za-z0-9_-]+:)?host>' <<< "$xml" | wc -l | tr -d ' ')
-    host_ids=$(cluster_join_xml_values host-id "$file" | wc -l | tr -d ' ')
-    host_names=$(cluster_join_xml_values host-name "$file" | wc -l | tr -d ' ')
-    [[ "$hosts_open" == 1 && "$hosts_close" == 1 && "$host_open" -gt 0 \
-        && "$host_open" == "$host_close" && "$host_open" == "$host_ids" \
-        && "$host_open" == "$host_names" ]] || return 1
-    record_count=0
-    while IFS= read -r record; do
-        [[ "$record" == *"</host>"* || "$record" == *":host>"* ]] || continue
-        record_hosts=$(grep -oE '<([A-Za-z0-9_-]+:)?host([[:space:]][^>]*)?>' <<< "$record" | wc -l | tr -d ' ')
-        record_ids=$(grep -oE '<([A-Za-z0-9_-]+:)?host-id>[^<]+</([A-Za-z0-9_-]+:)?host-id>' <<< "$record" | wc -l | tr -d ' ')
-        record_names=$(grep -oE '<([A-Za-z0-9_-]+:)?host-name>[^<]+</([A-Za-z0-9_-]+:)?host-name>' <<< "$record" | wc -l | tr -d ' ')
-        [[ "$record_hosts" == 1 && "$record_ids" == 1 && "$record_names" == 1 ]] || return 1
-        record_count=$((record_count + 1))
-    done <<< "$(printf '%s' "$xml" | sed -E 's#</([A-Za-z0-9_-]+:)?host>#&\n#g')"
-    [[ "$record_count" == "$host_open" ]]
+    command -v python3 >/dev/null 2>&1 || return 2
+    python3 -c 'import re, sys
+import xml.etree.ElementTree as ET
+def name(e):
+    return e.tag.rsplit("}", 1)[-1] if isinstance(e.tag, str) else None
+try:
+    with open(sys.argv[1], "rb") as f:
+        data = f.read()
+    if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+        sys.exit(1)
+    root = ET.fromstring(data)
+except Exception:
+    sys.exit(1)
+hosts = [h for h in root if name(h) == "host"]
+if name(root) != "hosts" or not hosts:
+    sys.exit(1)
+records = []
+for h in hosts:
+    ids = [(c.text or "").strip() for c in h if name(c) == "host-id"]
+    names = [(c.text or "").strip() for c in h if name(c) == "host-name"]
+    if len(ids) != 1 or len(names) != 1 or not re.fullmatch(r"[0-9]+", ids[0]) \
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+", names[0]):
+        sys.exit(1)
+    records.append(ids[0] + "\t" + names[0])
+print("\n".join(records))' "$file" 2>/dev/null || return 1
 }
 
 # Classify only positive local configuration evidence. A failed HTTP request
 # does not imply an unjoined host and must never authorize a rejoin.
 cluster_join_local_state() {
-    local bootstrap_id=$1 hostname=$2 hosts_file=$3 count own target
-    if ! cluster_join_hosts_valid "$hosts_file"; then
-        info "Local membership check: $hosts_file is missing or not a complete hosts document" >&2
+    local bootstrap_id=$1 hostname=$2 hosts_file=$3 records rc count own target
+    records=$(cluster_join_hosts_records "$hosts_file")
+    rc=$?
+    if [[ $rc -eq 2 ]]; then
+        info "Local membership check: no XML parser (python3) is available to validate $hosts_file" >&2
+        return 1
+    elif [[ $rc -ne 0 ]]; then
+        info "Local membership check: $hosts_file is missing or not a well-formed hosts document" >&2
         return 1
     fi
-    count=$(cluster_join_xml_values host-id "$hosts_file" | wc -l | tr -d ' ')
-    own=$(cluster_join_xml_values host-name "$hosts_file" | grep -Fxc -- "$hostname") || true
-    target=$(cluster_join_xml_values host-id "$hosts_file" | grep -Fxc -- "$bootstrap_id") || true
+    count=$(wc -l <<< "$records" | tr -d ' ')
+    own=$(cut -f2 <<< "$records" | grep -Fxc -- "$hostname") || true
+    target=$(cut -f1 <<< "$records" | grep -Fxc -- "$bootstrap_id") || true
     if [[ "$own" == 1 && "$target" == 1 ]]; then
         echo joined
     elif [[ "$count" == 1 && "$own" == 1 && "$target" == 0 ]]; then
         echo standalone
     else
-        info "Local membership check: hosts=$count own-name-matches=$own bootstrap-id-matches=$target expected-name=$hostname local-names=$(cluster_join_xml_values host-name "$hosts_file" | paste -sd, -)" >&2
+        info "Local membership check: hosts=$count own-name-matches=$own bootstrap-id-matches=$target expected-name=$hostname local-names=$(cut -f2 <<< "$records" | paste -sd, -)" >&2
         return 1
     fi
 }
