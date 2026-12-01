@@ -16,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
 	"sigs.k8s.io/e2e-framework/klient/wait"
 	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
@@ -419,7 +420,7 @@ func TestTlsWithMultiNode(t *testing.T) {
 					Replicas: &dnodeSize,
 					GroupConfig: &marklogicv1.GroupConfig{
 						Name:          dnodeName,
-						EnableXdqpSsl: true,
+						EnableXdqpSsl: ptr.To(true),
 					},
 					IsBootstrap: true,
 					Tls: &marklogicv1.Tls{
@@ -433,7 +434,7 @@ func TestTlsWithMultiNode(t *testing.T) {
 					Replicas: &enodeSize,
 					GroupConfig: &marklogicv1.GroupConfig{
 						Name:          enodeName,
-						EnableXdqpSsl: true,
+						EnableXdqpSsl: ptr.To(true),
 					},
 					IsBootstrap: false,
 					Tls: &marklogicv1.Tls{

@@ -87,6 +87,7 @@ type MarklogicGroupSpec struct {
 	AdditionalVolumeClaimTemplates *[]corev1.PersistentVolumeClaim `json:"additionalVolumeClaimTemplates,omitempty"`
 	SecretName                     string                          `json:"secretName,omitempty"`
 	Tls                            *Tls                            `json:"tls,omitempty"`
+	Tolerations                    []corev1.Toleration             `json:"tolerations,omitempty"`
 }
 
 // InternalState defines the observed state of MarklogicGroup
@@ -366,7 +367,7 @@ type GroupConfig struct {
 	Name string `json:"name,omitempty"`
 	// +kubebuilder:default:=true
 	// +optional
-	EnableXdqpSsl bool `json:"enableXdqpSsl"` // no omitempty: omitting false lets the CRD default re-enable SSL
+	EnableXdqpSsl *bool `json:"enableXdqpSsl,omitempty"`
 }
 
 type License struct {

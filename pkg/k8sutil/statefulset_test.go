@@ -4,6 +4,7 @@ package k8sutil
 
 import (
 	"context"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -18,9 +19,36 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
+
+func TestEnvironmentVariablesXdqpSSLDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config *marklogicv1.GroupConfig
+		want   string
+	}{
+		{"no group config", nil, "true"},
+		{"name only", &marklogicv1.GroupConfig{Name: "dnode"}, "true"},
+		{"explicit false", &marklogicv1.GroupConfig{EnableXdqpSsl: ptr.To(false)}, "false"},
+		{"explicit true", &marklogicv1.GroupConfig{EnableXdqpSsl: ptr.To(true)}, "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, env := range getEnvironmentVariables(containerParameters{GroupConfig: tc.config}) {
+				if env.Name == "XDQP_SSL_ENABLED" {
+					if env.Value != tc.want {
+						t.Fatalf("XDQP_SSL_ENABLED = %q, want %q", env.Value, tc.want)
+					}
+					return
+				}
+			}
+			t.Fatal("XDQP_SSL_ENABLED not found")
+		})
+	}
+}
 
 func TestStatefulSetPodTemplateIgnoresVACAdmissionRetryToken(t *testing.T) {
 	reconcile := func(token string) (*appsv1.StatefulSet, *marklogicv1.MarklogicGroup) {
@@ -343,6 +371,9 @@ func TestStatefulSetReadiness(t *testing.T) {
 }
 
 func TestReconcileStatefulsetReadyCondition(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "missing-kubeconfig"))
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
 	for _, test := range []struct {
 		name          string
 		replicas      int32
@@ -370,7 +401,27 @@ func TestReconcileStatefulsetReadyCondition(t *testing.T) {
 					HugePages: &marklogicv1.HugePages{}, LogCollection: &marklogicv1.LogCollection{},
 				},
 			}
-			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(group).Build()
+			pod := func(name, namespace, instance string) *corev1.Pod {
+				return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+					Name: name, Namespace: namespace,
+					Labels: map[string]string{"app.kubernetes.io/name": "marklogic", "app.kubernetes.io/instance": instance},
+				}}
+			}
+			podLists := 0
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(group, pod("matching", "testns", "dnode"), pod("other-group", "testns", "enode"), pod("other-namespace", "otherns", "dnode")).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, underlying client.WithWatch, list client.ObjectList, options ...client.ListOption) error {
+						err := underlying.List(ctx, list, options...)
+						if pods, ok := list.(*corev1.PodList); ok && err == nil {
+							podLists++
+							if len(pods.Items) != 1 || pods.Items[0].Name != "matching" {
+								t.Fatalf("unexpected pods returned for StatefulSet: %v", pods.Items)
+							}
+						}
+						return err
+					},
+				}).Build()
 			operator := &OperatorContext{
 				Ctx: context.Background(), ReqLogger: logr.Discard(), Client: fakeClient, Scheme: scheme, MarklogicGroup: group,
 				Recorder:     record.NewFakeRecorder(10),
@@ -390,6 +441,9 @@ func TestReconcileStatefulsetReadyCondition(t *testing.T) {
 			}
 			if _, err := operator.ReconcileStatefulset(); err != nil {
 				t.Fatal(err)
+			}
+			if podLists != 1 {
+				t.Fatalf("expected one pod listing via the injected client, got %d", podLists)
 			}
 			condition := meta.FindStatusCondition(group.Status.Conditions, "Ready")
 			if condition == nil || condition.Status != test.wantStatus || condition.Reason != test.wantReason {

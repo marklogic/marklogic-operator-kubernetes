@@ -6,27 +6,47 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 )
 
-func TestMarklogicGroupPreservesDisabledXdqpSSLOnWire(t *testing.T) {
-	group := &MarklogicGroup{Spec: MarklogicGroupSpec{
-		GroupConfig: &GroupConfig{Name: "dnode", EnableXdqpSsl: false},
-	}}
-	payload, err := json.Marshal(group)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var wire struct {
-		Spec struct {
-			GroupConfig map[string]json.RawMessage `json:"groupConfig"`
-		} `json:"spec"`
-	}
-	if err := json.Unmarshal(payload, &wire); err != nil {
-		t.Fatal(err)
-	}
-	value, present := wire.Spec.GroupConfig["enableXdqpSsl"]
-	if !present || string(value) != "false" {
-		t.Fatalf("explicit XDQP SSL disable must reach the API server as false, got %s (present=%t); omission re-enables the CRD default", value, present)
+func TestMarklogicGroupXdqpSSLOnWire(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value *bool
+		want  string
+	}{
+		{"unset", nil, ""},
+		{"disabled", ptr.To(false), "false"},
+		{"enabled", ptr.To(true), "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := &MarklogicGroup{Spec: MarklogicGroupSpec{
+				GroupConfig: &GroupConfig{Name: "dnode", EnableXdqpSsl: tc.value},
+			}}
+			payload, err := json.Marshal(group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire struct {
+				Spec struct {
+					GroupConfig map[string]json.RawMessage `json:"groupConfig"`
+				} `json:"spec"`
+			}
+			if err := json.Unmarshal(payload, &wire); err != nil {
+				t.Fatal(err)
+			}
+			value, present := wire.Spec.GroupConfig["enableXdqpSsl"]
+			if present != (tc.want != "") || string(value) != tc.want {
+				t.Fatalf("enableXdqpSsl = %s (present=%t), want %q", value, present, tc.want)
+			}
+			if tc.value != nil {
+				copy := group.DeepCopy()
+				*group.Spec.GroupConfig.EnableXdqpSsl = !*tc.value
+				if *copy.Spec.GroupConfig.EnableXdqpSsl != (tc.want == "true") {
+					t.Fatal("deep copy shares the XDQP SSL pointer")
+				}
+			}
+		})
 	}
 }
 
