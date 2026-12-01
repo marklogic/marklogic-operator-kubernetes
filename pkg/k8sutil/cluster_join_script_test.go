@@ -27,6 +27,7 @@ func TestClusterJoinScript(t *testing.T) {
 	}{
 		{"partial-join", "standalone", false, false, 1, 1, -1},
 		{"joined", "joined", false, false, 0, 0, -1},
+		{"declaration-bearing-local-xml", "joined", false, false, 0, 0, -1},
 		{"bootstrap-unavailable", "joined", true, false, 0, 0, -1},
 		{"download-fails", "standalone", true, false, 0, 0, 2},
 		{"unauthorized", "standalone", true, false, 0, 0, 1},
@@ -95,6 +96,9 @@ func TestClusterJoinScript(t *testing.T) {
 			if tc.state == "incomplete" {
 				xml = `<hosts xmlns="http://marklogic.com/xdmp/hosts">` + self +
 					`<host><host-id>100</host-id></host></hosts>`
+			}
+			if tc.name == "declaration-bearing-local-xml" {
+				xml = `<?xml version="1.0" encoding="UTF-8"?>` + xml
 			}
 			if err := os.WriteFile(filepath.Join(dir, "hosts.xml"), []byte(xml), 0600); err != nil {
 				t.Fatal(err)

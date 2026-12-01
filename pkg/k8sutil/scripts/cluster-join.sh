@@ -40,7 +40,7 @@ cluster_join_hosts_valid() {
     local record_count record_hosts record_ids record_names
     [[ -r "$file" ]] || return 1
     xml=$(tr -d '\r\n' < "$file") || return 1
-    [[ "$xml" =~ ^[[:space:]]*\<([A-Za-z0-9_-]+:)?hosts([[:space:]][^>]*)?\>.*\</([A-Za-z0-9_-]+:)?hosts\>[[:space:]]*$ ]] || return 1
+    [[ "$xml" =~ ^[[:space:]]*(\<\?xml[[:space:]][^?]*\?\>[[:space:]]*)?\<([A-Za-z0-9_-]+:)?hosts([[:space:]][^>]*)?\>.*\</([A-Za-z0-9_-]+:)?hosts\>[[:space:]]*$ ]] || return 1
     hosts_open=$(grep -oE '<([A-Za-z0-9_-]+:)?hosts([[:space:]][^>]*)?>' <<< "$xml" | wc -l | tr -d ' ')
     hosts_close=$(grep -oE '</([A-Za-z0-9_-]+:)?hosts>' <<< "$xml" | wc -l | tr -d ' ')
     host_open=$(grep -oE '<([A-Za-z0-9_-]+:)?host([[:space:]][^>]*)?>' <<< "$xml" | wc -l | tr -d ' ')
