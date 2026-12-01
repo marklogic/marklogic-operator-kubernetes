@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/marklogic/marklogic-operator-kubernetes/internal/testhaproxy"
 )
 
 func testDir(t *testing.T) string {
@@ -33,10 +35,7 @@ func testDir(t *testing.T) string {
 
 func testProxy(t *testing.T) (Reloader, []byte, string, string) {
 	t.Helper()
-	binary, err := exec.LookPath("haproxy")
-	if err != nil {
-		t.Skip("integration test requires the haproxy binary")
-	}
+	binary := testhaproxy.Binary(t)
 	// Keep Unix socket paths below the platform limit, including on macOS.
 	dir, err := os.MkdirTemp("/tmp", "hpr-")
 	if err != nil {
@@ -126,6 +125,20 @@ listen tcp
 			t.Fatal("HAProxy worker did not become ready")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	// A worker is listed while it is still initializing; wait until it serves.
+	for _, addr := range []string{httpAddr, tcpAddr} {
+		for {
+			conn, err := net.DialTimeout("tcp", addr, time.Second)
+			if err == nil {
+				conn.Close()
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("HAProxy did not start listening on %s: %v", addr, err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
 	return r, data, httpAddr, tcpAddr
 }

@@ -803,7 +803,7 @@ func TestHAProxyCommitTimeoutRollsBackAndReportsTheCause(t *testing.T) {
 	}
 }
 
-func TestHAProxyRollbackTimeoutKeepsTransactionOpenAndReportsFailure(t *testing.T) {
+func TestHAProxyRollbackTimeoutClosesTransactionAndReportsFailure(t *testing.T) {
 	h := newReloadHarness(t)
 	hash := h.toCommit(t)
 	h.reportPods(t, hash, map[string]string{"haproxy-1": "failed", "haproxy-2": "applied"})
@@ -817,8 +817,113 @@ func TestHAProxyRollbackTimeoutKeepsTransactionOpenAndReportsFailure(t *testing.
 	if err == nil || !strings.Contains(err.Error(), "restore the previous configuration: haproxy-2") {
 		t.Fatalf("rollback timeout must name the pod still on the candidate: %v", err)
 	}
+	candidate := h.getConfigMap(t, haproxyCandidateConfigMap)
+	if candidate.Data["phase"] != "idle" || candidate.Data["hash"] != oldHash {
+		t.Fatalf("a timed-out rollback must close the transaction on the committed configuration: %#v", candidate.Data)
+	}
+	if got := h.status(t); got == nil || got.Phase != "Failed" {
+		t.Fatalf("closing the transaction must still be reported as Failed: %+v", got)
+	}
+}
+
+// loseReplica replaces a pod with one that is being deleted, as happens when its
+// node is unreachable, and adds a ready replacement.
+func (h *reloadHarness) loseReplica(t *testing.T, lost, replacement string) {
+	t.Helper()
+	pod := &corev1.Pod{}
+	key := types.NamespacedName{Name: lost, Namespace: "test"}
+	if err := h.kube.Get(h.cc.Ctx, key, pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Finalizers = []string{"test/hold"}
+	if err := h.kube.Update(h.cc.Ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.kube.Delete(h.cc.Ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	h.addReadyPod(t, replacement)
+}
+
+func (h *reloadHarness) addReadyPod(t *testing.T, name string) {
+	t.Helper()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test", Labels: getHAProxySelectorLabels(h.cc.MarklogicCluster.Name)},
+		Status:     corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+	}
+	if err := h.kube.Create(h.cc.Ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHAProxyTerminatingPodDoesNotBlockConfigurationChanges(t *testing.T) {
+	h := newReloadHarness(t)
+	h.loseReplica(t, "haproxy-2", "haproxy-3")
+	if _, err := h.run(t); err != nil {
+		t.Fatal(err)
+	}
+	if phase := h.getConfigMap(t, haproxyCandidateConfigMap).Data["phase"]; phase != "prepare" {
+		t.Fatalf("a Terminating pod and its replacement must not hold the change in Pending: phase=%s", phase)
+	}
+	// Only the two live replicas take part: they alone complete the transaction.
+	hash := haproxyreload.Hash([]byte(h.desired["haproxy.cfg"]))
+	h.reportPods(t, hash, map[string]string{"haproxy-1": "prepared", "haproxy-3": "prepared"})
+	if _, err := h.run(t); err != nil {
+		t.Fatal(err)
+	}
+	h.reportPods(t, hash, map[string]string{"haproxy-1": "applied", "haproxy-3": "applied"})
+	if _, err := h.run(t); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(h.getConfigMap(t, "marklogic-haproxy").Data, h.desired) {
+		t.Fatal("the configuration was not committed with the live replicas")
+	}
+}
+
+// A replica that is lost during a commit must not freeze configuration delivery: after
+// the rollback times out, a corrected spec has to reach the healthy replicas.
+func TestHAProxyLostReplicaDuringCommitDoesNotBlockLaterChanges(t *testing.T) {
+	h := newReloadHarness(t)
+	hash := h.toCommit(t)
+	h.reportPods(t, hash, map[string]string{"haproxy-1": "applied"})
+	h.age(t, haproxyPhaseTimeout+time.Minute)
+	if _, err := h.run(t); err != nil {
+		t.Fatal(err)
+	}
 	if phase := h.getConfigMap(t, haproxyCandidateConfigMap).Data["phase"]; phase != "rollback" {
-		t.Fatalf("transaction must stay open while a pod may still hold the candidate: %s", phase)
+		t.Fatalf("expected a rollback, got %s", phase)
+	}
+	h.loseReplica(t, "haproxy-2", "haproxy-3")
+	oldHash := haproxyreload.Hash([]byte(h.active.Data["haproxy.cfg"]))
+	// The replacement acknowledges the rollback too (its sidecar answers any rollback it sees).
+	h.reportPods(t, oldHash, map[string]string{"haproxy-1": "rolledback", "haproxy-3": "rolledback"})
+	if _, err := h.run(t); err == nil || !strings.Contains(err.Error(), "all replicas were restored") {
+		t.Fatalf("the live replicas' rollback must finish without the lost one: %v", err)
+	}
+	if phase := h.getConfigMap(t, haproxyCandidateConfigMap).Data["phase"]; phase != "idle" {
+		t.Fatalf("the rollback of the live replicas must close the transaction, phase=%s", phase)
+	}
+
+	// The corrected spec is a different configuration and must be applied.
+	h.cc.MarklogicCluster.Spec.HAProxy.Timeout.Client = 120
+	h.desired = generateHAProxyConfigMapData(h.cc.Ctx, h.cc.MarklogicCluster)
+	newHash := haproxyreload.Hash([]byte(h.desired["haproxy.cfg"]))
+	if _, err := h.run(t); err != nil {
+		t.Fatal(err)
+	}
+	if phase := h.getConfigMap(t, haproxyCandidateConfigMap).Data["phase"]; phase != "prepare" {
+		t.Fatalf("a corrected spec must start a new transaction, phase=%s", phase)
+	}
+	h.reportPods(t, newHash, map[string]string{"haproxy-1": "prepared", "haproxy-3": "prepared"})
+	if _, err := h.run(t); err != nil {
+		t.Fatal(err)
+	}
+	h.reportPods(t, newHash, map[string]string{"haproxy-1": "applied", "haproxy-3": "applied"})
+	if _, err := h.run(t); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(h.getConfigMap(t, "marklogic-haproxy").Data, h.desired) {
+		t.Fatal("the corrected configuration did not reach the healthy replicas")
 	}
 }
 

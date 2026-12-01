@@ -12,6 +12,7 @@ import (
 
 	"github.com/GehirnInc/crypt"
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
+	"github.com/marklogic/marklogic-operator-kubernetes/internal/testhaproxy"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -182,10 +183,7 @@ func TestHardStopAfterBoundsDrainingWithoutCuttingLongRequests(t *testing.T) {
 }
 
 func TestGeneratedConfigurationPassesRealHAProxyValidation(t *testing.T) {
-	binary, err := exec.LookPath("haproxy")
-	if err != nil {
-		t.Skip("requires the haproxy binary")
-	}
+	binary := testhaproxy.Binary(t)
 	for name, cr := range map[string]*marklogicv1.MarklogicCluster{
 		"default":              newReloadHarness(t).cc.MarklogicCluster.DeepCopy(),
 		"stats auth enabled":   clusterWithStatsAuth(t, "admin", "p@ss w0rd$x'\""),

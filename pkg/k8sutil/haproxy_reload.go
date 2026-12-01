@@ -415,7 +415,7 @@ func (cc *ClusterContext) rotateHAProxyCertificate(desired, live *appsv1.Deploym
 		client.MatchingLabels(getHAProxySelectorLabels(cc.MarklogicCluster.Name))); err != nil {
 		return cc.failHAProxyReload(err, hash), true
 	}
-	if !everyPodMounts(pods.Items, staged) {
+	if !everyPodMounts(haproxyParticipants(pods.Items), staged) {
 		if err := cc.setHAProxyReloadStatus("Pending", hash, "Waiting for HAProxy certificate staging rollout"); err != nil {
 			return result.Error(err), true
 		}
@@ -699,8 +699,22 @@ func (cc *ClusterContext) loadReloadRun(configmap *corev1.ConfigMap, desired map
 		client.MatchingLabels(getHAProxySelectorLabels(cc.MarklogicCluster.Name))); err != nil {
 		return nil, r.fail(err)
 	}
-	r.pods = pods.Items
+	r.pods = haproxyParticipants(pods.Items)
 	return r, nil
+}
+
+// haproxyParticipants drops pods that are being deleted. A pod stuck in Terminating (for
+// example on an unreachable node) can never acknowledge a transaction, and its
+// replacement starts from the committed ConfigMap, so waiting for it would only freeze
+// every later configuration change.
+func haproxyParticipants(pods []corev1.Pod) []corev1.Pod {
+	active := make([]corev1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if pod.DeletionTimestamp == nil {
+			active = append(active, pod)
+		}
+	}
+	return active
 }
 
 // enforceDeadline bounds every non-idle phase: a wedged or unreachable sidecar never
@@ -1231,9 +1245,15 @@ func (cc *ClusterContext) expireHAProxyPhase(candidate, configmap *corev1.Config
 		}
 		return result.RequeueSoon(2), true
 	default:
-		// Replicas may still hold the candidate, so the transaction cannot be closed.
+		// Keeping the transaction open protects nothing: a replica that is still on the
+		// candidate converges to the committed configuration from the idle candidate, and a
+		// replacement pod starts from the committed ConfigMap. Closing it lets a corrected
+		// spec proceed instead of waiting for someone to delete the lost pod.
+		if err := cc.idleHAProxyCandidate(candidate, configmap.Data["haproxy.cfg"]); err != nil {
+			return cc.failHAProxyReload(fmt.Errorf("closing timed-out HAProxy rollback: %w", err), hash), true
+		}
 		return cc.failHAProxyReload(fmt.Errorf("timed out after %s waiting for HAProxy pods to restore the previous configuration: %s; "+
-			"the sidecar keeps retrying", haproxyPhaseTimeout, pending), hash), true
+			"the transaction was closed and those pods return to the committed configuration when they recover", haproxyPhaseTimeout, pending), hash), true
 	}
 }
 

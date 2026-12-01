@@ -258,6 +258,7 @@ void runTests() {
         mkdir -p test/test_results
         rm -f test/test_results/unit-tests.xml
         make test ${goTestOverride('test/test_results/unit-tests.xml')}
+        make test-haproxy-integration
     """
 }
 

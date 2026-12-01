@@ -192,6 +192,37 @@ func TestHAProxyTLSRotationStagesBothSecretsUntilCommit(t *testing.T) {
 	}
 }
 
+// A pod stuck in Terminating never mounts the staged volume, and must not hold the rotation.
+func TestHAProxyTLSRotationIgnoresTerminatingPods(t *testing.T) {
+	h := newReloadHarness(t)
+	h.useTLS(t, "old-tls", "old.pem")
+	if _, err := h.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	h.rotateTLS(t, "new-tls", "new.pem")
+	if _, err := h.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	staged := certificateVolume(t, h.deployment(t))
+	h.loseReplica(t, "haproxy-2", "haproxy-3")
+	for _, name := range []string{"haproxy-1", "haproxy-3"} {
+		pod := &corev1.Pod{}
+		if err := h.cc.Client.Get(h.cc.Ctx, types.NamespacedName{Name: name, Namespace: "test"}, pod); err != nil {
+			t.Fatal(err)
+		}
+		pod.Spec.Volumes = []corev1.Volume{staged}
+		if err := h.cc.Client.Update(h.cc.Ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := h.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if phase := h.getConfigMap(t, haproxyCandidateConfigMap).Data["phase"]; phase != "prepare" {
+		t.Fatalf("the rotation waited for a pod that is being deleted: phase=%s", phase)
+	}
+}
+
 func TestHAProxyTLSConfigChangeIgnoresDefaultedVolumeMode(t *testing.T) {
 	h := newReloadHarness(t)
 	h.useTLS(t, "tls", "certificate.pem")
