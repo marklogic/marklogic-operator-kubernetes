@@ -190,11 +190,15 @@ func (oc *OperatorContext) ReconcileStatefulset() (reconcile.Result, error) {
 	logger.Info("Operator Status:", "Stage", cr.Status.Stage)
 	if cr.Status.Stage == "STS_CREATED" {
 		logger.Info("MarkLogic statefulSet created successfully, waiting for pods to be ready")
-		pods, err := GetPodsForStatefulSet(oc.Ctx, cr.Namespace, cr.Spec.Name)
+		pods := &corev1.PodList{}
+		err := oc.Client.List(oc.Ctx, pods, client.InNamespace(cr.Namespace), client.MatchingLabels{
+			"app.kubernetes.io/name":     "marklogic",
+			"app.kubernetes.io/instance": cr.Spec.Name,
+		})
 		if err != nil {
 			logger.Error(err, "Error getting pods for statefulset")
 		}
-		logger.Info("Pods in statefulSet: ", "Pods", pods)
+		logger.Info("Pods in statefulSet: ", "Pods", pods.Items)
 	}
 
 	patchClient := client.MergeFrom(oc.MarklogicGroup.DeepCopy())
