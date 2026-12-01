@@ -328,6 +328,33 @@ func deploymentPlan(d *appsv1.Deployment, image string, sources int) (*operatorD
 	return nil, fmt.Errorf("operator Deployment manager image does not match")
 }
 
+func (s *scenario) restoreStoppedOperator(ctx context.Context, plan *operatorDeployment) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current, err := s.kube.AppsV1().Deployments(plan.Namespace).Get(ctx, plan.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if current.UID != plan.UID {
+			return fmt.Errorf("operator Deployment identity changed")
+		}
+		if current.Spec.Replicas == nil || *current.Spec.Replicas != 0 {
+			return nil
+		}
+		matchesImage := false
+		for _, container := range current.Spec.Template.Spec.Containers {
+			if container.Name == "manager" && container.Image == plan.Image {
+				matchesImage = true
+			}
+		}
+		if !matchesImage {
+			return fmt.Errorf("refusing to restart an operator with a different manager image")
+		}
+		current.Spec.Replicas = &plan.Replicas
+		_, err = s.kube.AppsV1().Deployments(plan.Namespace).Update(ctx, current, metav1.UpdateOptions{})
+		return err
+	})
+}
+
 func (s *scenario) stopOperator(t *testing.T) *operatorDeployment {
 	t.Helper()
 	// Complete this scan while the old pods and logs still exist.
@@ -356,23 +383,9 @@ func (s *scenario) stopOperator(t *testing.T) *operatorDeployment {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
 		defer cancel()
-		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			current, err := s.kube.AppsV1().Deployments(plan.Namespace).Get(ctx, plan.Name, metav1.GetOptions{})
-			if err != nil {
-				return err
-			}
-			if current.UID != plan.UID {
-				return fmt.Errorf("operator Deployment identity changed")
-			}
-			if current.Spec.Replicas == nil || *current.Spec.Replicas != 0 {
-				return nil
-			}
-			current.Spec.Replicas = &plan.Replicas
-			_, err = s.kube.AppsV1().Deployments(plan.Namespace).Update(ctx, current, metav1.UpdateOptions{})
-			return err
-		})
+		err := s.restoreStoppedOperator(ctx, plan)
 		if err != nil {
-			t.Errorf("cleanup: cannot restore stopped operator replicas (details suppressed)")
+			t.Errorf("cleanup: cannot safely restore stopped operator replicas; operator may remain stopped (details suppressed)")
 		}
 	})
 	zero := int32(0)

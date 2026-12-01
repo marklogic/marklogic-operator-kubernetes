@@ -12,10 +12,13 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func readyOperatorPod(name string, uid types.UID) corev1.Pod {
@@ -70,6 +73,76 @@ func TestOperatorRestartPlanPreservesReplicasAndRequiresStableRollout(t *testing
 	}
 	if _, err := deploymentPlan(d, "candidate:exact", 1); err == nil {
 		t.Fatal("partially observed pod set accepted for restart")
+	}
+}
+
+func TestRestoreStoppedOperatorRejectsReplacementImage(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		change      func(*appsv1.Deployment)
+		wantError   bool
+		wantReplica int32
+	}{
+		{"original image", func(*appsv1.Deployment) {}, false, 2},
+		{"candidate image", func(d *appsv1.Deployment) { d.Spec.Template.Spec.Containers[0].Image = "candidate:new" }, true, 0},
+		{"missing manager", func(d *appsv1.Deployment) { d.Spec.Template.Spec.Containers[0].Name = "sidecar" }, true, 0},
+		{"replacement deployment", func(d *appsv1.Deployment) { d.UID = "replacement" }, true, 0},
+		{"already running", func(d *appsv1.Deployment) { n := int32(1); d.Spec.Replicas = &n }, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := readyOperatorDeployment()
+			plan, err := deploymentPlan(d, "candidate:exact", 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			zero := int32(0)
+			d.Spec.Replicas = &zero
+			tc.change(d)
+			kube := fake.NewClientset(d)
+			s := &scenario{kube: kube}
+			err = s.restoreStoppedOperator(context.Background(), plan)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("restore error = %v, want error %t", err, tc.wantError)
+			}
+			current, err := kube.AppsV1().Deployments(plan.Namespace).Get(context.Background(), plan.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current.Spec.Replicas == nil || *current.Spec.Replicas != tc.wantReplica {
+				t.Fatalf("replicas = %v, want %d", current.Spec.Replicas, tc.wantReplica)
+			}
+		})
+	}
+}
+
+func TestRestoreStoppedOperatorRechecksImageAfterConflict(t *testing.T) {
+	d := readyOperatorDeployment()
+	plan, err := deploymentPlan(d, "candidate:exact", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := int32(0)
+	d.Spec.Replicas = &zero
+	kube := fake.NewClientset(d)
+	resource := appsv1.SchemeGroupVersion.WithResource("deployments")
+	kube.PrependReactor("update", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		changed := d.DeepCopy()
+		changed.Spec.Template.Spec.Containers[0].Image = "candidate:new"
+		if err := kube.Tracker().Update(resource, changed, plan.Namespace); err != nil {
+			t.Fatal(err)
+		}
+		return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "deployments"}, plan.Name, errors.New("concurrent update"))
+	})
+	s := &scenario{kube: kube}
+	if err := s.restoreStoppedOperator(context.Background(), plan); err == nil {
+		t.Fatal("restore accepted an image changed during a conflict")
+	}
+	current, err := kube.AppsV1().Deployments(plan.Namespace).Get(context.Background(), plan.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Spec.Replicas == nil || *current.Spec.Replicas != 0 {
+		t.Fatal("replacement controller was started after an update conflict")
 	}
 }
 
