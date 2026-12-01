@@ -14,6 +14,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
 	"sigs.k8s.io/e2e-framework/klient/wait"
 	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
@@ -38,7 +39,7 @@ var (
 			IsBootstrap: true,
 			GroupConfig: &marklogicv1.GroupConfig{
 				Name:          "dnode",
-				EnableXdqpSsl: true,
+				EnableXdqpSsl: ptr.To(true),
 			},
 		},
 		{
@@ -46,7 +47,7 @@ var (
 			Replicas: &replicas,
 			GroupConfig: &marklogicv1.GroupConfig{
 				Name:          "enode",
-				EnableXdqpSsl: true,
+				EnableXdqpSsl: ptr.To(true),
 			},
 		},
 	}

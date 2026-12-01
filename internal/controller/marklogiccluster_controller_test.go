@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
@@ -84,7 +85,7 @@ var marklogicGroups = []*marklogicv1.MarklogicGroups{
 		Name: "dnode",
 		GroupConfig: &marklogicv1.GroupConfig{
 			Name:          "dnode",
-			EnableXdqpSsl: true,
+			EnableXdqpSsl: ptr.To(true),
 		},
 		Replicas:    &dnodeReplicas,
 		Service:     marklogicv1.Service{Type: corev1.ServiceTypeClusterIP},
@@ -94,7 +95,7 @@ var marklogicGroups = []*marklogicv1.MarklogicGroups{
 		Name: "enode",
 		GroupConfig: &marklogicv1.GroupConfig{
 			Name:          "enode",
-			EnableXdqpSsl: true,
+			EnableXdqpSsl: ptr.To(true),
 		},
 		Replicas: &enodeReplicas,
 		Service:  marklogicv1.Service{Type: corev1.ServiceTypeClusterIP},
@@ -252,14 +253,14 @@ var _ = Describe("MarklogicCluster Controller", func() {
 							Name:        "bootstrap-static",
 							Replicas:    &dynamicBootstrapReplicas,
 							IsBootstrap: true,
-							GroupConfig: &marklogicv1.GroupConfig{Name: "BootstrapStatic", EnableXdqpSsl: true},
+							GroupConfig: &marklogicv1.GroupConfig{Name: "BootstrapStatic", EnableXdqpSsl: ptr.To(true)},
 							Service:     marklogicv1.Service{Type: corev1.ServiceTypeClusterIP},
 						},
 						{
 							Name:        "dynamic-no-persistence",
 							Replicas:    &dynamicPoolReplicas,
 							IsDynamic:   true,
-							GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicNoPersistence", EnableXdqpSsl: true},
+							GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicNoPersistence", EnableXdqpSsl: ptr.To(true)},
 							Dynamic: &marklogicv1.DynamicGroupConfig{
 								TokenDuration: "PT20M",
 							},
@@ -269,7 +270,7 @@ var _ = Describe("MarklogicCluster Controller", func() {
 							Name:        "dynamic-with-persistence",
 							Replicas:    &dynamicPersistentReplicas,
 							IsDynamic:   true,
-							GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicWithPersistence", EnableXdqpSsl: true},
+							GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicWithPersistence", EnableXdqpSsl: ptr.To(true)},
 							Persistence: &marklogicv1.Persistence{
 								Enabled: true,
 								Size:    "5Gi",
@@ -322,5 +323,42 @@ var _ = Describe("MarklogicCluster Controller", func() {
 			}, timeout, interval).Should(BeTrue())
 			Expect(bootstrapStatic.Spec.IsDynamic).Should(BeFalse())
 		})
+
+		DescribeTable("Should preserve enableXdqpSsl on child MarklogicGroup resources",
+			func(nsName string, groupConfig *marklogicv1.GroupConfig, expected bool) {
+				Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}})).Should(Succeed())
+				replicas := int32(1)
+				mlCluster := &marklogicv1.MarklogicCluster{
+					TypeMeta:   metav1.TypeMeta{Kind: "MarklogicCluster", APIVersion: "marklogic.progress.com/v1"},
+					ObjectMeta: metav1.ObjectMeta{Name: "xdqp-ssl", Namespace: nsName},
+					Spec: marklogicv1.MarklogicClusterSpec{
+						Image: imageName,
+						MarkLogicGroups: []*marklogicv1.MarklogicGroups{{
+							Name:        "dnode",
+							Replicas:    &replicas,
+							IsBootstrap: true,
+							GroupConfig: groupConfig,
+							Service:     marklogicv1.Service{Type: corev1.ServiceTypeClusterIP},
+						}},
+					},
+				}
+				Expect(k8sClient.Create(ctx, mlCluster)).Should(Succeed())
+
+				parent := &marklogicv1.MarklogicCluster{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "xdqp-ssl", Namespace: nsName}, parent)).Should(Succeed())
+				Expect(parent.Spec.MarkLogicGroups[0].GroupConfig.EnableXdqpSsl).Should(Equal(ptr.To(expected)))
+
+				child := &marklogicv1.MarklogicGroup{}
+				Eventually(func() error {
+					return k8sClient.Get(ctx, types.NamespacedName{Name: "dnode", Namespace: nsName}, child)
+				}, timeout, interval).Should(Succeed())
+				Expect(child.Spec.GroupConfig).ShouldNot(BeNil())
+				Expect(child.Spec.GroupConfig.EnableXdqpSsl).Should(Equal(ptr.To(expected)))
+			},
+			Entry("explicit false", "cluster-xdqp-false-ns", &marklogicv1.GroupConfig{Name: "dnode", EnableXdqpSsl: ptr.To(false)}, false),
+			Entry("explicit true", "cluster-xdqp-true-ns", &marklogicv1.GroupConfig{Name: "dnode", EnableXdqpSsl: ptr.To(true)}, true),
+			Entry("name-only groupConfig uses the default", "cluster-xdqp-name-only-ns", &marklogicv1.GroupConfig{Name: "dnode"}, true),
+			Entry("unset groupConfig uses the default", "cluster-xdqp-default-ns", nil, true),
+		)
 	})
 })

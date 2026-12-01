@@ -1,11 +1,54 @@
 package v1
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 )
+
+func TestMarklogicGroupXdqpSSLOnWire(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value *bool
+		want  string
+	}{
+		{"unset", nil, ""},
+		{"disabled", ptr.To(false), "false"},
+		{"enabled", ptr.To(true), "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := &MarklogicGroup{Spec: MarklogicGroupSpec{
+				GroupConfig: &GroupConfig{Name: "dnode", EnableXdqpSsl: tc.value},
+			}}
+			payload, err := json.Marshal(group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire struct {
+				Spec struct {
+					GroupConfig map[string]json.RawMessage `json:"groupConfig"`
+				} `json:"spec"`
+			}
+			if err := json.Unmarshal(payload, &wire); err != nil {
+				t.Fatal(err)
+			}
+			value, present := wire.Spec.GroupConfig["enableXdqpSsl"]
+			if present != (tc.want != "") || string(value) != tc.want {
+				t.Fatalf("enableXdqpSsl = %s (present=%t), want %q", value, present, tc.want)
+			}
+			if tc.value != nil {
+				copy := group.DeepCopy()
+				*group.Spec.GroupConfig.EnableXdqpSsl = !*tc.value
+				if *copy.Spec.GroupConfig.EnableXdqpSsl != (tc.want == "true") {
+					t.Fatal("deep copy shares the XDQP SSL pointer")
+				}
+			}
+		})
+	}
+}
 
 func TestMarklogicGroupDeepCopyVolumeResizeStatus(t *testing.T) {
 	now := metav1.NewTime(time.Now())
