@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -132,7 +133,7 @@ const fluentBitImage = "fluent/fluent-bit:5.1.0"
 
 var groupConfig = &marklogicv1.GroupConfig{
 	Name:          "dnode",
-	EnableXdqpSsl: true,
+	EnableXdqpSsl: ptr.To(true),
 }
 
 var hugePages = marklogicv1.HugePages{
@@ -427,7 +428,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					Name:          dynamicName,
 					Image:         imageName,
 					ClusterDomain: "cluster.local",
-					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicEval", EnableXdqpSsl: true},
+					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicEval", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
 					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
 					SecretName:    adminSecretName,
@@ -475,7 +476,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					Name:          dynamicName,
 					Image:         imageName,
 					ClusterDomain: "cluster.local",
-					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicEval", EnableXdqpSsl: true},
+					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicEval", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
 					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
 					SecretName:    adminSecretName,
@@ -526,7 +527,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					Name:          dynamicName,
 					Image:         imageName,
 					ClusterDomain: "cluster.local",
-					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicInvalidTokenDuration", EnableXdqpSsl: true},
+					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicInvalidTokenDuration", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
 					Dynamic:       &marklogicv1.DynamicGroupConfig{TokenDuration: "not-a-duration"},
 					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
@@ -581,7 +582,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					Name:          dynamicName,
 					Image:         imageName,
 					ClusterDomain: "cluster.local",
-					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicEval", EnableXdqpSsl: true},
+					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicEval", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
 					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
 					SecretName:    adminSecretName,
@@ -667,7 +668,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					Name:          dynamicName,
 					Image:         imageName,
 					ClusterDomain: "cluster.local",
-					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicOwnerRef", EnableXdqpSsl: true},
+					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicOwnerRef", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
 					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
 					SecretName:    adminSecretName,
@@ -748,7 +749,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					Name:          dynamicName,
 					Image:         imageName,
 					ClusterDomain: "cluster.local",
-					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicJoinSeq", EnableXdqpSsl: true},
+					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicJoinSeq", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
 					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
 					SecretName:    adminSecretName,
@@ -835,7 +836,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					Name:          dynamicName,
 					Image:         imageName,
 					ClusterDomain: "cluster.local",
-					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicTokenRetry", EnableXdqpSsl: true},
+					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicTokenRetry", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
 					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
 					SecretName:    adminSecretName,
@@ -897,7 +898,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					Name:          dynamicName,
 					Image:         imageName,
 					ClusterDomain: "cluster.local",
-					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicTokenAuthFail", EnableXdqpSsl: true},
+					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicTokenAuthFail", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
 					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
 					SecretName:    adminSecretName,
@@ -962,7 +963,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					Name:          dynamicName,
 					Image:         imageName,
 					ClusterDomain: "cluster.local",
-					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicPartialJoin", EnableXdqpSsl: true},
+					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicPartialJoin", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
 					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
 					SecretName:    adminSecretName,
@@ -1023,7 +1024,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					Name:          dynamicName,
 					Image:         imageName,
 					ClusterDomain: "cluster.local",
-					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicFinalizers", EnableXdqpSsl: true},
+					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicFinalizers", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
 					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
 					SecretName:    adminSecretName,
@@ -1115,7 +1116,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			dynamicGroup := &marklogicv1.MarklogicGroup{
 				TypeMeta:   metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"},
 				ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace},
-				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicPodStartupTimeout", EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName},
+				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicPodStartupTimeout", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName},
 			}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createUnreadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
@@ -1205,7 +1206,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			dynamicGroup := &marklogicv1.MarklogicGroup{
 				TypeMeta:   metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"},
 				ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace},
-				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &twoReplicas, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicScaleDownEmptyDir", EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName},
+				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &twoReplicas, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicScaleDownEmptyDir", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName},
 			}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
@@ -1285,7 +1286,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			dynamicGroup := &marklogicv1.MarklogicGroup{
 				TypeMeta:   metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"},
 				ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace},
-				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &twoReplicas, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicScaleDownPVC", EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}},
+				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &twoReplicas, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicScaleDownPVC", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}},
 			}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
@@ -1360,8 +1361,8 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: pvcSecret, Namespace: pvcNamespace}, Data: map[string][]byte{"username": []byte("admin"), "password": []byte("admin-password")}})).Should(Succeed())
 
 			oneReplica := int32(1)
-			emptyDirGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: emptyDirName, Namespace: emptyDirNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: emptyDirName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicZeroEmptyDir", EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: emptyDirSecret}}
-			pvcGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: pvcNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: pvcName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicZeroPVC", EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: pvcSecret, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}}}
+			emptyDirGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: emptyDirName, Namespace: emptyDirNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: emptyDirName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicZeroEmptyDir", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: emptyDirSecret}}
+			pvcGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: pvcNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: pvcName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicZeroPVC", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: pvcSecret, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}}}
 			Expect(k8sClient.Create(ctx, emptyDirGroup)).Should(Succeed())
 			Expect(k8sClient.Create(ctx, pvcGroup)).Should(Succeed())
 
@@ -1451,7 +1452,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			dynamicGroup := &marklogicv1.MarklogicGroup{
 				TypeMeta:   metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"},
 				ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace},
-				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicDeleteCleanup", EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}},
+				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicDeleteCleanup", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}},
 			}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
@@ -1526,7 +1527,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicBootstrapUnavailable", EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicBootstrapUnavailable", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 
@@ -1588,7 +1589,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicRemoveRetry", EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicRemoveRetry", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 
@@ -1657,7 +1658,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 
@@ -1741,7 +1742,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 
@@ -1834,7 +1835,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 
@@ -2001,7 +2002,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 
@@ -2127,7 +2128,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			twoReplicas := int32(2)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &twoReplicas, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &twoReplicas, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-1")
@@ -2210,7 +2211,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: true}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 

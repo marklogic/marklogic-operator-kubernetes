@@ -18,9 +18,35 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+func TestEnvironmentVariablesXdqpSSLDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config *marklogicv1.GroupConfig
+		want   string
+	}{
+		{"no group config", nil, "true"},
+		{"name only", &marklogicv1.GroupConfig{Name: "dnode"}, "true"},
+		{"explicit false", &marklogicv1.GroupConfig{EnableXdqpSsl: ptr.To(false)}, "false"},
+		{"explicit true", &marklogicv1.GroupConfig{EnableXdqpSsl: ptr.To(true)}, "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, env := range getEnvironmentVariables(containerParameters{GroupConfig: tc.config}) {
+				if env.Name == "XDQP_SSL_ENABLED" {
+					if env.Value != tc.want {
+						t.Fatalf("XDQP_SSL_ENABLED = %q, want %q", env.Value, tc.want)
+					}
+					return
+				}
+			}
+			t.Fatal("XDQP_SSL_ENABLED not found")
+		})
+	}
+}
 
 func TestStatefulSetPodTemplateIgnoresVACAdmissionRetryToken(t *testing.T) {
 	reconcile := func(token string) (*appsv1.StatefulSet, *marklogicv1.MarklogicGroup) {

@@ -935,12 +935,14 @@ func generatePVCTemplate(persistence *marklogicv1.Persistence) corev1.Persistent
 func getEnvironmentVariables(containerParams containerParameters) []corev1.EnvVar {
 	envVars := []corev1.EnvVar{}
 	groupName := "Default"
-	enableXdqpSsl := false
+	enableXdqpSsl := true
 	if containerParams.GroupConfig != nil {
 		if containerParams.GroupConfig.Name != "" {
 			groupName = containerParams.GroupConfig.Name
 		}
-		enableXdqpSsl = containerParams.GroupConfig.EnableXdqpSsl
+		if containerParams.GroupConfig.EnableXdqpSsl != nil {
+			enableXdqpSsl = *containerParams.GroupConfig.EnableXdqpSsl
+		}
 	}
 	envVars = append(envVars, corev1.EnvVar{
 		Name:  "MARKLOGIC_ADMIN_USERNAME_FILE",

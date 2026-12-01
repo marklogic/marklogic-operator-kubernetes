@@ -119,11 +119,22 @@ join_cluster_checked() (
         error "Bootstrap registration/configuration download failed; local installation was not attempted"
         return 1
     }
-    if ! command -v unzip >/dev/null 2>&1; then
-        error "ZIP validator (unzip) is unavailable; refusing to install the response"
+    response_code=0
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -tqq "$work/cluster.zip" >/dev/null 2>&1 || response_code=$?
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$work/cluster.zip" >/dev/null 2>&1 <<'PYEOF' || response_code=$?
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    sys.exit(not archive.infolist() or archive.testzip() is not None)
+PYEOF
+    else
+        error "ZIP validator (unzip or python3) is unavailable; refusing to install the response"
         return 1
     fi
-    if ! unzip -tqq "$work/cluster.zip" >/dev/null 2>&1; then
+    if [[ $response_code -ne 0 ]]; then
         error "Bootstrap did not return a valid ZIP configuration; refusing to install the response"
         return 1
     fi

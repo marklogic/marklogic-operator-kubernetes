@@ -44,9 +44,19 @@ func TestClusterJoinScript(t *testing.T) {
 		{"tls-joined", "joined", false, true, 0, 0, -1},
 		{"truncated-zip", "standalone", true, false, 0, 0, -1},
 		{"corrupt-zip", "standalone", true, false, 0, 0, -1},
+		{"no-unzip-valid", "standalone", false, false, 1, 1, -1},
+		{"no-unzip-invalid-zip", "standalone", true, false, 0, 0, -1},
+		{"no-unzip-truncated-zip", "standalone", true, false, 0, 0, -1},
+		{"no-unzip-corrupt-zip", "standalone", true, false, 0, 0, -1},
+		{"no-zip-validator", "standalone", true, false, 0, 0, -1},
 		{"incomplete-host-record", "incomplete", true, false, 0, 0, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if strings.HasPrefix(tc.name, "no-unzip-") {
+				if _, err := exec.LookPath("python3"); err != nil {
+					t.Skip("Python fallback test requires python3")
+				}
+			}
 			dir := t.TempDir()
 			zipFile, err := os.Create(filepath.Join(dir, "cluster.zip"))
 			if err != nil {
@@ -66,7 +76,7 @@ func TestClusterJoinScript(t *testing.T) {
 			if err := zipFile.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if tc.name == "corrupt-zip" {
+			if strings.HasSuffix(tc.name, "corrupt-zip") {
 				archive, err := os.ReadFile(filepath.Join(dir, "cluster.zip"))
 				if err != nil {
 					t.Fatal(err)
@@ -149,6 +159,17 @@ HTTPS_OPTION=${TEST_HTTPS_OPTION:-}
 info() { echo "$*"; }
 error() { echo "$*" >&2; }
 restart_check() { echo RESTART >> "$TEST_DIR/trace"; }
+command() {
+    if [[ "$1" == -v ]]; then
+        if [[ "$2" == unzip && ( "$CASE" == no-unzip-* || "$CASE" == no-zip-validator ) ]]; then
+            return 1
+        fi
+        if [[ "$2" == python3 && "$CASE" == no-zip-validator ]]; then
+            return 1
+        fi
+    fi
+    builtin command "$@"
+}
 curl() {
     local output url code=200 body='<ok/>'
     while (($#)); do
@@ -177,8 +198,8 @@ curl() {
                 unauthorized) code=401 ;;
                 forbidden) code=403 ;;
                 transport-fails) printf 000; return 28 ;;
-                invalid-zip) body='<error/>' ;;
-                truncated-zip) printf 'PK\003\004configuration' > "$output"; printf 200; return 0 ;;
+                invalid-zip|no-unzip-invalid-zip) body='<error/>' ;;
+                truncated-zip|no-unzip-truncated-zip) printf 'PK\003\004configuration' > "$output"; printf 200; return 0 ;;
                 *) cat "$ZIP_FIXTURE" > "$output"; printf 200; return 0 ;;
             esac ;;
         *localhost:8001/admin/v1/timestamp) body=before ;;
