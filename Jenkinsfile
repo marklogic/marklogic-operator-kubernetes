@@ -488,6 +488,7 @@ pipeline {
 
     environment {
         PATH = "/space/go/bin:${env.PATH}"
+        GOTOOLCHAIN = "go1.26.11+auto"
         MINIKUBE_HOME = "/space/minikube/"
         KUBECONFIG = "/space/.kube-config"
         GOPATH = "/space/go"
