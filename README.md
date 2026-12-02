@@ -177,6 +177,10 @@ For additional manifests to deploy a MarkLogic cluster inside a Kubernetes clust
 
 For Fluent Bit log collection configuration, including secret-backed environment variables for authenticated OpenTelemetry exports, see [Fluent Bit Log Collection](./docs/log-collection.md).
 
+### Scale In Dynamic Hosts Gracefully
+
+Operator 1.4 drains dynamic hosts before removing them. When the replica count of a dynamic group is lowered, the operator retires one host at a time: it excludes the host from HAProxy, waits until its running requests and queued and executing Task Server tasks are finished, retires its MarkLogic membership, and only then deletes the pod. A drain that does not finish within `dynamic.drainTimeoutSeconds` (default 300 seconds) blocks the scale-in instead of deleting the pod. See [Dynamic host graceful drain](./docs/dynamic-host-drain.md) for configuration, status, retry, cancellation and limitations.
+
 ### Change Disk Performance
 
 **VAC requires Kubernetes 1.34 or later for GA support.** Kubernetes 1.34

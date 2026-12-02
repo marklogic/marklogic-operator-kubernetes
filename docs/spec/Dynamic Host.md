@@ -195,6 +195,7 @@ Acceptance criteria:
 3.  For dynamic hosts using PVC-backed datadir persistence, the operator does not deregister the host during ordinary replica scale-down.
 4.  The operator reports per-host removal or retention status on the dynamic `MarklogicGroup` resource.
 5.  For `EmptyDir`-backed hosts, Pod termination only occurs after successful deregistration. If deregistration cannot be completed, the group remains `Degraded` with `reason=RemoveFailed` and the StatefulSet is not scaled down further.
+6.  Ordinary replica scale-down is a planned scale-in: hosts are drained and retired one at a time before the StatefulSet is reduced by one. See [Dynamic host graceful drain](../dynamic-host-drain.md).
 
 #### Scale to Zero
 
@@ -334,6 +335,8 @@ spec:
 | Field | Type | Required | Description | Default |
 |---|---|---|---|---|
 | `tokenDuration` | string | No | ISO 8601 duration used when requesting dynamic host tokens | `"PT15M"` |
+| `drainTimeoutSeconds` | integer (10–86400) | No | Deadline for draining one host during planned scale-in. A timeout blocks the operation; it never authorizes deletion | `300` |
+| `drainPollIntervalSeconds` | integer (1–60) | No | Interval between drain observations while work is running | `5` |
 
 #### Reused Existing Fields
 
@@ -816,6 +819,8 @@ Failure behavior:
 6.  If at least one host is joined and one or more hosts are permanently failed, transition to `Degraded`.
 
 ### Dynamic Scale-Down Workflow
+
+Ordinary replica scale-down now runs as the planned scale-in described in [Dynamic host graceful drain](../dynamic-host-drain.md): the StatefulSet is held, the highest ordinal is excluded from HAProxy and drained of MarkLogic requests and Task Server work, its membership is retired according to the storage mode below, and only then is the StatefulSet reduced by one. The steps below describe the storage-mode-specific retirement and the cleanup that applies when no Pod above the desired ordinal remains.
 
 Entry criteria:
 
