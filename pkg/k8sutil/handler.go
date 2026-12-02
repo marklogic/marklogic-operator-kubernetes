@@ -31,6 +31,10 @@ func (oc *OperatorContext) ReconsileMarklogicGroupHandler() (outcome reconcile.R
 		return reconcile.Result{Requeue: true}, nil
 	}
 
+	if step := oc.migrateLegacyDynamicDrain(); step.Completed() {
+		return step.Output()
+	}
+
 	if result := oc.ReconcileServices(); result.Completed() {
 		return result.Output()
 	}
@@ -85,6 +89,7 @@ func (cc *ClusterContext) ReconsileMarklogicClusterHandler() (reconcile.Result, 
 	// Object storage is independent of the core steps: it always runs once the cluster context exists.
 	outcome.add(cc.ReconcileObjectStorage())
 	outcome.add(cc.observeVolumeAttributesClasses())
+	outcome.addStep(cc.ReconcileDynamicScaleInCondition())
 	return outcome.output()
 }
 

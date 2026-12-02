@@ -20,6 +20,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
@@ -320,6 +321,125 @@ type DynamicGroupStatus struct {
 	LocalReadyReplicas  int32               `json:"localReadyReplicas,omitempty"`
 	ReadyReplicas       int32               `json:"readyReplicas,omitempty"`
 	Hosts               []DynamicHostStatus `json:"hosts,omitempty"`
+	Drain               *DynamicDrainStatus `json:"drain,omitempty"`
+}
+
+// DynamicDrainPhase is the phase of a planned scale-in, including legacy phases
+// accepted during checkpoint migration.
+// +kubebuilder:validation:Enum=Prepared;RemovingHost;Pending;DrainingHAProxy;WaitingForWork;RetiringHost;DeletingPod;Completed;Blocked;Cancelling;Cancelled
+type DynamicDrainPhase string
+
+const (
+	DynamicDrainPhasePending         DynamicDrainPhase = "Pending"
+	DynamicDrainPhaseDrainingHAProxy DynamicDrainPhase = "DrainingHAProxy"
+	DynamicDrainPhaseWaitingForWork  DynamicDrainPhase = "WaitingForWork"
+	DynamicDrainPhaseRetiringHost    DynamicDrainPhase = "RetiringHost"
+	DynamicDrainPhaseDeletingPod     DynamicDrainPhase = "DeletingPod"
+	DynamicDrainPhaseCompleted       DynamicDrainPhase = "Completed"
+	DynamicDrainPhaseBlocked         DynamicDrainPhase = "Blocked"
+	DynamicDrainPhaseCancelling      DynamicDrainPhase = "Cancelling"
+	DynamicDrainPhaseCancelled       DynamicDrainPhase = "Cancelled"
+)
+
+// +kubebuilder:validation:Enum=Unknown;Verified;NotApplicable
+type DynamicDrainObservationState string
+
+const (
+	DynamicDrainObservationUnknown       DynamicDrainObservationState = "Unknown"
+	DynamicDrainObservationVerified      DynamicDrainObservationState = "Verified"
+	DynamicDrainObservationNotApplicable DynamicDrainObservationState = "NotApplicable"
+)
+
+// DynamicDrainStatus records one retirement. Flat identity fields are retained
+// for upgrading legacy checkpoints; new operations use Target and Checkpoint.
+type DynamicDrainStatus struct {
+	OperationID              string                        `json:"operationId,omitempty"`
+	Attempt                  int32                         `json:"attempt,omitempty"`
+	ObservedGeneration       int64                         `json:"observedGeneration,omitempty"`
+	RequestedReplicas        int32                         `json:"requestedReplicas,omitempty"`
+	HeldReplicas             int32                         `json:"heldReplicas,omitempty"`
+	Target                   DynamicDrainTarget            `json:"target,omitempty"`
+	Phase                    DynamicDrainPhase             `json:"phase"`
+	ResumePhase              DynamicDrainPhase             `json:"resumePhase,omitempty"`
+	Reason                   string                        `json:"reason,omitempty"`
+	Message                  string                        `json:"message,omitempty"`
+	TimeoutSeconds           int32                         `json:"timeoutSeconds,omitempty"`
+	StartedAt                *metav1.Time                  `json:"startedAt,omitempty"`
+	Deadline                 *metav1.Time                  `json:"deadline,omitempty"`
+	LastTransitionTime       *metav1.Time                  `json:"lastTransitionTime,omitempty"`
+	LastObservationTime      *metav1.Time                  `json:"lastObservationTime,omitempty"`
+	NextRetryAt              *metav1.Time                  `json:"nextRetryAt,omitempty"`
+	RetryCount               int32                         `json:"retryCount,omitempty"`
+	HAProxy                  *DynamicDrainHAProxyStatus    `json:"haproxy,omitempty"`
+	MarkLogic                *DynamicDrainMarkLogicStatus  `json:"marklogic,omitempty"`
+	LastError                *DynamicDrainError            `json:"lastError,omitempty"`
+	Checkpoint               *DynamicDrainRetirementRecord `json:"retirementCheckpoint,omitempty"`
+	LastHandledRetryToken    string                        `json:"lastHandledRetryToken,omitempty"`
+	TrafficRestoreAuthorized bool                          `json:"trafficRestoreAuthorized,omitempty"`
+	CompletedAt              *metav1.Time                  `json:"completedAt,omitempty"`
+	PodName                  string                        `json:"podName,omitempty"`
+	PodUID                   types.UID                     `json:"podUID,omitempty"`
+	Hostname                 string                        `json:"hostname,omitempty"`
+	HostID                   string                        `json:"hostId,omitempty"`
+	GroupName                string                        `json:"groupName,omitempty"`
+	StatefulSetUID           types.UID                     `json:"statefulSetUID,omitempty"`
+	ClusterName              string                        `json:"clusterName,omitempty"`
+	ClusterUID               types.UID                     `json:"clusterUID,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	FromReplicas int32       `json:"fromReplicas,omitempty"`
+	PVCBacked    bool        `json:"pvcBacked,omitempty"`
+	ObservedAt   metav1.Time `json:"observedAt,omitempty,omitzero"`
+}
+
+type DynamicDrainTarget struct {
+	PodName        string `json:"podName,omitempty"`
+	PodUID         string `json:"podUID,omitempty"`
+	Ordinal        int32  `json:"ordinal,omitempty"`
+	Hostname       string `json:"hostname,omitempty"`
+	HostID         string `json:"hostId,omitempty"`
+	StatefulSetUID string `json:"statefulSetUID,omitempty"`
+	GroupUID       string `json:"groupUID,omitempty"`
+	GroupName      string `json:"groupName,omitempty"`
+	ClusterName    string `json:"clusterName,omitempty"`
+	ClusterUID     string `json:"clusterUID,omitempty"`
+	PVCBacked      bool   `json:"pvcBacked,omitempty"`
+}
+
+type DynamicDrainHAProxyStatus struct {
+	State               DynamicDrainObservationState `json:"state,omitempty"`
+	ConfigHash          string                       `json:"configHash,omitempty"`
+	ServingPods         int32                        `json:"servingPods,omitempty"`
+	ConfirmedPods       int32                        `json:"confirmedPods,omitempty"`
+	OldWorkers          *int32                       `json:"oldWorkers,omitempty"`
+	Message             string                       `json:"message,omitempty"`
+	LastSuccessfulCheck *metav1.Time                 `json:"lastSuccessfulCheck,omitempty"`
+}
+
+type DynamicDrainMarkLogicStatus struct {
+	State               DynamicDrainObservationState `json:"state,omitempty"`
+	HostID              string                       `json:"hostId,omitempty"`
+	ActiveRequests      *int64                       `json:"activeRequests,omitempty"`
+	QueuedTasks         *int64                       `json:"queuedTasks,omitempty"`
+	ExecutingTasks      *int64                       `json:"executingTasks,omitempty"`
+	Message             string                       `json:"message,omitempty"`
+	LastSuccessfulCheck *metav1.Time                 `json:"lastSuccessfulCheck,omitempty"`
+}
+
+type DynamicDrainError struct {
+	Component string       `json:"component,omitempty"`
+	Reason    string       `json:"reason,omitempty"`
+	Message   string       `json:"message,omitempty"`
+	Time      *metav1.Time `json:"time,omitempty"`
+}
+
+type DynamicDrainRetirementRecord struct {
+	RemovalRequested      bool         `json:"removalRequested,omitempty"`
+	DrainVerifiedAt       *metav1.Time `json:"drainVerifiedAt,omitempty"`
+	MembershipAction      string       `json:"membershipAction,omitempty"`
+	MembershipConfirmedAt *metav1.Time `json:"membershipConfirmedAt,omitempty"`
+	ReplicasFrom          int32        `json:"replicasFrom,omitempty"`
+	ReplicasTo            int32        `json:"replicasTo,omitempty"`
+	AuthorizedAt          *metav1.Time `json:"authorizedAt,omitempty"`
 }
 
 type DynamicHostStatus struct {

@@ -237,6 +237,23 @@ func TestSteadyReporterPublishesOnlyChanges(t *testing.T) {
 	if calls != 3 {
 		t.Fatalf("status must be republished after a transaction: %d calls", calls)
 	}
+	reporter.lastSent = time.Now().Add(-6 * time.Second)
+	report(reporter, &PodStatus{Transaction: "bootstrap", Phase: "active", Hash: "h2"})
+	if calls != 4 {
+		t.Fatalf("unchanged status needs a periodic freshness report: %d calls", calls)
+	}
+}
+
+func TestWorkerObservationFailureInvalidatesPreviousSuccess(t *testing.T) {
+	now := time.Now()
+	w := &watcher{
+		r: Reloader{Dir: t.TempDir()}, boot: &BootWatcher{},
+		workerPID: 42, oldWorkers: 0, observedAt: &now,
+	}
+	w.observeHAProxy(context.Background())
+	if w.workerPID != 0 || w.observedAt != nil || w.processError == "" {
+		t.Fatalf("a failed observation must not retain previously drained status: %+v", w)
+	}
 }
 
 func TestSteadyReporterRetriesAfterAPIFailure(t *testing.T) {

@@ -441,6 +441,79 @@ func TestEnsureOAuthAppServerUpdatesExistingConfiguration(t *testing.T) {
 	}
 }
 
+func TestDoJSONAuthenticationChallenges(t *testing.T) {
+	t.Parallel()
+
+	digestChallenge := `Digest realm="manage", nonce="nonce123", qop="auth", algorithm=MD5`
+	for _, tt := range []struct {
+		name       string
+		challenges []string
+		scheme     string
+		reject     bool
+		wantCalls  int
+	}{
+		{name: "basic", challenges: []string{`Basic realm="public"`}, scheme: "Basic", wantCalls: 2},
+		{name: "case insensitive basic", challenges: []string{`bAsIc realm="public"`}, scheme: "Basic", wantCalls: 2},
+		{name: "prefer digest", challenges: []string{`Basic realm="public"`, digestChallenge}, scheme: "Digest", wantCalls: 2},
+		{name: "rejected basic credentials", challenges: []string{`Basic realm="public"`}, scheme: "Basic", reject: true, wantCalls: 2},
+		{name: "unsupported challenge", challenges: []string{`Bearer realm="public"`}, reject: true, wantCalls: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if r.Method != http.MethodPost || r.URL.Path != "/manage/v2/groups" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				var payload map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Errorf("decode request body: %v", err)
+				}
+				if payload["group-name"] != "DynamicEval" || r.Header.Get("Content-Type") != "application/json" {
+					t.Error("authentication retry must preserve the request body and content type")
+				}
+				if calls == 1 {
+					if r.Header.Get("Authorization") != "" {
+						t.Error("initial request must not send credentials before a challenge")
+					}
+				} else if tt.scheme == "Basic" {
+					user, password, ok := r.BasicAuth()
+					if !ok || user != "user" || password != "password" {
+						t.Error("retry must use the configured Basic credentials")
+					}
+				} else if !strings.HasPrefix(r.Header.Get("Authorization"), tt.scheme+" ") {
+					t.Errorf("retry must use %s authentication", tt.scheme)
+				}
+
+				if calls == 1 || tt.reject {
+					for _, challenge := range tt.challenges {
+						w.Header().Add("WWW-Authenticate", challenge)
+					}
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+			}))
+			defer server.Close()
+
+			client := &managementClient{baseURL: server.URL, username: "user", password: "password", httpClient: server.Client()}
+			_, _, err := client.doJSON(context.Background(), http.MethodPost, "/manage/v2/groups", nil, map[string]string{"group-name": "DynamicEval"}, http.StatusCreated)
+			if tt.reject {
+				if err == nil || !strings.Contains(err.Error(), "status 401") {
+					t.Errorf("expected explicit unauthorized error, got %v", err)
+				}
+			} else if err != nil {
+				t.Errorf("authenticated request failed: %v", err)
+			}
+			if calls != tt.wantCalls {
+				t.Errorf("expected %d requests, got %d", tt.wantCalls, calls)
+			}
+		})
+	}
+}
+
 func TestDoJSONRetriesWithDigestAuthChallenge(t *testing.T) {
 	t.Parallel()
 

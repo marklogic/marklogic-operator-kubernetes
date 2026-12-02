@@ -138,6 +138,22 @@ func (s *stubDynamicManagementClient) ListGroupHosts(ctx context.Context, groupN
 	return s.listGroupFn(groupName)
 }
 
+func (s *stubDynamicManagementClient) ObserveHostWorkload(ctx context.Context, group, hostname string) (mlmanage.HostWorkload, error) {
+	return mlmanage.HostWorkload{}, errors.New("workload observation is not configured")
+}
+
+func (s *stubDynamicManagementClient) HostPresent(ctx context.Context, group, hostname, id string) (bool, error) {
+	return false, errors.New("membership observation is not configured")
+}
+
+func (s *stubDynamicManagementClient) RemoveHost(ctx context.Context, id string) error {
+	return errors.New("membership removal is not configured")
+}
+
+func (s *stubDynamicManagementClient) GetHostOnline(ctx context.Context, hostID string) (bool, error) {
+	return false, errors.New("host status is not configured")
+}
+
 func (s *stubDynamicManagementClient) RemoveDynamicHost(ctx context.Context, clusterName, hostID string) error {
 	if s.removeFn != nil {
 		return s.removeFn(clusterName, hostID)

@@ -2,13 +2,148 @@ package v1
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
+	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/defaulting"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/pruning"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 )
 
+func TestDynamicDrainCheckpointSchemas(t *testing.T) {
+	var native apiextensionsv1.JSONSchemaProps
+	for index, path := range []string{
+		"../../config/crd/bases/marklogic.progress.com_marklogicgroups.yaml",
+		"../../charts/marklogic-operator-kubernetes/templates/marklogicgroup-crd.yaml",
+	} {
+		crd := readStorageCRD(t, path)
+		status := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"]
+		drain := status.Properties["dynamic"].Properties["drain"]
+		if index == 0 {
+			native = drain
+		} else if !reflect.DeepEqual(native, drain) {
+			t.Fatal("native and Helm retirement checkpoint schemas differ")
+		}
+		var internal apiextensions.JSONSchemaProps
+		if err := apiextensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(&status, &internal, nil); err != nil {
+			t.Fatal(err)
+		}
+		structural, err := schema.NewStructural(&internal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		validator, _, err := validation.NewSchemaValidator(&internal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy := &DynamicDrainStatus{
+			Phase: "DeletingPod", PodName: "enode-1", PodUID: "pod-uid", Hostname: "enode-1.enode.ml.svc.cluster.local",
+			HostID: "11167043736970146857", GroupName: "enode", StatefulSetUID: "sts-uid",
+			ClusterName: "cluster", ClusterUID: "cluster-uid", FromReplicas: 2, PVCBacked: false, ObservedAt: metav1.Now(),
+		}
+		prepared, removing := legacy.DeepCopy(), legacy.DeepCopy()
+		prepared.Phase, removing.Phase = "Prepared", "RemovingHost"
+		now := metav1.Now()
+		canonical := &DynamicDrainStatus{
+			OperationID: "enode-1-operation", Attempt: 1, Phase: DynamicDrainPhaseBlocked, ResumePhase: DynamicDrainPhaseRetiringHost,
+			Target: DynamicDrainTarget{PodName: "enode-1", PodUID: "pod-uid", HostID: legacy.HostID, Ordinal: 1,
+				Hostname: legacy.Hostname, StatefulSetUID: "sts-uid", GroupUID: "group-uid", GroupName: "enode",
+				ClusterName: "cluster", ClusterUID: "cluster-uid", PVCBacked: true},
+			StartedAt: &now, Deadline: &now, LastObservationTime: &now,
+			HAProxy: &DynamicDrainHAProxyStatus{State: DynamicDrainObservationVerified, ConfigHash: "hash", ServingPods: 1, ConfirmedPods: 1, OldWorkers: ptr.To(int32(0))},
+			MarkLogic: &DynamicDrainMarkLogicStatus{State: DynamicDrainObservationVerified, HostID: legacy.HostID,
+				ActiveRequests: ptr.To(int64(0)), QueuedTasks: ptr.To(int64(0)), ExecutingTasks: ptr.To(int64(0))},
+			LastError: &DynamicDrainError{Component: "MarkLogic", Reason: "Unavailable", Time: &now},
+			Checkpoint: &DynamicDrainRetirementRecord{RemovalRequested: true, MembershipAction: "Remove", DrainVerifiedAt: &now,
+				ReplicasFrom: 2, ReplicasTo: 1, AuthorizedAt: &now},
+		}
+		for _, checkpoint := range []*DynamicDrainStatus{legacy, prepared, removing, canonical} {
+			value := map[string]any{"dynamic": &DynamicGroupStatus{Drain: checkpoint}}
+			encoded, err := json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var object, original map[string]any
+			if err := json.Unmarshal(encoded, &object); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(encoded, &original); err != nil {
+				t.Fatal(err)
+			}
+			if failures := validation.ValidateCustomResource(field.NewPath("status"), object, validator); len(failures) != 0 {
+				t.Fatalf("retirement checkpoint rejected by %s: %v", path, failures)
+			}
+			pruning.Prune(object, structural, true)
+			if !reflect.DeepEqual(object, original) {
+				t.Fatalf("identity-bound deletion checkpoint was pruned by %s", path)
+			}
+		}
+	}
+}
+
+func TestDynamicDrainConfigurationSchemas(t *testing.T) {
+	for _, kind := range []string{"group", "cluster"} {
+		var native apiextensionsv1.JSONSchemaProps
+		for index, path := range []string{
+			"../../config/crd/bases/marklogic.progress.com_marklogic" + kind + "s.yaml",
+			"../../charts/marklogic-operator-kubernetes/templates/marklogic" + kind + "-crd.yaml",
+		} {
+			crd := readStorageCRD(t, path)
+			spec := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
+			if kind == "cluster" {
+				spec = *spec.Properties["markLogicGroups"].Items.Schema
+			}
+			config := spec.Properties["dynamic"]
+			if index == 0 {
+				native = config
+			} else if !reflect.DeepEqual(native, config) {
+				t.Fatalf("%s native and Helm drain configuration differ", kind)
+			}
+			var internal apiextensions.JSONSchemaProps
+			if err := apiextensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(&config, &internal, nil); err != nil {
+				t.Fatal(err)
+			}
+			structural, err := schema.NewStructural(&internal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			object := map[string]any{}
+			defaulting.Default(object, structural)
+			if object["drainTimeoutSeconds"] != int64(300) && object["drainTimeoutSeconds"] != float64(300) {
+				t.Fatalf("timeout was not defaulted: %v", object)
+			}
+			if object["drainPollIntervalSeconds"] != int64(5) && object["drainPollIntervalSeconds"] != float64(5) {
+				t.Fatalf("poll interval was not defaulted: %v", object)
+			}
+			validator, _, err := validation.NewSchemaValidator(&internal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				field string
+				value float64
+				valid bool
+			}{
+				{"drainTimeoutSeconds", 9, false}, {"drainTimeoutSeconds", 10, true},
+				{"drainTimeoutSeconds", 86400, true}, {"drainTimeoutSeconds", 86401, false},
+				{"drainPollIntervalSeconds", 0, false}, {"drainPollIntervalSeconds", 1, true},
+				{"drainPollIntervalSeconds", 60, true}, {"drainPollIntervalSeconds", 61, false},
+			} {
+				failures := validation.ValidateCustomResource(field.NewPath("dynamic"), map[string]any{tc.field: tc.value}, validator)
+				if (len(failures) == 0) != tc.valid {
+					t.Fatalf("%s %s=%v validation: %v", path, tc.field, tc.value, failures)
+				}
+			}
+		}
+	}
+}
 func TestMarklogicGroupXdqpSSLOnWire(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

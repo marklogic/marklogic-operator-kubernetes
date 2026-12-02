@@ -97,8 +97,8 @@ require a rollout.
 
 * **HAProxy 2.7 or later.** The reloader treats a reload as successful only when the master CLI
   `reload` command answers `Success=1`. HAProxy 2.6 and earlier close the connection without a
-  status, so every reload would look failed, be rolled back, and leave another old worker draining
-  until `hard-stop-after`. Every default image is far newer, but `spec.haproxy.image` lets you pin
+  status, so every reload would look failed, be rolled back, and leave another old worker draining.
+  Every default image is far newer, but `spec.haproxy.image` lets you pin
   an older one: do not.
 * **Retrying a rejected configuration.** A configuration whose activation failed is not applied
   again until the spec changes. This also applies when the configuration is valid but one replica
@@ -131,13 +131,39 @@ by this authentication. Changing the password is applied as a normal hot reload;
 same password again changes nothing.
 
 **Draining workers.** After a reload, a worker of the previous configuration keeps serving its open
-connections. `hard-stop-after` ends it eventually: one hour, or twice the longest of
-`timeout.client` and `timeout.server` if that is larger, so a long request that was in flight
-during a reload is not cut short. Each pod's entry in the `marklogic-haproxy-reload-status`
-ConfigMap shows how many old workers are still draining (`oldWorkers`).
+connections until they finish naturally. Generated configuration deliberately has no
+`hard-stop-after`: a long-running query or load must not be terminated merely because
+a reload happened. Existing client/server idle timeouts still apply. Old workers can
+therefore remain indefinitely and consume resources; monitor `oldWorkers` in each
+pod's entry in the `marklogic-haproxy-reload-status` ConfigMap. Reports include pod
+identity and fresh, verified process observations; a missing or stale report is not
+proof that connections have finished.
 
-On upgrade, the first reconcile changes the generated configuration (the hashed credential and
-`hard-stop-after`); it is applied as a normal hot reload.
+**Dynamic scale-in.** A durable operation drains one highest-ordinal pod at a time,
+independently of busy lower ordinals. It verifies HAProxy exclusion and natural
+old-worker completion, then checks host-specific requests and queued/executing
+Task Server work through the bootstrap APIs using Basic or Digest authentication.
+Fresh identity, workload and routing checks precede irreversible actions; unavailable
+evidence never means idle. EmptyDir membership is removed and absence confirmed;
+PVC-backed membership and PVC contents are retained, with `Retain` policies and
+safe owner references required. The StatefulSet is reduced by exactly one and only
+the operator's matching cleanup finalizer is released.
+
+The nine-phase `status.dynamic.drain` operation exposes group conditions
+`DynamicDrainInProgress`, `DynamicDrainBlocked` and `DynamicDrainReady`, plus a parent
+`DynamicScaleInBlocked` summary. The default 300-second timeout blocks rather than
+forces deletion; polling defaults to five seconds. Explicit retries and verified
+pre-commit cancellation are supported. Committed retirement finishes before normal
+scale-up. Standalone and HAProxy-disabled groups still require MarkLogic checks;
+direct/other-proxy traffic remains outside routing control. Install updated CRDs
+before the operator; legacy checkpoints migrate automatically. E2E and real PVC-reuse
+validation remain deferred. See the [implementation and recovery guide](docs/dynamic-enode-graceful-drain.md).
+
+Removing a previously generated `hard-stop-after` is itself a hot reload. Workers
+already started with that directive retain their original policy; it cannot be
+revoked retroactively by a new configuration. The one-time migration to sidecar-based
+reloads and other pod-template changes still require a rollout. Neither an upgrade
+nor infrastructure failure can be described as guaranteed connection-preserving.
 
 ### Install MarkLogic Cluster
 Once MarkLogic Operator Pod is running, use your custom manifests or choose from sample manifests from this repository located in the `./config/samples` directory.

@@ -186,6 +186,13 @@ func (oc *OperatorContext) ReconcileDynamicGroupConfig() result.ReconcileResult 
 			bootstrapHostSeen = true
 		}
 		if isBootstrapHostStatus(host.Name, bootstrapHost) && !host.Online {
+			online, probeErr := adminClient.GetHostOnline(oc.Ctx, host.Name)
+			if probeErr != nil {
+				return result.Error(fmt.Errorf("confirming bootstrap host online: %w", probeErr))
+			}
+			if online {
+				continue
+			}
 			if oc.shouldSuppressBootstrapHostOfflineDegrade() {
 				return result.RequeueSoon(5)
 			}
@@ -416,6 +423,9 @@ func (oc *OperatorContext) reconcileDynamicLifecycle(groupClient mlmanage.Client
 	hostStatuses = pruneRemovedHostStatuses(hostStatuses, pods, members)
 	hostStatuses = markDynamicPodStartupTimeouts(oc.MarklogicGroup, pods, hostStatuses, time.Now())
 
+	if step, handled := oc.reconcileDynamicDrain(groupClient, clusterName, groupName, desiredReplicas, pods, members, hostStatuses, localReadyReplicas, readyReplicas); handled {
+		return step
+	}
 	if desiredReplicas < int32(len(members)) || hasPodsAboveDesiredOrdinal(pods, desiredReplicas) {
 		return oc.reconcileDynamicScaleDown(groupClient, clusterName, groupName, desiredReplicas, false, pods, members, hostStatuses, localReadyReplicas, readyReplicas)
 	}
@@ -947,6 +957,14 @@ func (oc *OperatorContext) setDynamicStatus(phase, reason, message string, boots
 }
 
 func (oc *OperatorContext) setDynamicStatusDetailed(phase, reason, message string, bootstrapReady, configured, dynamicHostsEnabled bool, desiredReplicas, localReadyReplicas, readyReplicas int32, hosts []marklogicv1.DynamicHostStatus) error {
+	var drain *marklogicv1.DynamicDrainStatus
+	if current := oc.MarklogicGroup.Status.Dynamic; current != nil {
+		drain = current.Drain
+	}
+	return oc.writeDynamicStatus(phase, reason, message, bootstrapReady, configured, dynamicHostsEnabled, desiredReplicas, localReadyReplicas, readyReplicas, hosts, drain)
+}
+
+func (oc *OperatorContext) writeDynamicStatus(phase, reason, message string, bootstrapReady, configured, dynamicHostsEnabled bool, desiredReplicas, localReadyReplicas, readyReplicas int32, hosts []marklogicv1.DynamicHostStatus, drain *marklogicv1.DynamicDrainStatus) error {
 	current := oc.MarklogicGroup.Status.Dynamic
 	now := metav1.Now()
 
@@ -972,18 +990,40 @@ func (oc *OperatorContext) setDynamicStatusDetailed(phase, reason, message strin
 		LocalReadyReplicas:  localReadyReplicas,
 		ReadyReplicas:       readyReplicas,
 		Hosts:               hosts,
+		Drain:               drain,
 	}
-	dynamicUnchanged := current != nil && current.Phase == next.Phase && current.Reason == next.Reason && current.Message == next.Message && dynamicTimestampEqual(current.LastTransitionTime, next.LastTransitionTime) && current.BootstrapReady == next.BootstrapReady && current.Configured == next.Configured && current.DynamicHostsEnabled == next.DynamicHostsEnabled && current.DesiredReplicas == next.DesiredReplicas && current.LocalReadyReplicas == next.LocalReadyReplicas && current.ReadyReplicas == next.ReadyReplicas && reflect.DeepEqual(current.Hosts, next.Hosts)
+	var currentDrain *marklogicv1.DynamicDrainStatus
+	if current != nil {
+		currentDrain = current.Drain
+	}
+	drainChanged := !reflect.DeepEqual(currentDrain, drain)
+	dynamicUnchanged := current != nil && current.Phase == next.Phase && current.Reason == next.Reason && current.Message == next.Message && dynamicTimestampEqual(current.LastTransitionTime, next.LastTransitionTime) && current.BootstrapReady == next.BootstrapReady && current.Configured == next.Configured && current.DynamicHostsEnabled == next.DynamicHostsEnabled && current.DesiredReplicas == next.DesiredReplicas && current.LocalReadyReplicas == next.LocalReadyReplicas && current.ReadyReplicas == next.ReadyReplicas && reflect.DeepEqual(current.Hosts, next.Hosts) && !drainChanged
 
 	patch := client.MergeFrom(oc.MarklogicGroup.DeepCopy())
+	if drainChanged {
+		patch = client.MergeFromWithOptions(oc.MarklogicGroup.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	}
 	conditionChanged := oc.upsertDynamicHostsReadyCondition(next, now)
+	if oc.upsertDynamicDrainConditions(drain, now) {
+		conditionChanged = true
+	}
 	if dynamicUnchanged && !conditionChanged {
 		return nil
 	}
 
 	oc.MarklogicGroup.Status.Dynamic = next
+	expectedDrain := drain.DeepCopy()
 	if err := oc.Client.Status().Patch(oc.Ctx, oc.MarklogicGroup, patch); err != nil {
 		return err
+	}
+	if drainChanged {
+		currentGroup := &marklogicv1.MarklogicGroup{}
+		if err := oc.drainReader().Get(oc.Ctx, client.ObjectKeyFromObject(oc.MarklogicGroup), currentGroup); err != nil {
+			return err
+		}
+		if err := validateDrainRecord(expectedDrain, dynamicDrainRecord(currentGroup)); err != nil {
+			return err
+		}
 	}
 	oc.emitDynamicLifecycleEvent(current, next)
 	return nil

@@ -24,6 +24,8 @@ import (
 )
 
 type Client interface {
+	WorkloadClient
+	HostRetirementClient
 	ListHostsStatus(ctx context.Context) ([]HostStatus, error)
 	GetHostGroupName(ctx context.Context, hostName string) (string, error)
 	GetGroup(ctx context.Context, groupName string) (GroupInfo, error)
@@ -35,6 +37,7 @@ type Client interface {
 	RequestDynamicHostToken(ctx context.Context, clusterName, groupName, hostFQDN, duration string) (string, error)
 	JoinDynamicHost(ctx context.Context, hostFQDN, token string) error
 	ListGroupHosts(ctx context.Context, groupName string) ([]GroupHost, error)
+	GetHostOnline(ctx context.Context, hostID string) (bool, error)
 	RemoveDynamicHost(ctx context.Context, clusterName, hostID string) error
 	ImportCertificateAuthority(ctx context.Context, authorityPEM string) error
 	EnsureOAuthExternalSecurity(ctx context.Context, config OAuthExternalSecurityConfig) error
@@ -454,7 +457,15 @@ func (c *managementClient) ListGroupHosts(ctx context.Context, groupName string)
 	}
 
 	var payload any
-	if err := json.Unmarshal(data, &payload); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&payload); err != nil {
+		return nil, err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("unexpected extra JSON value in group hosts response")
+		}
 		return nil, err
 	}
 	items := extractHostItems(payload)
@@ -774,20 +785,35 @@ func (c *managementClient) doRequestWithAuth(ctx context.Context, method, endpoi
 		return resp, nil
 	}
 
-	digestHeader := buildDigestAuthorizationHeader(resp.Header.Get("WWW-Authenticate"), method, req.URL.RequestURI(), c.username, c.password)
-	if digestHeader == "" {
+	digestHeader := ""
+	basicOffered := false
+	for _, challenge := range resp.Header.Values("WWW-Authenticate") {
+		digestHeader = buildDigestAuthorizationHeader(challenge, method, req.URL.RequestURI(), c.username, c.password)
+		if digestHeader != "" {
+			break
+		}
+		scheme := strings.Fields(challenge)
+		if len(scheme) > 0 && strings.EqualFold(scheme[0], "Basic") {
+			basicOffered = true
+		}
+	}
+	if digestHeader == "" && !basicOffered {
 		return resp, nil
 	}
 	if closeErr := resp.Body.Close(); closeErr != nil {
 		return nil, closeErr
 	}
 
-	digestReq, err := newRequest(ctx, method, endpoint, headers, body)
+	authReq, err := newRequest(ctx, method, endpoint, headers, body)
 	if err != nil {
 		return nil, err
 	}
-	digestReq.Header.Set("Authorization", digestHeader)
-	return c.httpClient.Do(digestReq)
+	if digestHeader != "" {
+		authReq.Header.Set("Authorization", digestHeader)
+	} else {
+		authReq.SetBasicAuth(c.username, c.password)
+	}
+	return c.httpClient.Do(authReq)
 }
 
 func newRequest(ctx context.Context, method, endpoint string, headers map[string]string, body []byte) (*http.Request, error) {

@@ -817,6 +817,11 @@ Failure behavior:
 
 ### Dynamic Scale-Down Workflow
 
+The implemented phase/status, timeout/retry, cancellation and upgrade contract is
+defined in the [graceful-drain guide](../dynamic-enode-graceful-drain.md).
+It applies to standalone and HAProxy-disabled groups as well as cluster-owned
+HAProxy-enabled groups. Manual deletion, eviction and outages are separate paths.
+
 Entry criteria:
 
 1.  Desired replicas < number of currently joined hosts.
@@ -824,11 +829,13 @@ Entry criteria:
 
 Phase: `Reconciling` (scale-down sub-activity; `message` indicates scale-down)
 
-#### Step 1: Identify Hosts to Remove
+#### Step 1: Hold Replicas and Drain One Target
 
-1.  Compute the highest ordinal Pods above the desired replica count.
-2.  Resolve the corresponding `hostId` values from `status.dynamic.hosts[]`.
-3.  Determine the resolved main datadir storage mode for those ordinals from the group's effective `persistence.enabled` setting.
+1.  Hold the live StatefulSet count and persist an operation for its highest ordinal above the desired count.
+2.  Resolve the exact pod UID, FQDN and current MarkLogic host ID through fresh observations, not status alone.
+3.  Exclude HAProxy routes and verify all current reports and naturally finished old workers, or explicitly record routing as not applicable.
+4.  Require zero active requests and queued/executing tasks for this target. Lower retiring ordinals may remain busy.
+5.  Revalidate identity, routing, workload and PVC retention before irreversible actions.
 
 Note: Scale-down removes only the highest-ordinal hosts. If a lower-ordinal host (e.g., pod-2 in a 5-replica group) is in `Failed` state, it persists until the user scales below that ordinal or manually intervenes. The `Degraded` phase remains active as long as any `Failed` host exists in the group.
 
@@ -838,24 +845,23 @@ The leader-elected controller replica branches on the resolved storage mode.
 
 For `EmptyDir`-backed hosts:
 
-1.  Call `DELETE /manage/v2/clusters/{cluster-name}/dynamic-hosts` with the host IDs to remove.
-2.  Wait for a successful response.
-3.  Update each host state to `Removed`.
-4.  Remove the dynamic cleanup finalizer from successfully deregistered Pods.
+1.  Persist removal intent for the one target before calling `DELETE /manage/v2/clusters/{cluster-name}/dynamic-hosts`.
+2.  Confirm exact target absence, including after an uncertain DELETE outcome; HTTP success alone is insufficient.
+3.  Keep routing excluded and retain the checkpoint until pod disappearance is confirmed.
 
 For PVC-backed hosts:
 
 1.  Do not call the dynamic-host remove API during ordinary replica scale-down.
 2.  Preserve the host's `hostId` and MarkLogic registration.
-3.  Update each retained host state to `Retained`.
-4.  Remove the dynamic cleanup finalizer from the Pods being scaled down so Kubernetes can terminate them.
+3.  Enforce both StatefulSet PVC policies as `Retain` and wait for unsafe garbage-collection owner references to disappear.
+4.  Preserve PVC identity, contents and configuration; never delete/reset the claim during ordinary scale-down.
 
 #### Step 3: Scale Down the StatefulSet
 
-1.  Reduce the StatefulSet replica count to the desired value.
-2.  Allow Kubernetes to delete Pods whose finalizers have been removed.
-3.  Remove deleted `EmptyDir`-backed hosts from `status.dynamic.hosts[]`.
-4.  Keep PVC-backed retained hosts in `status.dynamic.hosts[]` with state `Retained`.
+1.  Persist and apply exactly one replica reduction after fresh action-boundary checks, not the full desired reduction.
+2.  Recover uncertain updates by exact StatefulSet UID and recorded from/to counts; never decrement twice.
+3.  Release only the operator's finalizer on the matching pod UID, preserving other finalizers, and wait for disappearance.
+4.  Update removed/retained membership status and repeat with a fresh operation if further scale-in is requested.
 
 #### Step 4: Update Group Status
 

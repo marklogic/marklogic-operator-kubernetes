@@ -155,30 +155,17 @@ func TestInvalidStatsCredentialsFailTheReconcileWithAnExplanation(t *testing.T) 
 	}
 }
 
-func TestHardStopAfterBoundsDrainingWithoutCuttingLongRequests(t *testing.T) {
+func TestGeneratedHAProxyConfigDoesNotForceDrainingConnectionsToStop(t *testing.T) {
 	cr := newReloadHarness(t).cc.MarklogicCluster.DeepCopy()
 	for _, tc := range []struct {
 		client, server int32
-		want           int
 	}{
-		{0, 0, 3600}, {60, 60, 3600}, {600, 600, 3600}, {1800, 600, 3600}, {3000, 600, 6000}, {600, 7200, 14400},
+		{60, 60}, {600, 600}, {3000, 600}, {600, 7200},
 	} {
 		cr.Spec.HAProxy.Timeout.Client, cr.Spec.HAProxy.Timeout.Server = tc.client, tc.server
-		if got := haproxyHardStopAfter(cr); got != tc.want {
-			t.Fatalf("timeouts %d/%d: got %d want %d", tc.client, tc.server, got, tc.want)
+		if cfg := render(cr); strings.Contains(cfg, "hard-stop-after") {
+			t.Fatalf("timeouts %d/%d must not impose an old-worker lifetime:\n%s", tc.client, tc.server, cfg)
 		}
-	}
-	cr.Spec.HAProxy.Timeout.Client, cr.Spec.HAProxy.Timeout.Server = 600, 600
-	cfg := render(cr)
-	if strings.Count(cfg, "hard-stop-after") != 1 {
-		t.Fatalf("expected exactly one hard-stop-after:\n%s", cfg)
-	}
-	global := cfg[strings.Index(cfg, "global"):strings.Index(cfg, "defaults")]
-	if !strings.Contains(global, "  hard-stop-after 3600s\n") {
-		t.Fatalf("hard-stop-after belongs in the global section:\n%s", global)
-	}
-	if haproxyHardStopAfter(&marklogicv1.MarklogicCluster{}) != 3600 {
-		t.Fatal("a cluster without HAProxy settings must not panic")
 	}
 }
 

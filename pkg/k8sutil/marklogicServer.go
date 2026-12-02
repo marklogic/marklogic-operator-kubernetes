@@ -215,19 +215,23 @@ func (cc *ClusterContext) ReconsileMarklogicCluster() (reconcile.Result, error) 
 				logger.Error(err, "Existing MarkLogicGroup cannot be reconciled to desired immutable spec")
 				return result.Error(err).Output()
 			}
-			if token, exists := currentMlg.Annotations[volumeAttributesClassAdmissionRetryAnnotation]; exists {
-				if _, requested := markLogicGroupDef.Annotations[volumeAttributesClassAdmissionRetryAnnotation]; !requested {
-					if markLogicGroupDef.Annotations == nil {
-						markLogicGroupDef.Annotations = map[string]string{}
+			// Retry tokens are set directly on the child group and must survive parent updates.
+			for _, annotation := range []string{volumeAttributesClassAdmissionRetryAnnotation, DynamicDrainRetryAnnotation} {
+				if token, exists := currentMlg.Annotations[annotation]; exists {
+					if _, requested := markLogicGroupDef.Annotations[annotation]; !requested {
+						if markLogicGroupDef.Annotations == nil {
+							markLogicGroupDef.Annotations = map[string]string{}
+						}
+						markLogicGroupDef.Annotations[annotation] = token
 					}
-					markLogicGroupDef.Annotations[volumeAttributesClassAdmissionRetryAnnotation] = token
 				}
 			}
 
 			patchDiff, err := patch.DefaultPatchMaker.Calculate(currentMlg, markLogicGroupDef,
 				patch.IgnoreStatusFields(),
 				patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
-				patch.IgnoreField("kind"))
+				patch.IgnoreField("kind"),
+				patch.IgnoreField("apiVersion"))
 
 			if err != nil {
 				logger.Error(err, "Error calculating patch")
@@ -238,10 +242,14 @@ func (cc *ClusterContext) ReconsileMarklogicCluster() (reconcile.Result, error) 
 				// currentMlg.Spec = markLogicGroupDef.Spec
 				// currentMlg.ObjectMeta.Labels = markLogicGroupDef.ObjectMeta.Labels
 				// currentMlg.ObjectMeta.Annotations = markLogicGroupDef.ObjectMeta.Annotations
-				markLogicGroupDef.ObjectMeta.ResourceVersion = currentMlg.ObjectMeta.ResourceVersion
+				// The last-applied annotation must not record the resourceVersion, or every later
+				// comparison differs and the group is updated on every reconcile.
 				if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(markLogicGroupDef); err != nil {
 					logger.Error(err, "Failed to set last applied annotation")
 				}
+				markLogicGroupDef.ObjectMeta.ResourceVersion = currentMlg.ObjectMeta.ResourceVersion
+				// A full update would otherwise drop the finalizers that the group controller owns.
+				markLogicGroupDef.ObjectMeta.Finalizers = currentMlg.ObjectMeta.Finalizers
 				err := cc.Client.Update(cc.Ctx, markLogicGroupDef)
 				if err != nil {
 					logger.Error(err, "Error updating MarklogicGroup")

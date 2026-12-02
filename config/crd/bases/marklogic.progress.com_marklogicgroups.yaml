@@ -3366,6 +3366,25 @@ spec:
                 type: boolean
               dynamic:
                 properties:
+                  drainPollIntervalSeconds:
+                    default: 5
+                    description: |-
+                      DrainPollIntervalSeconds is the interval between drain observations while work is still running.
+                      Transient failures back off exponentially from this interval up to 30 seconds.
+                    format: int32
+                    maximum: 60
+                    minimum: 1
+                    type: integer
+                  drainTimeoutSeconds:
+                    default: 300
+                    description: |-
+                      DrainTimeoutSeconds bounds how long one planned scale-in operation may wait for its dynamic host
+                      to drain. A timeout blocks the operation; it never authorizes pod deletion.
+                      The value is captured when an operation attempt starts.
+                    format: int32
+                    maximum: 86400
+                    minimum: 10
+                    type: integer
                   tokenDuration:
                     default: PT15M
                     pattern: ^$|^P(?:[0-9]+Y)?(?:[0-9]+M)?(?:[0-9]+W)?(?:[0-9]+D)?(?:T(?:[0-9]+H)?(?:[0-9]+M)?(?:[0-9]+(?:\.[0-9]+)?S)?)?$
@@ -5423,6 +5442,241 @@ spec:
                   desiredReplicas:
                     format: int32
                     type: integer
+                  drain:
+                    description: |-
+                      DynamicDrainStatus records one retirement. Flat identity fields are retained
+                      for upgrading legacy checkpoints; new operations use Target and Checkpoint.
+                    properties:
+                      attempt:
+                        format: int32
+                        type: integer
+                      clusterName:
+                        type: string
+                      clusterUID:
+                        description: |-
+                          UID is a type that holds unique ID values, including UUIDs.  Because we
+                          don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                          intent and helps make sure that UIDs and names do not get conflated.
+                        type: string
+                      completedAt:
+                        format: date-time
+                        type: string
+                      deadline:
+                        format: date-time
+                        type: string
+                      fromReplicas:
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      groupName:
+                        type: string
+                      haproxy:
+                        properties:
+                          configHash:
+                            type: string
+                          confirmedPods:
+                            format: int32
+                            type: integer
+                          lastSuccessfulCheck:
+                            format: date-time
+                            type: string
+                          message:
+                            type: string
+                          oldWorkers:
+                            format: int32
+                            type: integer
+                          servingPods:
+                            format: int32
+                            type: integer
+                          state:
+                            enum:
+                            - Unknown
+                            - Verified
+                            - NotApplicable
+                            type: string
+                        type: object
+                      heldReplicas:
+                        format: int32
+                        type: integer
+                      hostId:
+                        type: string
+                      hostname:
+                        type: string
+                      lastError:
+                        properties:
+                          component:
+                            type: string
+                          message:
+                            type: string
+                          reason:
+                            type: string
+                          time:
+                            format: date-time
+                            type: string
+                        type: object
+                      lastHandledRetryToken:
+                        type: string
+                      lastObservationTime:
+                        format: date-time
+                        type: string
+                      lastTransitionTime:
+                        format: date-time
+                        type: string
+                      marklogic:
+                        properties:
+                          activeRequests:
+                            format: int64
+                            type: integer
+                          executingTasks:
+                            format: int64
+                            type: integer
+                          hostId:
+                            type: string
+                          lastSuccessfulCheck:
+                            format: date-time
+                            type: string
+                          message:
+                            type: string
+                          queuedTasks:
+                            format: int64
+                            type: integer
+                          state:
+                            enum:
+                            - Unknown
+                            - Verified
+                            - NotApplicable
+                            type: string
+                        type: object
+                      message:
+                        type: string
+                      nextRetryAt:
+                        format: date-time
+                        type: string
+                      observedAt:
+                        format: date-time
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        type: integer
+                      operationId:
+                        type: string
+                      phase:
+                        description: |-
+                          DynamicDrainPhase is the phase of a planned scale-in, including legacy phases
+                          accepted during checkpoint migration.
+                        enum:
+                        - Prepared
+                        - RemovingHost
+                        - Pending
+                        - DrainingHAProxy
+                        - WaitingForWork
+                        - RetiringHost
+                        - DeletingPod
+                        - Completed
+                        - Blocked
+                        - Cancelling
+                        - Cancelled
+                        type: string
+                      podName:
+                        type: string
+                      podUID:
+                        description: |-
+                          UID is a type that holds unique ID values, including UUIDs.  Because we
+                          don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                          intent and helps make sure that UIDs and names do not get conflated.
+                        type: string
+                      pvcBacked:
+                        type: boolean
+                      reason:
+                        type: string
+                      requestedReplicas:
+                        format: int32
+                        type: integer
+                      resumePhase:
+                        description: |-
+                          DynamicDrainPhase is the phase of a planned scale-in, including legacy phases
+                          accepted during checkpoint migration.
+                        enum:
+                        - Prepared
+                        - RemovingHost
+                        - Pending
+                        - DrainingHAProxy
+                        - WaitingForWork
+                        - RetiringHost
+                        - DeletingPod
+                        - Completed
+                        - Blocked
+                        - Cancelling
+                        - Cancelled
+                        type: string
+                      retirementCheckpoint:
+                        properties:
+                          authorizedAt:
+                            format: date-time
+                            type: string
+                          drainVerifiedAt:
+                            format: date-time
+                            type: string
+                          membershipAction:
+                            type: string
+                          membershipConfirmedAt:
+                            format: date-time
+                            type: string
+                          removalRequested:
+                            type: boolean
+                          replicasFrom:
+                            format: int32
+                            type: integer
+                          replicasTo:
+                            format: int32
+                            type: integer
+                        type: object
+                      retryCount:
+                        format: int32
+                        type: integer
+                      startedAt:
+                        format: date-time
+                        type: string
+                      statefulSetUID:
+                        description: |-
+                          UID is a type that holds unique ID values, including UUIDs.  Because we
+                          don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                          intent and helps make sure that UIDs and names do not get conflated.
+                        type: string
+                      target:
+                        properties:
+                          clusterName:
+                            type: string
+                          clusterUID:
+                            type: string
+                          groupName:
+                            type: string
+                          groupUID:
+                            type: string
+                          hostId:
+                            type: string
+                          hostname:
+                            type: string
+                          ordinal:
+                            format: int32
+                            type: integer
+                          podName:
+                            type: string
+                          podUID:
+                            type: string
+                          pvcBacked:
+                            type: boolean
+                          statefulSetUID:
+                            type: string
+                        type: object
+                      timeoutSeconds:
+                        format: int32
+                        type: integer
+                      trafficRestoreAuthorized:
+                        type: boolean
+                    required:
+                    - phase
+                    type: object
                   dynamicHostsEnabled:
                     type: boolean
                   hosts:
