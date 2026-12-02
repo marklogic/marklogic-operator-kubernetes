@@ -3359,6 +3359,25 @@ spec:
                 type: boolean
               dynamic:
                 properties:
+                  drainPollIntervalSeconds:
+                    default: 5
+                    description: |-
+                      DrainPollIntervalSeconds is the interval between drain observations while work is still running.
+                      Transient failures back off exponentially from this interval up to 30 seconds.
+                    format: int32
+                    maximum: 60
+                    minimum: 1
+                    type: integer
+                  drainTimeoutSeconds:
+                    default: 300
+                    description: |-
+                      DrainTimeoutSeconds bounds how long one planned scale-in operation may wait for its dynamic host
+                      to drain. A timeout blocks the operation; it never authorizes pod deletion.
+                      The value is captured when an operation attempt starts.
+                    format: int32
+                    maximum: 86400
+                    minimum: 10
+                    type: integer
                   tokenDuration:
                     default: PT15M
                     pattern: ^$|^P(?:[0-9]+Y)?(?:[0-9]+M)?(?:[0-9]+W)?(?:[0-9]+D)?(?:T(?:[0-9]+H)?(?:[0-9]+M)?(?:[0-9]+(?:\.[0-9]+)?S)?)?$
@@ -5408,6 +5427,222 @@ spec:
                   desiredReplicas:
                     format: int32
                     type: integer
+                  drain:
+                    description: Drain records the active or most recent planned scale-in
+                      operation.
+                    properties:
+                      attempt:
+                        description: Attempt starts at 1 and increases only when an
+                          explicit retry is accepted.
+                        format: int32
+                        type: integer
+                      completedAt:
+                        format: date-time
+                        type: string
+                      deadline:
+                        format: date-time
+                        type: string
+                      haproxy:
+                        description: DynamicDrainHAProxyStatus records whether every
+                          serving HAProxy instance excludes the target.
+                        properties:
+                          configHash:
+                            description: ConfigHash is the committed HAProxy configuration
+                              that was verified.
+                            type: string
+                          confirmedPods:
+                            format: int32
+                            type: integer
+                          lastSuccessfulCheck:
+                            format: date-time
+                            type: string
+                          message:
+                            type: string
+                          oldWorkers:
+                            description: OldWorkers counts workers of earlier configurations
+                              that may still hold connections to the target.
+                            format: int32
+                            type: integer
+                          servingPods:
+                            description: ServingPods and ConfirmedPods count HAProxy
+                              pods able to serve and those confirmed to exclude the
+                              target.
+                            format: int32
+                            type: integer
+                          state:
+                            description: DynamicDrainObservationState says whether
+                              an observation is fresh, complete evidence.
+                            enum:
+                            - Unknown
+                            - Verified
+                            - NotApplicable
+                            type: string
+                        type: object
+                      heldReplicas:
+                        description: HeldReplicas is the StatefulSet replica count
+                          held until this operation authorizes one deletion.
+                        format: int32
+                        type: integer
+                      lastError:
+                        description: DynamicDrainError is a sanitized description
+                          of the last failure.
+                        properties:
+                          component:
+                            type: string
+                          message:
+                            type: string
+                          reason:
+                            type: string
+                          time:
+                            format: date-time
+                            type: string
+                        type: object
+                      lastHandledRetryToken:
+                        description: LastHandledRetryToken is the last consumed value
+                          of the drain-retry annotation.
+                        type: string
+                      lastObservationTime:
+                        format: date-time
+                        type: string
+                      lastTransitionTime:
+                        format: date-time
+                        type: string
+                      marklogic:
+                        description: DynamicDrainMarkLogicStatus records the work
+                          observed on the target host. Unknown counters are absent.
+                        properties:
+                          activeRequests:
+                            format: int64
+                            type: integer
+                          executingTasks:
+                            format: int64
+                            type: integer
+                          hostId:
+                            type: string
+                          lastSuccessfulCheck:
+                            format: date-time
+                            type: string
+                          message:
+                            type: string
+                          queuedTasks:
+                            format: int64
+                            type: integer
+                          state:
+                            description: DynamicDrainObservationState says whether
+                              an observation is fresh, complete evidence.
+                            enum:
+                            - Unknown
+                            - Verified
+                            - NotApplicable
+                            type: string
+                        type: object
+                      message:
+                        type: string
+                      nextRetryAt:
+                        format: date-time
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        type: integer
+                      operationId:
+                        description: OperationID identifies one target retirement;
+                          it never changes for that target.
+                        type: string
+                      phase:
+                        description: DynamicDrainPhase is the phase of a planned dynamic-host
+                          scale-in operation.
+                        enum:
+                        - Pending
+                        - DrainingHAProxy
+                        - WaitingForWork
+                        - RetiringHost
+                        - DeletingPod
+                        - Completed
+                        - Blocked
+                        - Cancelling
+                        - Cancelled
+                        type: string
+                      reason:
+                        type: string
+                      requestedReplicas:
+                        description: RequestedReplicas is the desired replica count
+                          last evaluated for this operation.
+                        format: int32
+                        type: integer
+                      resumePhase:
+                        description: ResumePhase is the phase interrupted by Blocked.
+                        enum:
+                        - Pending
+                        - DrainingHAProxy
+                        - WaitingForWork
+                        - RetiringHost
+                        - DeletingPod
+                        - Completed
+                        - Blocked
+                        - Cancelling
+                        - Cancelled
+                        type: string
+                      retirementCheckpoint:
+                        description: DynamicDrainRetirementRecord is the identity-bound
+                          evidence and intent persisted before retirement.
+                        properties:
+                          authorizedAt:
+                            format: date-time
+                            type: string
+                          drainVerifiedAt:
+                            format: date-time
+                            type: string
+                          membershipAction:
+                            description: MembershipAction is Remove or Retain.
+                            type: string
+                          membershipConfirmedAt:
+                            format: date-time
+                            type: string
+                          replicasFrom:
+                            description: ReplicasFrom and ReplicasTo describe the
+                              single authorized StatefulSet reduction.
+                            format: int32
+                            type: integer
+                          replicasTo:
+                            format: int32
+                            type: integer
+                        type: object
+                      retryCount:
+                        description: RetryCount counts consecutive transient failures
+                          within the attempt.
+                        format: int32
+                        type: integer
+                      startedAt:
+                        format: date-time
+                        type: string
+                      target:
+                        description: DynamicDrainTarget binds an operation to one
+                          pod, StatefulSet and MarkLogic host.
+                        properties:
+                          hostId:
+                            type: string
+                          hostname:
+                            type: string
+                          ordinal:
+                            format: int32
+                            type: integer
+                          podName:
+                            type: string
+                          podUID:
+                            type: string
+                          statefulSetUID:
+                            type: string
+                        type: object
+                      timeoutSeconds:
+                        description: TimeoutSeconds is the drain timeout captured
+                          for the current attempt.
+                        format: int32
+                        type: integer
+                      trafficRestoreAuthorized:
+                        description: TrafficRestoreAuthorized lets HAProxy route to
+                          the target again during a verified cancellation.
+                        type: boolean
+                    type: object
                   dynamicHostsEnabled:
                     type: boolean
                   hosts:

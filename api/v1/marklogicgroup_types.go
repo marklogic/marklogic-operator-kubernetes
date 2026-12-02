@@ -320,6 +320,132 @@ type DynamicGroupStatus struct {
 	LocalReadyReplicas  int32               `json:"localReadyReplicas,omitempty"`
 	ReadyReplicas       int32               `json:"readyReplicas,omitempty"`
 	Hosts               []DynamicHostStatus `json:"hosts,omitempty"`
+	// Drain records the active or most recent planned scale-in operation.
+	// +optional
+	Drain *DynamicDrainStatus `json:"drain,omitempty"`
+}
+
+// DynamicDrainPhase is the phase of a planned dynamic-host scale-in operation.
+// +kubebuilder:validation:Enum=Pending;DrainingHAProxy;WaitingForWork;RetiringHost;DeletingPod;Completed;Blocked;Cancelling;Cancelled
+type DynamicDrainPhase string
+
+const (
+	DynamicDrainPhasePending         DynamicDrainPhase = "Pending"
+	DynamicDrainPhaseDrainingHAProxy DynamicDrainPhase = "DrainingHAProxy"
+	DynamicDrainPhaseWaitingForWork  DynamicDrainPhase = "WaitingForWork"
+	DynamicDrainPhaseRetiringHost    DynamicDrainPhase = "RetiringHost"
+	DynamicDrainPhaseDeletingPod     DynamicDrainPhase = "DeletingPod"
+	DynamicDrainPhaseCompleted       DynamicDrainPhase = "Completed"
+	DynamicDrainPhaseBlocked         DynamicDrainPhase = "Blocked"
+	DynamicDrainPhaseCancelling      DynamicDrainPhase = "Cancelling"
+	DynamicDrainPhaseCancelled       DynamicDrainPhase = "Cancelled"
+)
+
+// DynamicDrainObservationState says whether an observation is fresh, complete evidence.
+// +kubebuilder:validation:Enum=Unknown;Verified;NotApplicable
+type DynamicDrainObservationState string
+
+const (
+	DynamicDrainObservationUnknown       DynamicDrainObservationState = "Unknown"
+	DynamicDrainObservationVerified      DynamicDrainObservationState = "Verified"
+	DynamicDrainObservationNotApplicable DynamicDrainObservationState = "NotApplicable"
+)
+
+// DynamicDrainStatus is the durable record of one planned dynamic-host scale-in operation.
+type DynamicDrainStatus struct {
+	// OperationID identifies one target retirement; it never changes for that target.
+	OperationID string `json:"operationId,omitempty"`
+	// Attempt starts at 1 and increases only when an explicit retry is accepted.
+	Attempt            int32 `json:"attempt,omitempty"`
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// RequestedReplicas is the desired replica count last evaluated for this operation.
+	RequestedReplicas int32 `json:"requestedReplicas,omitempty"`
+	// HeldReplicas is the StatefulSet replica count held until this operation authorizes one deletion.
+	HeldReplicas int32              `json:"heldReplicas,omitempty"`
+	Target       DynamicDrainTarget `json:"target,omitempty"`
+	Phase        DynamicDrainPhase  `json:"phase,omitempty"`
+	// ResumePhase is the phase interrupted by Blocked.
+	// +optional
+	ResumePhase DynamicDrainPhase `json:"resumePhase,omitempty"`
+	Reason      string            `json:"reason,omitempty"`
+	Message     string            `json:"message,omitempty"`
+	// TimeoutSeconds is the drain timeout captured for the current attempt.
+	TimeoutSeconds      int32        `json:"timeoutSeconds,omitempty"`
+	StartedAt           *metav1.Time `json:"startedAt,omitempty"`
+	Deadline            *metav1.Time `json:"deadline,omitempty"`
+	LastTransitionTime  *metav1.Time `json:"lastTransitionTime,omitempty"`
+	LastObservationTime *metav1.Time `json:"lastObservationTime,omitempty"`
+	NextRetryAt         *metav1.Time `json:"nextRetryAt,omitempty"`
+	// RetryCount counts consecutive transient failures within the attempt.
+	RetryCount int32                         `json:"retryCount,omitempty"`
+	HAProxy    *DynamicDrainHAProxyStatus    `json:"haproxy,omitempty"`
+	MarkLogic  *DynamicDrainMarkLogicStatus  `json:"marklogic,omitempty"`
+	LastError  *DynamicDrainError            `json:"lastError,omitempty"`
+	Checkpoint *DynamicDrainRetirementRecord `json:"retirementCheckpoint,omitempty"`
+	// LastHandledRetryToken is the last consumed value of the drain-retry annotation.
+	LastHandledRetryToken string `json:"lastHandledRetryToken,omitempty"`
+	// TrafficRestoreAuthorized lets HAProxy route to the target again during a verified cancellation.
+	TrafficRestoreAuthorized bool         `json:"trafficRestoreAuthorized,omitempty"`
+	CompletedAt              *metav1.Time `json:"completedAt,omitempty"`
+}
+
+// DynamicDrainTarget binds an operation to one pod, StatefulSet and MarkLogic host.
+type DynamicDrainTarget struct {
+	PodName        string `json:"podName,omitempty"`
+	PodUID         string `json:"podUID,omitempty"`
+	Ordinal        int32  `json:"ordinal,omitempty"`
+	Hostname       string `json:"hostname,omitempty"`
+	HostID         string `json:"hostId,omitempty"`
+	StatefulSetUID string `json:"statefulSetUID,omitempty"`
+}
+
+// DynamicDrainHAProxyStatus records whether every serving HAProxy instance excludes the target.
+type DynamicDrainHAProxyStatus struct {
+	State DynamicDrainObservationState `json:"state,omitempty"`
+	// ConfigHash is the committed HAProxy configuration that was verified.
+	ConfigHash string `json:"configHash,omitempty"`
+	// ServingPods and ConfirmedPods count HAProxy pods able to serve and those confirmed to exclude the target.
+	ServingPods   int32 `json:"servingPods,omitempty"`
+	ConfirmedPods int32 `json:"confirmedPods,omitempty"`
+	// OldWorkers counts workers of earlier configurations that may still hold connections to the target.
+	// +optional
+	OldWorkers          *int32       `json:"oldWorkers,omitempty"`
+	Message             string       `json:"message,omitempty"`
+	LastSuccessfulCheck *metav1.Time `json:"lastSuccessfulCheck,omitempty"`
+}
+
+// DynamicDrainMarkLogicStatus records the work observed on the target host. Unknown counters are absent.
+type DynamicDrainMarkLogicStatus struct {
+	State  DynamicDrainObservationState `json:"state,omitempty"`
+	HostID string                       `json:"hostId,omitempty"`
+	// +optional
+	ActiveRequests *int64 `json:"activeRequests,omitempty"`
+	// +optional
+	QueuedTasks *int64 `json:"queuedTasks,omitempty"`
+	// +optional
+	ExecutingTasks      *int64       `json:"executingTasks,omitempty"`
+	Message             string       `json:"message,omitempty"`
+	LastSuccessfulCheck *metav1.Time `json:"lastSuccessfulCheck,omitempty"`
+}
+
+// DynamicDrainError is a sanitized description of the last failure.
+type DynamicDrainError struct {
+	Component string       `json:"component,omitempty"`
+	Reason    string       `json:"reason,omitempty"`
+	Message   string       `json:"message,omitempty"`
+	Time      *metav1.Time `json:"time,omitempty"`
+}
+
+// DynamicDrainRetirementRecord is the identity-bound evidence and intent persisted before retirement.
+type DynamicDrainRetirementRecord struct {
+	DrainVerifiedAt *metav1.Time `json:"drainVerifiedAt,omitempty"`
+	// MembershipAction is Remove or Retain.
+	MembershipAction      string       `json:"membershipAction,omitempty"`
+	MembershipConfirmedAt *metav1.Time `json:"membershipConfirmedAt,omitempty"`
+	// ReplicasFrom and ReplicasTo describe the single authorized StatefulSet reduction.
+	ReplicasFrom int32        `json:"replicasFrom,omitempty"`
+	ReplicasTo   int32        `json:"replicasTo,omitempty"`
+	AuthorizedAt *metav1.Time `json:"authorizedAt,omitempty"`
 }
 
 type DynamicHostStatus struct {

@@ -8981,6 +8981,25 @@ spec:
                       type: object
                     dynamic:
                       properties:
+                        drainPollIntervalSeconds:
+                          default: 5
+                          description: |-
+                            DrainPollIntervalSeconds is the interval between drain observations while work is still running.
+                            Transient failures back off exponentially from this interval up to 30 seconds.
+                          format: int32
+                          maximum: 60
+                          minimum: 1
+                          type: integer
+                        drainTimeoutSeconds:
+                          default: 300
+                          description: |-
+                            DrainTimeoutSeconds bounds how long one planned scale-in operation may wait for its dynamic host
+                            to drain. A timeout blocks the operation; it never authorizes pod deletion.
+                            The value is captured when an operation attempt starts.
+                          format: int32
+                          maximum: 86400
+                          minimum: 10
+                          type: integer
                         tokenDuration:
                           default: PT15M
                           pattern: ^$|^P(?:[0-9]+Y)?(?:[0-9]+M)?(?:[0-9]+W)?(?:[0-9]+D)?(?:T(?:[0-9]+H)?(?:[0-9]+M)?(?:[0-9]+(?:\.[0-9]+)?S)?)?$
