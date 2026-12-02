@@ -45,7 +45,7 @@ export E2E_TOP_LEVEL_PARALLELISM ?= 1
 # client context. Their shell subprocesses also need a dedicated KUBECONFIG with
 # that current context (the focused object-storage target prepares one below).
 MINIKUBE_PROFILE ?= minikube
-# The focused object-storage target pins both the Go client and all shell tools
+# Focused object-storage and dynamic-drain targets pin the Go client and all shell tools
 # to this context using a temporary kubeconfig; the shared kubeconfig is unchanged.
 E2E_CONTEXT ?= $(MINIKUBE_PROFILE)
 
@@ -444,6 +444,30 @@ e2e-test-object-storage-upgrade: ## Upgrade object-storage workloads between sup
 	E2E_OBJECT_STORAGE_UPGRADE_TARGET_DIR='$(E2E_OBJECT_STORAGE_UPGRADE_TARGET_DIR)' \
 	E2E_OBJECT_STORAGE_UPGRADE_TARGET_IMAGE='$(E2E_OBJECT_STORAGE_UPGRADE_TARGET_IMAGE)' \
 	$(GO_TEST) -v -count=1 -timeout $(E2E_TEST_TIMEOUT) ./test/objectstorage-upgrade -run "$$object_storage_test"
+
+.PHONY: e2e-test-dynamic-drain
+e2e-test-dynamic-drain: ## Run cluster-scoped PVC/emptyDir graceful teardown, retry and cancellation tests in E2E_CONTEXT.
+	@set -eu; \
+	umask 077; \
+	drain_kubeconfig=$$(mktemp "$${TMPDIR:-/tmp}/dynamic-drain-kubeconfig.XXXXXX"); \
+	trap 'rm -f "$$drain_kubeconfig"' EXIT HUP INT TERM; \
+	$(KUBECTL) --context='$(E2E_CONTEXT)' config view --minify --flatten --raw > "$$drain_kubeconfig"; \
+	export KUBECONFIG="$$drain_kubeconfig"; \
+	$(KUBECTL) config use-context '$(E2E_CONTEXT)' >/dev/null; \
+	if [ '$(E2E_CONTEXT)' = '$(MINIKUBE_PROFILE)' ]; then \
+		minikube -p '$(MINIKUBE_PROFILE)' status; \
+		minikube -p '$(MINIKUBE_PROFILE)' image load '$(IMG)'; \
+	fi; \
+	IMG='$(IMG)' E2E_DOCKER_IMAGE='$(IMG)' \
+	$(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout '$(E2E_TEST_TIMEOUT)' \
+		./test/e2e -run '^TestDynamicDrain(PVC|EmptyDir)ClusterScoped$$' \
+		-args --labels='type=dynamic-drain' --context='$(E2E_CONTEXT)'
+
+.PHONY: e2e-test-dynamic-drain-local
+e2e-test-dynamic-drain-local: ## Always build/load the local candidate into MINIKUBE_PROFILE and run focused graceful teardown tests.
+	minikube -p '$(MINIKUBE_PROFILE)' status
+	$(MAKE) docker-build IMG='$(LOCAL_E2E_IMG)'
+	$(MAKE) e2e-test-dynamic-drain IMG='$(LOCAL_E2E_IMG)' E2E_CONTEXT='$(MINIKUBE_PROFILE)'
 
 .PHONY: e2e-test-dynamic-host  ## Run ONLY the cluster-scoped dynamic-host lifecycle test
 e2e-test-dynamic-host:

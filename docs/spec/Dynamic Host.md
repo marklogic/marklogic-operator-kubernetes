@@ -818,7 +818,7 @@ Failure behavior:
 ### Dynamic Scale-Down Workflow
 
 The implemented phase/status, timeout/retry, cancellation and upgrade contract is
-defined in the [graceful-drain guide](../dynamic-enode-graceful-drain.md).
+defined in the [graceful-drain guide](./dynamic-enode-graceful-drain.md).
 It applies to standalone and HAProxy-disabled groups as well as cluster-owned
 HAProxy-enabled groups. Manual deletion, eviction and outages are separate paths.
 

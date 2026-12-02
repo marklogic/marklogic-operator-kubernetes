@@ -156,8 +156,11 @@ forces deletion; polling defaults to five seconds. Explicit retries and verified
 pre-commit cancellation are supported. Committed retirement finishes before normal
 scale-up. Standalone and HAProxy-disabled groups still require MarkLogic checks;
 direct/other-proxy traffic remains outside routing control. Install updated CRDs
-before the operator; legacy checkpoints migrate automatically. E2E and real PVC-reuse
-validation remain deferred. See the [implementation and recovery guide](docs/dynamic-enode-graceful-drain.md).
+before the operator; legacy checkpoints migrate automatically. A live busy-query
+scale-in/out test confirmed PVC reuse. Cluster-scoped automated teardown tests
+cover PVC/emptyDir, busy requests/tasks, timeout/retry and cancellation; they are
+compile-checked but not yet run against a cluster. Broader fault scenarios remain
+deferred.
 
 Removing a previously generated `hard-stop-after` is itself a hot reload. Workers
 already started with that directive retain their original policy; it cannot be

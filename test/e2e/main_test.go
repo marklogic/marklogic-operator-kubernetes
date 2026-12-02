@@ -48,6 +48,8 @@ var (
 
 	staleE2ENamespaces = []string{
 		"ml-dynamic-host",
+		"ml-dynamic-drain-pvc",
+		"ml-dynamic-drain-emptydir",
 		"ml-cluster-test",
 		"ednode",
 		"tls-self-signed",

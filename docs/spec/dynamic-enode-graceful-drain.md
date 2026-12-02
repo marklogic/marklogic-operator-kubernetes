@@ -1,7 +1,5 @@
 # Dynamic E-node graceful drain and scale-in
 
-Story: [MLE-34723](https://progresssoftware.atlassian.net/browse/MLE-34723)
-
 ## Scope and guarantees
 
 Planned scale-in uses one durable operation per highest-ordinal target:
@@ -30,7 +28,7 @@ replicas or delete pods to request a planned drain.
 
 ## Implemented sequence
 
-The [drain reconciler](../pkg/k8sutil/dynamic_drain.go) runs before ordinary
+The [drain reconciler](../../pkg/k8sutil/dynamic_drain.go) runs before ordinary
 scale-down can change replicas. It persists identity-bound status under
 `MarklogicGroup.status.dynamic.drain` and uses uncached Kubernetes reads for
 safety-critical decisions.
@@ -79,7 +77,7 @@ pod template requires a rollout, separate from configuration-only draining.
 
 ### MarkLogic workload and identity
 
-The [workload client](../pkg/mlmanage/workload.go) queries the configured
+The [workload client](../../pkg/mlmanage/workload.go) queries the configured
 bootstrap, not the retiring host's App Services:
 
 1. Resolve the exact pod FQDN through the actual MarkLogic group's host listing.
@@ -111,7 +109,7 @@ sanitized; query text and credentials are not persisted.
 
 ### Action-boundary checks and recovery
 
-[Fresh action checks](../pkg/k8sutil/dynamic_drain_safety.go) reobserve workload,
+[Fresh action checks](../../pkg/k8sutil/dynamic_drain_safety.go) reobserve workload,
 membership, HAProxy coverage and Kubernetes identities before membership removal
 and before replica reduction. Persisted counters and timestamps are diagnostic
 evidence, never reusable deletion permission.
@@ -145,8 +143,9 @@ those references.
 
 Ordinary scale-up can reuse retained membership and the original PVC-backed
 state. Whole-cluster restart and lost dynamic membership have a separate
-restart/rejoin policy described in the [dynamic-host specification](./spec/Dynamic%20Host.md).
-Actual end-to-end PVC reuse remains deferred validation.
+restart/rejoin policy described in the [dynamic-host specification](./Dynamic%20Host.md).
+A live PVC-backed 2 -> 1 -> 2 test confirmed reuse of the same PVC, volume
+and MarkLogic host ID. Broader restart and failure-path validation remains deferred.
 
 ## Configuration and status
 
@@ -343,11 +342,24 @@ uncertain DELETE/replica outcomes, PVC ownership and finalizer preservation.
 Affected packages are exercised with the race detector; controller predicates
 are tested without invoking envtest.
 
-Deployment, live scale-down, E2E and real PVC reuse are deferred. Before
-production rollout, exercise active queries/tasks, persistent connections,
-reload overlap, operator restart, uncertain outcomes and retained-PVC scale-up
-on a representative deployment. Prior read-only API checks are not a substitute
-for those end-to-end tests.
+A live test on `ml-test` in namespace `ml` verified PVC-backed `enode` scale
+2 -> 1 -> 2 with controlled read-only queries. HAProxy excluded the target
+and waited for its old worker without restarting the proxy pod. The operator
+then held replicas while MarkLogic reported an active request, removed only
+`enode-1` after zero-work verification, and retained its PVC and membership.
+Scale-up reused the same PVC, volume and host ID; both replicas and proxy routing
+recovered, and unrelated pods were unchanged.
+
+Automated cluster-scoped E2E scenarios now cover PVC and emptyDir retirement,
+busy requests, nonzero queued/executing tasks, timeout with explicit retry,
+and pre-commit cancellation. Use `make e2e-test-dynamic-drain` or its `-local`
+wrapper; Jenkins exposes the fresh Minikube `dynamic-drain` selector. See
+[test instructions](../../test/README.md#dynamic-graceful-teardown).
+Compilation/registration are checked, but these new scenarios have not yet
+been executed against a cluster. Task counters were zero during the earlier
+live test; it does not demonstrate draining a task backlog. Automated runtime
+validation, reload-overlap fault scenarios and uncertain live outcomes still
+need exercising before production rollout.
 
 Manual deletion, eviction, rolling updates, group/cluster deletion, node
 failure and force operations remain separate lifecycle paths. An externally
