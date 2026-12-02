@@ -50,7 +50,8 @@ func TestClusterJoinScript(t *testing.T) {
 		{"partial-join-python3", "standalone", false, false, 1, 1, -1},
 		{"truncated-zip-python3", "standalone", true, false, 0, 0, -1},
 		{"corrupt-zip-python3", "standalone", true, false, 0, 0, -1},
-		{"python3-unavailable", "standalone", true, false, 0, 0, 0},
+		// Without python3 hosts.xml cannot be parsed, so the join stops before any download.
+		{"xml-parser-unavailable", "standalone", true, false, 0, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -59,7 +60,7 @@ func TestClusterJoinScript(t *testing.T) {
 			switch {
 			case strings.HasSuffix(tc.name, "-python3"):
 				zipTools = []string{"python3"}
-			case tc.name == "python3-unavailable":
+			case tc.name == "xml-parser-unavailable":
 				scenario = "partial-join"
 				zipTools = []string{}
 			}
@@ -158,7 +159,33 @@ func TestClusterJoinScript(t *testing.T) {
 			if tc.fail && strings.Contains(string(out), "Cluster join completed") {
 				t.Fatalf("failure reported success: %s", out)
 			}
+			if tc.name == "xml-parser-unavailable" && !strings.Contains(string(out), "no XML parser") {
+				t.Fatalf("expected the missing XML parser to stop the join: %s", out)
+			}
 		})
+	}
+}
+
+func TestClusterJoinZipValidWithoutValidator(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("script test requires bash")
+	}
+	helper, err := filepath.Abs("scripts/cluster-join.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "cluster.zip")
+	if err := os.WriteFile(archive, []byte("PK\003\004"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "-c", `source "$HELPER"; cluster_join_zip_valid "$ARCHIVE"; echo "rc=$?"`)
+	cmd.Env = append(os.Environ(), "HELPER="+helper, "ARCHIVE="+archive, "PATH="+restrictedPath(t))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "rc=2" {
+		t.Fatalf("cluster_join_zip_valid without unzip or python3 = %q, want rc=2", got)
 	}
 }
 
