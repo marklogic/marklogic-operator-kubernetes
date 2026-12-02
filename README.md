@@ -88,10 +88,16 @@ when HAProxy starts (for example, a port that is already in use) is rolled back 
 replica and is not retried until the spec changes (see "Retrying a rejected configuration"
 below); HAProxy itself pauses the listeners of the affected pod for a couple of seconds
 while it tries and restores the previous configuration.
-Existing deployments receive a one-time rolling update to adopt the new runtime layout. Subsequent
-configuration-only changes preserve HAProxy pods, containers, and active connections.
+Subsequent configuration-only changes preserve HAProxy pods, containers, and active connections.
 Image, security context, certificate volume, and other pod-template changes still
 require a rollout.
+
+**Upgrading to 1.4.0 interrupts HAProxy traffic.** Existing HAProxy Deployments change their pod
+template (reloader sidecar, init container, volumes), so Kubernetes rolls every HAProxy pod once.
+Connections to a pod that is replaced are dropped, and with a single replica (or while a new pod
+is still pulling its image) there is a gap in service. Use at least two HAProxy replicas
+(`spec.haproxy.replicas`) and schedule the upgrade in a maintenance window. This applies to the
+upgrade only; after it, configuration changes are hot reloads.
 
 **Operational requirements.**
 
@@ -111,6 +117,13 @@ require a rollout.
   that image too; otherwise the one-time upgrade rollout stalls in `ImagePullBackOff` and every
   later HAProxy change waits for it. If you override `HAPROXY_RELOADER_IMAGE`, the same applies to
   the image you choose.
+* **Operator upgrades and the reloader image.** The init container image is part of the HAProxy pod
+  template and defaults to the operator image, so changing the operator image tag also rolls the
+  HAProxy pods. To avoid that, set the Helm value `controllerManager.manager.haproxyReloaderImage`
+  to a fixed image (also the way to point at a private-registry mirror). The pinned reloader must
+  stay compatible with the operator, so move it forward together with the operator whenever the
+  reload protocol changes. Other pod-template changes still roll the pods, and restarting the
+  operator alone, without a pod-template change, does not restart HAProxy.
 
 **Unreachable replicas.** Pods that are being deleted (for example on a node that became
 unreachable) do not take part in a reload and never block it. If a replica stops acknowledging, a
