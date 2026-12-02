@@ -143,8 +143,13 @@ func TestHAProxyPathBasedEnabled(t *testing.T) {
 			},
 			HAProxy: &marklogicv1.HAProxy{
 				Enabled:          true,
+				ReplicaCount:     2, // reload coordination only shows with more than one replica
 				PathBasedRouting: &trueVal,
 				FrontendPort:     8080,
+				TcpPorts: &marklogicv1.Tcpports{
+					Enabled: true,
+					Ports:   []marklogicv1.TcpPort{{Port: 8011, TargetPort: 8000, Name: "long-lived"}},
+				},
 				AppServers: []marklogicv1.AppServers{
 					{Name: "app-service", Port: 8000, Path: "/console"},
 					{Name: "admin", Port: 8001, Path: "/adminUI"},
@@ -229,6 +234,154 @@ func TestHAProxyPathBasedEnabled(t *testing.T) {
 		if !strings.Contains(res, "WWW-Authenticate: Basic") {
 			t.Fatalf("Expected Basic auth header, got: %s", res)
 		}
+		return ctx
+	})
+
+	// The reload must not disturb traffic: requests through the Service and one long-lived TCP
+	// connection keep working while the configuration changes, and afterwards every replica
+	// serves the new configuration.
+	const (
+		oldManagePath = "/manage-services"
+		newManagePath = "/manage-v2"
+	)
+	feature.Assess("hot reload under traffic keeps connections and serves the new configuration", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		kube := c.Client().Resources(haProxyPathNS)
+		waitHAProxyReload(ctx, t, kube, cr.Name, haProxyPathNS, "Success")
+		podSnapshot := haproxyPods(ctx, t, kube)
+		if len(podSnapshot) != 2 {
+			t.Fatalf("expected 2 HAProxy replicas, found %d", len(podSnapshot))
+		}
+		service := fmt.Sprintf("marklogic-haproxy.%s.svc.cluster.local", haProxyPathNS)
+		requests := startRequestLoop(t, haProxyPathNS, "ml-0", mlContainerName,
+			fmt.Sprintf("http://%s:%d/adminUI", service, cr.Spec.HAProxy.FrontendPort), adminUsername, adminPassword)
+		// The Service publishes only the frontend port, so the TCP `listen` port is reached
+		// through one replica's pod IP; the reload still replaces that replica's worker.
+		connection := startLongLivedConnection(t, haProxyPathNS, "ml-0", mlContainerName, podSnapshot[0].Status.PodIP, 8011)
+		time.Sleep(5 * time.Second)
+		if answered, problem := connection.exchanges(); answered == 0 || problem != "" {
+			t.Fatalf("the long-lived connection does not work before the reload: answered=%d problem=%q", answered, problem)
+		}
+
+		// A change clients can observe: the manage route moves to a new path.
+		moved := append([]marklogicv1.AppServers(nil), cr.Spec.HAProxy.AppServers...)
+		for i := range moved {
+			if moved[i].Path == oldManagePath {
+				moved[i].Path = newManagePath
+			}
+		}
+		patchHAProxySpec(ctx, t, kube, cr.Name, haProxyPathNS, map[string]any{"appServers": moved})
+		status := waitHAProxyReload(ctx, t, kube, cr.Name, haProxyPathNS, "Success")
+		t.Logf("reload finished: %s", status.Message)
+		time.Sleep(3 * time.Second)
+
+		total, bad := requests.stop()
+		answered, problem := connection.stop()
+		if total < 20 {
+			t.Fatalf("the request loop sent only %d requests, too few to show anything", total)
+		}
+		if len(bad) > 0 {
+			t.Fatalf("%d of %d requests through the Service failed during the reload: %v", len(bad), total, bad)
+		}
+		if problem != "" {
+			t.Fatalf("the long-lived connection was cut by the reload after %d answers: %s", answered, problem)
+		}
+		t.Logf("%d requests, 0 failures; the long-lived connection answered %d times across the reload", total, answered)
+
+		// Every replica, addressed directly, serves the new route and no longer the old one.
+		for _, pod := range haproxyPods(ctx, t, kube) {
+			base := fmt.Sprintf("http://%s:%d", pod.Status.PodIP, cr.Spec.HAProxy.FrontendPort)
+			if code := httpStatus(t, haProxyPathNS, "ml-0", mlContainerName, base+newManagePath+"/manage/v2/groups", adminUsername, adminPassword); code != "200" {
+				t.Fatalf("replica %s does not serve the new route %s: HTTP %s", pod.Name, newManagePath, code)
+			}
+			if code := httpStatus(t, haProxyPathNS, "ml-0", mlContainerName, base+oldManagePath+"/manage/v2/groups", adminUsername, adminPassword); code != "503" {
+				t.Fatalf("replica %s still routes the old path %s: HTTP %s", pod.Name, oldManagePath, code)
+			}
+		}
+
+		// Pods and containers were reloaded in place.
+		after := haproxyPods(ctx, t, kube)
+		if len(after) != len(podSnapshot) {
+			t.Fatalf("configuration-only change changed the number of HAProxy pods: %d -> %d", len(podSnapshot), len(after))
+		}
+		for _, oldPod := range podSnapshot {
+			found := false
+			for _, pod := range after {
+				if pod.UID != oldPod.UID {
+					continue
+				}
+				found = true
+				if len(pod.Status.ContainerStatuses) != len(oldPod.Status.ContainerStatuses) {
+					t.Fatalf("pod %s changed its containers", pod.Name)
+				}
+				for i, status := range pod.Status.ContainerStatuses {
+					before := oldPod.Status.ContainerStatuses[i]
+					if status.ContainerID != before.ContainerID || status.RestartCount != before.RestartCount {
+						t.Fatalf("container %s of pod %s was restarted during the reload", status.Name, pod.Name)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("HAProxy pod %s was replaced during the reload", oldPod.Name)
+			}
+		}
+		return ctx
+	})
+
+	// This candidate never reaches HAProxy: the operator rejects it first.
+	feature.Assess("a spec the operator rejects leaves the running configuration alone", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		kube := c.Client().Resources(haProxyPathNS)
+		committed := committedHAProxyConfig(ctx, t, kube, haProxyPathNS)
+		patchHAProxySpec(ctx, t, kube, cr.Name, haProxyPathNS, map[string]any{"stats": map[string]any{"enabled": true, "port": -1}})
+		status := waitHAProxyReload(ctx, t, kube, cr.Name, haProxyPathNS, "Failed")
+		if !strings.Contains(status.Message, "stats.port") {
+			t.Fatalf("the failure must name the invalid field: %q", status.Message)
+		}
+		if committedHAProxyConfig(ctx, t, kube, haProxyPathNS) != committed {
+			t.Fatal("an invalid spec replaced the committed ConfigMap")
+		}
+		patchHAProxySpec(ctx, t, kube, cr.Name, haProxyPathNS, map[string]any{"stats": map[string]any{"enabled": false, "port": 1024}})
+		waitHAProxyReload(ctx, t, kube, cr.Name, haProxyPathNS, "Success")
+		return ctx
+	})
+
+	// This candidate passes both the operator's validation and `haproxy -c` on every replica
+	// and only fails when one replica binds its new port, which exercises the activation
+	// failure and rollback path.
+	feature.Assess("an activation that fails to bind is rolled back on every replica", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		kube := c.Client().Resources(haProxyPathNS)
+		const conflictPort = 8012
+		committed := committedHAProxyConfig(ctx, t, kube, haProxyPathNS)
+		waitPodsRun(ctx, t, kube, haProxyPathNS, committed)
+		victim := haproxyPods(ctx, t, kube)[0].Name
+		release := holdPort(t, haProxyPathNS, victim, conflictPort)
+		defer release()
+
+		ports := []marklogicv1.TcpPort{
+			{Port: 8011, TargetPort: 8000, Name: "long-lived"},
+			{Port: conflictPort, TargetPort: 8000, Name: "conflict"},
+		}
+		patchHAProxySpec(ctx, t, kube, cr.Name, haProxyPathNS, map[string]any{"tcpPorts": map[string]any{"enabled": true, "ports": ports}})
+		status := waitHAProxyReload(ctx, t, kube, cr.Name, haProxyPathNS, "Failed")
+		if !strings.Contains(status.Message, "restored to the previous configuration") {
+			t.Fatalf("the failure must say the replicas were restored: %q", status.Message)
+		}
+		if committedHAProxyConfig(ctx, t, kube, haProxyPathNS) != committed {
+			t.Fatal("a failed activation replaced the committed ConfigMap")
+		}
+		waitPodsRun(ctx, t, kube, haProxyPathNS, committed)
+
+		// The replicas still serve the committed configuration.
+		for _, pod := range haproxyPods(ctx, t, kube) {
+			base := fmt.Sprintf("http://%s:%d", pod.Status.PodIP, cr.Spec.HAProxy.FrontendPort)
+			if code := httpStatus(t, haProxyPathNS, "ml-0", mlContainerName, base+newManagePath+"/manage/v2/groups", adminUsername, adminPassword); code != "200" {
+				t.Fatalf("replica %s lost its route after the rollback: HTTP %s", pod.Name, code)
+			}
+		}
+
+		// Once the port is free, restoring the original ports is an ordinary reload.
+		release()
+		patchHAProxySpec(ctx, t, kube, cr.Name, haProxyPathNS, map[string]any{"tcpPorts": map[string]any{"enabled": true, "ports": ports[:1]}})
+		waitHAProxyReload(ctx, t, kube, cr.Name, haProxyPathNS, "Success")
 		return ctx
 	})
 

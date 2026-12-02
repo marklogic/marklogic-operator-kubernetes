@@ -466,11 +466,12 @@ func TestMain(m *testing.M) {
 				return ctx, deployErr
 			}
 
-			// wait for controller-manager to be ready
+			// wait for controller-manager to be ready. Progressing is already true when the
+			// Deployment is created, so it does not wait for the pod; Available does.
 			log.Println("Waiting for controller-manager deployment to be available...")
 			if err := wait.For(
 				conditions.New(client.Resources()).DeploymentConditionMatch(&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "marklogic-operator-controller-manager", Namespace: operatorNamespace}},
-					appsv1.DeploymentProgressing,
+					appsv1.DeploymentAvailable,
 					corev1.ConditionTrue),
 				wait.WithTimeout(3*time.Minute),
 				wait.WithInterval(10*time.Second),

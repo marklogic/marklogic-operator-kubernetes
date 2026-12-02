@@ -230,6 +230,22 @@ kill-envtest: ## Kill any stale envtest kube-apiserver and etcd processes left b
 test: manifests generate fmt vet envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" $(GO_TEST) -v $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
+# The tests that drive a real HAProxy (hitless reload, rollback, recovery, connection preservation)
+# skip when no haproxy binary is on PATH, so `make test` may not run them. This target runs them in
+# the HAProxy image the operator deploys and fails, instead of skipping, if haproxy is missing.
+HAPROXY_IMAGE ?= haproxytech/haproxy:alpine-3.4.7
+HAPROXY_TEST_DIR = $(LOCALBIN)/haproxy-tests
+.PHONY: test-haproxy-integration
+test-haproxy-integration: ## Run the real-HAProxy integration tests inside the HAProxy image.
+	mkdir -p $(HAPROXY_TEST_DIR)
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(shell go env GOARCH) go test -c -o $(HAPROXY_TEST_DIR)/haproxyreload.test ./pkg/haproxyreload
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(shell go env GOARCH) go test -c -o $(HAPROXY_TEST_DIR)/k8sutil.test ./pkg/k8sutil
+	docker run --rm --entrypoint /tests/haproxyreload.test -e HAPROXY_INTEGRATION=required \
+		-v $(abspath $(HAPROXY_TEST_DIR)):/tests:ro $(HAPROXY_IMAGE) -test.v -test.timeout 10m
+	docker run --rm --entrypoint /tests/k8sutil.test -e HAPROXY_INTEGRATION=required \
+		-v $(abspath $(HAPROXY_TEST_DIR)):/tests:ro $(HAPROXY_IMAGE) -test.v \
+		-test.run 'TestGeneratedConfigurationPassesRealHAProxyValidation'
+
 # Utilize minikube or modify the e2e tests to load the image locally, enabling compatibility with other vendors.
 # To run specific e2e test with label, try 	go test -v ./test/e2e -count=1 -args --labels="type=tls-multi-node"
 # MINIKUBE_PROFILE lets independent e2e runs target separate minikube clusters in parallel: each

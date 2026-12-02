@@ -70,6 +70,75 @@ kubectl get pods -n marklogic-operator-system
 kubectl get crd -n marklogic-operator-system | grep 'marklogic'
 ```
 
+### HAProxy configuration hot reload
+
+HAProxy uses a pod-local sidecar for validated master-worker reloads by default;
+the operator does not require `pods/exec`, and no additional field is needed.
+An init container copies the reloader from the operator image into a volume that
+HAProxy and the sidecar mount read-only; the sidecar then runs it from the HAProxy
+image, always as a non-root user, so candidates are validated with the same HAProxy
+binary and libraries that serve traffic. The sidecar reads the candidate configuration
+through the Kubernetes API (its ServiceAccount may `get` that one ConfigMap and `patch`
+one status ConfigMap, nothing else), so a configuration change normally completes in a few
+seconds; the ConfigMap mounted into the pod is used only as a fallback. If a replica never acknowledges a phase,
+the operator abandons or rolls back the change after 10 minutes and reports the pods
+involved in the `HAProxyReloadReady` condition and Events; a liveness probe restarts
+a sidecar that stops making progress. An activation that passes validation but fails
+when HAProxy starts (for example, a port that is already in use) is rolled back on every
+replica and is not retried until the spec changes (see "Retrying a rejected configuration"
+below); HAProxy itself pauses the listeners of the affected pod for a couple of seconds
+while it tries and restores the previous configuration.
+Existing deployments receive a one-time rolling update to adopt the new runtime layout. Subsequent
+configuration-only changes preserve HAProxy pods, containers, and active connections.
+Image, security context, certificate volume, and other pod-template changes still
+require a rollout.
+
+**Operational requirements.**
+
+* **HAProxy 2.7 or later.** The reloader treats a reload as successful only when the master CLI
+  `reload` command answers `Success=1`. HAProxy 2.6 and earlier close the connection without a
+  status, so every reload would look failed, be rolled back, and leave another old worker draining
+  until `hard-stop-after`. Every default image is far newer, but `spec.haproxy.image` lets you pin
+  an older one: do not.
+* **Retrying a rejected configuration.** A configuration whose activation failed is not applied
+  again until the spec changes. This also applies when the configuration is valid but one replica
+  hit a transient error (for example a master CLI timeout). To retry the same configuration without
+  editing the spec, delete the `marklogic-haproxy-candidate` ConfigMap; the operator recreates it
+  and applies the configuration again.
+* **Image pull access.** The init container that installs the reloader uses the **operator**
+  image (`HAPROXY_RELOADER_IMAGE`, which the chart defaults to the operator image). With a private
+  or air-gapped registry, the pull secrets in `spec.haproxy.imagePullSecrets` must be able to pull
+  that image too; otherwise the one-time upgrade rollout stalls in `ImagePullBackOff` and every
+  later HAProxy change waits for it. If you override `HAPROXY_RELOADER_IMAGE`, the same applies to
+  the image you choose.
+
+**Unreachable replicas.** Pods that are being deleted (for example on a node that became
+unreachable) do not take part in a reload and never block it. If a replica stops acknowledging, a
+rollback that does not complete within 10 minutes is closed and reported as `Failed`; a replica
+that comes back converges to the committed configuration, and a corrected spec can then be applied.
+
+**Testing.** The tests that drive a real HAProxy skip when no `haproxy` binary is on `PATH`. Run
+them in the HAProxy image the operator deploys with `make test-haproxy-integration`; with
+`HAPROXY_INTEGRATION=required` a missing binary fails the tests instead of skipping them.
+
+**Stats page credentials.** When `haproxy.stats.auth.enabled` is true, the generated HAProxy
+configuration contains only a salted SHA-512 hash of the password (a `userlist`), so the
+ConfigMaps, the pods and the logs never contain it. The user name must be 1-64 characters from
+`A-Z a-z 0-9 . _ @ -` and the password must not be empty; otherwise the HAProxy status is `Failed`
+and names the field. The password itself is still part of the `MarklogicCluster` spec, so restrict
+read access to that resource. The Prometheus `/metrics` endpoint on the stats port is not covered
+by this authentication. Changing the password is applied as a normal hot reload; applying the
+same password again changes nothing.
+
+**Draining workers.** After a reload, a worker of the previous configuration keeps serving its open
+connections. `hard-stop-after` ends it eventually: one hour, or twice the longest of
+`timeout.client` and `timeout.server` if that is larger, so a long request that was in flight
+during a reload is not cut short. Each pod's entry in the `marklogic-haproxy-reload-status`
+ConfigMap shows how many old workers are still draining (`oldWorkers`).
+
+On upgrade, the first reconcile changes the generated configuration (the hashed credential and
+`hard-stop-after`); it is applied as a normal hot reload.
+
 ### Install MarkLogic Cluster
 Once MarkLogic Operator Pod is running, use your custom manifests or choose from sample manifests from this repository located in the `./config/samples` directory.
 Optionally, create a dedicated namespace for new MarkLogic resources:
