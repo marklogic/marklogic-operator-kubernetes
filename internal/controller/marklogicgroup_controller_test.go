@@ -1566,7 +1566,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			}, 2*time.Second, interval).Should(BeTrue())
 		})
 
-		It("Should mark remove retry budget exhaustion and keep pod finalizer", func() {
+		It("Should block scale-in when host retirement keeps failing and keep pod finalizer", func() {
 			cleanupTimeout := 45 * time.Second
 			dynamicNamespace := "testns-dynamic-remove-retry-budget"
 			dynamicName := "dynamic-remove-retry-budget"
@@ -1613,16 +1613,17 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				if err != nil || createdCR.Status.Dynamic == nil {
 					return false
 				}
-				if createdCR.Status.Dynamic.Reason != "RetryBudgetExhausted" {
-					return false
-				}
-				for _, host := range createdCR.Status.Dynamic.Hosts {
-					if host.PodName == dynamicName+"-0" {
-						return host.State == "failed"
-					}
-				}
-				return false
+				// The pod was deleted outside the planned scale-in, so cleanup proceeds without drain
+				// gates, but a membership removal that keeps failing blocks the reduction.
+				drain := createdCR.Status.Dynamic.Drain
+				return drain != nil && drain.Phase == marklogicv1.DynamicDrainPhaseBlocked &&
+					drain.Reason == "DynamicHostRetirementFailed" && drain.Target.PodName == dynamicName+"-0" &&
+					drain.ResumePhase == marklogicv1.DynamicDrainPhaseRetiringHost
 			}, cleanupTimeout, interval).Should(BeTrue())
+
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, dynamicNsName, sts)).Should(Succeed())
+			Expect(*sts.Spec.Replicas).Should(Equal(int32(1)), "a failed retirement must not authorize the replica reduction")
 
 			Consistently(func() bool {
 				pod := &corev1.Pod{}

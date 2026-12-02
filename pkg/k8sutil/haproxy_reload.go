@@ -484,7 +484,12 @@ func hasHAProxyReloader(deployment *appsv1.Deployment) bool {
 
 func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 	cr := cc.MarklogicCluster
-	data := generateHAProxyConfigMapData(cc.Ctx, cr)
+	excluded, err := cc.dynamicDrainHAProxyExclusions()
+	if err != nil {
+		// Without the exclusions a retiring host could be routed to again.
+		return result.Error(fmt.Errorf("reading dynamic drain exclusions for HAProxy: %w", err))
+	}
+	data := generateHAProxyConfigMapDataExcluding(cc.Ctx, cr, excluded)
 	hash := haproxyreload.Hash([]byte(data["haproxy.cfg"]))
 	fail := func(err error) result.ReconcileResult {
 		cc.ReqLogger.Error(err, "Reconciling hot-reload HAProxy resources")

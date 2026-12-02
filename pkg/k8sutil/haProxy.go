@@ -31,6 +31,11 @@ func haproxyHardStopAfter(cr *marklogicv1.MarklogicCluster) int {
 
 // generateHAProxyData generates the HAProxy Config Data
 func generateHAProxyConfigMapData(ctx context.Context, cr *marklogicv1.MarklogicCluster) map[string]string {
+	return generateHAProxyConfigMapDataExcluding(ctx, cr, nil)
+}
+
+// generateHAProxyConfigMapDataExcluding omits the given group pod ordinals from every backend.
+func generateHAProxyConfigMapDataExcluding(ctx context.Context, cr *marklogicv1.MarklogicCluster, excluded map[string]map[int]bool) map[string]string {
 	var result string
 	// HAProxy Config Data
 	haProxyData := make(map[string]string)
@@ -86,6 +91,7 @@ resolvers dns
 	haProxyData["haproxy.cfg"] += result + "\n"
 
 	haproxyConfig := generateHAProxyConfig(ctx, cr)
+	haproxyConfig.Excluded = excluded
 
 	haProxyData["haproxy.cfg"] += generateFrontendConfig(cr, haproxyConfig) + "\n"
 	haProxyData["haproxy.cfg"] += generateBackendConfig(cr, haproxyConfig) + "\n"

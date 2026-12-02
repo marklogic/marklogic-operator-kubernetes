@@ -245,5 +245,6 @@ func propagatedAnnotations(annotations map[string]string) map[string]string {
 	delete(copied, "e2e.marklogic.progress.com/reconcile-kick")
 	delete(copied, ReconcileRequestAnnotation)
 	delete(copied, volumeAttributesClassAdmissionRetryAnnotation)
+	delete(copied, DynamicDrainRetryAnnotation)
 	return copied
 }

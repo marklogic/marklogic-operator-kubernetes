@@ -85,6 +85,7 @@ func (cc *ClusterContext) ReconsileMarklogicClusterHandler() (reconcile.Result, 
 	// Object storage is independent of the core steps: it always runs once the cluster context exists.
 	outcome.add(cc.ReconcileObjectStorage())
 	outcome.add(cc.observeVolumeAttributesClasses())
+	outcome.addStep(cc.ReconcileDynamicScaleInCondition())
 	return outcome.output()
 }
 

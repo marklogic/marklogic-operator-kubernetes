@@ -159,7 +159,7 @@ func (oc *OperatorContext) ReconcileStatefulset() (reconcile.Result, error) {
 		patch.IgnoreStatusFields(),
 		patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
 		patch.IgnoreField("kind"))
-	if shouldDelayDynamicEmptyDirScaleDown(cr, currentSts) {
+	if holdDynamicStatefulSetReplicas(cr, currentSts) {
 		statefulSetDef.Spec.Replicas = currentSts.Spec.Replicas
 		patchDiff, err = patch.DefaultPatchMaker.Calculate(currentSts, statefulSetDef,
 			patch.IgnoreStatusFields(),
@@ -472,25 +472,34 @@ func (oc *OperatorContext) scaleUpPVCsAlreadyPrepared(cr *marklogicv1.MarklogicG
 	return true, nil
 }
 
-func shouldDelayDynamicEmptyDirScaleDown(cr *marklogicv1.MarklogicGroup, currentSts *appsv1.StatefulSet) bool {
-	if cr == nil || currentSts == nil || !cr.Spec.IsDynamic {
+// holdDynamicStatefulSetReplicas keeps a dynamic group's live replica count. Only the planned
+// scale-in state machine reduces it, one drained and retired host at a time, for both emptyDir
+// and PVC-backed groups. A scale-up is also held while an operation's retirement may have been
+// sent or is committed, so the retired pod is deleted before capacity is restored through the
+// regular join path.
+func holdDynamicStatefulSetReplicas(cr *marklogicv1.MarklogicGroup, currentSts *appsv1.StatefulSet) bool {
+	if cr == nil || currentSts == nil || !cr.Spec.IsDynamic || cr.Spec.Replicas == nil || currentSts.Spec.Replicas == nil {
 		return false
 	}
-	if cr.Spec.Persistence != nil && cr.Spec.Persistence.Enabled {
-		return false
-	}
-	if cr.Spec.Replicas == nil || currentSts.Spec.Replicas == nil {
-		return false
-	}
-	desiredReplicas := *cr.Spec.Replicas
-	currentReplicas := *currentSts.Spec.Replicas
-	if desiredReplicas >= currentReplicas {
-		return false
-	}
-	if cr.Status.Dynamic == nil {
+	if *cr.Spec.Replicas < *currentSts.Spec.Replicas {
 		return true
 	}
-	return cr.Status.Dynamic.ReadyReplicas > desiredReplicas
+	drain := dynamicDrainRecord(cr)
+	if drain == nil || dynamicDrainTerminal(drain.Phase) || drain.Target.StatefulSetUID != string(currentSts.UID) {
+		return false
+	}
+	checkpoint := drain.Checkpoint
+	if checkpoint == nil {
+		return false
+	}
+	phase := drain.Phase
+	if phase == marklogicv1.DynamicDrainPhaseBlocked {
+		phase = drain.ResumePhase
+	}
+	// A removal may have been sent but not yet confirmed; growing the StatefulSet now would move
+	// the target off the highest ordinal before its retirement completes.
+	removalPending := checkpoint.MembershipAction == membershipActionRemove && checkpoint.DrainVerifiedAt != nil && phase == marklogicv1.DynamicDrainPhaseRetiringHost
+	return checkpoint.AuthorizedAt != nil || checkpoint.MembershipConfirmedAt != nil || removalPending
 }
 
 func (oc *OperatorContext) setCondition(condition *metav1.Condition) bool {

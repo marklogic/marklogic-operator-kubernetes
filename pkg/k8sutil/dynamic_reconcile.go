@@ -185,7 +185,7 @@ func (oc *OperatorContext) ReconcileDynamicGroupConfig() result.ReconcileResult 
 		if isBootstrapHostStatus(host.Name, bootstrapHost) {
 			bootstrapHostSeen = true
 		}
-		if isBootstrapHostStatus(host.Name, bootstrapHost) && !host.Online {
+		if isBootstrapHostStatus(host.Name, bootstrapHost) && !host.Online && !bootstrapHostConfirmedOnline(oc, adminClient, host.Name) {
 			if oc.shouldSuppressBootstrapHostOfflineDegrade() {
 				return result.RequeueSoon(5)
 			}
@@ -415,6 +415,11 @@ func (oc *OperatorContext) reconcileDynamicLifecycle(groupClient mlmanage.Client
 	hostStatuses, localReadyReplicas, readyReplicas, joinCandidates := oc.buildDynamicHostStatuses(pods, members, previousHosts)
 	hostStatuses = pruneRemovedHostStatuses(hostStatuses, pods, members)
 	hostStatuses = markDynamicPodStartupTimeouts(oc.MarklogicGroup, pods, hostStatuses, time.Now())
+
+	// A planned scale-in drains and retires one host at a time before its pod may be deleted.
+	if step, handled := oc.reconcileDynamicDrain(groupClient, clusterName, groupName, desiredReplicas, pods, members, hostStatuses, localReadyReplicas, readyReplicas); handled {
+		return step
+	}
 
 	if desiredReplicas < int32(len(members)) || hasPodsAboveDesiredOrdinal(pods, desiredReplicas) {
 		return oc.reconcileDynamicScaleDown(groupClient, clusterName, groupName, desiredReplicas, false, pods, members, hostStatuses, localReadyReplicas, readyReplicas)
@@ -947,6 +952,17 @@ func (oc *OperatorContext) setDynamicStatus(phase, reason, message string, boots
 }
 
 func (oc *OperatorContext) setDynamicStatusDetailed(phase, reason, message string, bootstrapReady, configured, dynamicHostsEnabled bool, desiredReplicas, localReadyReplicas, readyReplicas int32, hosts []marklogicv1.DynamicHostStatus) error {
+	var drain *marklogicv1.DynamicDrainStatus
+	if current := oc.MarklogicGroup.Status.Dynamic; current != nil {
+		// Membership updates must never drop the drain record.
+		drain = current.Drain
+	}
+	return oc.writeDynamicStatus(phase, reason, message, bootstrapReady, configured, dynamicHostsEnabled, desiredReplicas, localReadyReplicas, readyReplicas, hosts, drain)
+}
+
+// writeDynamicStatus persists the dynamic status. A changed drain record is written with an
+// optimistic lock so that a concurrent writer cannot be overwritten by a stale transition.
+func (oc *OperatorContext) writeDynamicStatus(phase, reason, message string, bootstrapReady, configured, dynamicHostsEnabled bool, desiredReplicas, localReadyReplicas, readyReplicas int32, hosts []marklogicv1.DynamicHostStatus, drain *marklogicv1.DynamicDrainStatus) error {
 	current := oc.MarklogicGroup.Status.Dynamic
 	now := metav1.Now()
 
@@ -972,11 +988,23 @@ func (oc *OperatorContext) setDynamicStatusDetailed(phase, reason, message strin
 		LocalReadyReplicas:  localReadyReplicas,
 		ReadyReplicas:       readyReplicas,
 		Hosts:               hosts,
+		Drain:               drain,
 	}
-	dynamicUnchanged := current != nil && current.Phase == next.Phase && current.Reason == next.Reason && current.Message == next.Message && dynamicTimestampEqual(current.LastTransitionTime, next.LastTransitionTime) && current.BootstrapReady == next.BootstrapReady && current.Configured == next.Configured && current.DynamicHostsEnabled == next.DynamicHostsEnabled && current.DesiredReplicas == next.DesiredReplicas && current.LocalReadyReplicas == next.LocalReadyReplicas && current.ReadyReplicas == next.ReadyReplicas && reflect.DeepEqual(current.Hosts, next.Hosts)
+	var currentDrain *marklogicv1.DynamicDrainStatus
+	if current != nil {
+		currentDrain = current.Drain
+	}
+	drainChanged := !reflect.DeepEqual(currentDrain, drain)
+	dynamicUnchanged := current != nil && current.Phase == next.Phase && current.Reason == next.Reason && current.Message == next.Message && dynamicTimestampEqual(current.LastTransitionTime, next.LastTransitionTime) && current.BootstrapReady == next.BootstrapReady && current.Configured == next.Configured && current.DynamicHostsEnabled == next.DynamicHostsEnabled && current.DesiredReplicas == next.DesiredReplicas && current.LocalReadyReplicas == next.LocalReadyReplicas && current.ReadyReplicas == next.ReadyReplicas && reflect.DeepEqual(current.Hosts, next.Hosts) && !drainChanged
 
 	patch := client.MergeFrom(oc.MarklogicGroup.DeepCopy())
+	if drainChanged {
+		patch = client.MergeFromWithOptions(oc.MarklogicGroup.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	}
 	conditionChanged := oc.upsertDynamicHostsReadyCondition(next, now)
+	if oc.upsertDynamicDrainConditions(drain, now) {
+		conditionChanged = true
+	}
 	if dynamicUnchanged && !conditionChanged {
 		return nil
 	}
@@ -1367,6 +1395,14 @@ func statusCodeFromError(err error) (int, bool) {
 		return 0, false
 	}
 	return statusCode, true
+}
+
+// bootstrapHostConfirmedOnline checks the bootstrap host itself. The host listing reports only a
+// cluster-wide offline count, so a stopped dynamic host whose membership is retained for PVC reuse
+// would otherwise make the bootstrap host look offline and stop the dynamic lifecycle.
+func bootstrapHostConfirmedOnline(oc *OperatorContext, client mlmanage.Client, hostName string) bool {
+	online, err := client.GetHostOnline(oc.Ctx, hostName)
+	return err == nil && online
 }
 
 func (oc *OperatorContext) shouldSuppressBootstrapTransientDegrade(err error) bool {

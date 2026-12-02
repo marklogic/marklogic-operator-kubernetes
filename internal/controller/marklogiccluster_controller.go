@@ -132,6 +132,8 @@ func markLogicClusterCreateUpdateDeletePredicate() predicate.Predicate {
 					!reflect.DeepEqual(oldGroup.OwnerReferences, newGroup.OwnerReferences) ||
 					!reflect.DeepEqual(oldGroup.DeletionTimestamp, newGroup.DeletionTimestamp) ||
 					!reflect.DeepEqual(oldGroup.Status.Storage, newGroup.Status.Storage) ||
+					k8sutil.DynamicDrainWatchKey(oldGroup) != k8sutil.DynamicDrainWatchKey(newGroup) ||
+					(oldGroup.Status.Dynamic == nil) != (newGroup.Status.Dynamic == nil) ||
 					!reflect.DeepEqual(meta.FindStatusCondition(oldGroup.Status.Conditions, k8sutil.VolumeAttributesClassSyncedCondition), meta.FindStatusCondition(newGroup.Status.Conditions, k8sutil.VolumeAttributesClassSyncedCondition))
 			case *marklogicv1.MarklogicCluster:
 				if !reflect.DeepEqual(comparableAnnotations(e.ObjectOld), comparableAnnotations(e.ObjectNew)) {
