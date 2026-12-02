@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/e2e-framework/klient"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
@@ -296,7 +297,7 @@ func createDynamicHostNamespaceAndCluster(ctx context.Context, client klient.Cli
 					IsDynamic: true,
 					GroupConfig: &marklogicv1.GroupConfig{
 						Name:          dynamicE2EDynamicGroup,
-						EnableXdqpSsl: true,
+						EnableXdqpSsl: ptr.To(true),
 					},
 					Dynamic: &marklogicv1.DynamicGroupConfig{
 						TokenDuration: dynamicE2ETokenDuration,

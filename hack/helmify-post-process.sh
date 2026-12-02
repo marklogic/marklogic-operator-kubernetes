@@ -165,12 +165,12 @@ base_crd_path = 'config/crd/bases/marklogic.progress.com_marklogicgroups.yaml'
 tolerations_yaml = None
 try:
     with open(base_crd_path, 'r') as f:
-        lines = f.readlines()
+        base_lines = f.readlines()
     
     # Extract tolerations block from base CRD (lines ~5080-5122)
     tol_start = None
     tol_end = None
-    for i, line in enumerate(lines):
+    for i, line in enumerate(base_lines):
         if '              tolerations:' in line:
             tol_start = i
         if tol_start is not None and '              topologySpreadConstraints:' in line:
@@ -179,7 +179,7 @@ try:
     
     if tol_start is not None and tol_end is not None:
         # Extract and preserve exact indentation from base CRD
-        tolerations_yaml = ''.join(lines[tol_start:tol_end])
+        tolerations_yaml = ''.join(base_lines[tol_start:tol_end])
     else:
         print("  WARNING: Could not extract tolerations from base CRD, using fallback schema")
 except Exception as e:

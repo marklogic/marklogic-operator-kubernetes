@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
@@ -95,7 +96,7 @@ func objectStorageTestCluster(namespace, name string, mutate func(*marklogicv1.M
 				Name:        "dnode",
 				IsBootstrap: true,
 				Replicas:    &replicas,
-				GroupConfig: &marklogicv1.GroupConfig{Name: "dnode", EnableXdqpSsl: true},
+				GroupConfig: &marklogicv1.GroupConfig{Name: "dnode", EnableXdqpSsl: ptr.To(true)},
 				Service:     marklogicv1.Service{Type: corev1.ServiceTypeClusterIP},
 			}},
 		},
