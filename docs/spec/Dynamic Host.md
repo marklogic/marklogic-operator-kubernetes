@@ -744,6 +744,8 @@ A bootstrap cluster is considered "ready enough" to accept dynamic-host configur
 2.  Every host listed by the bootstrap is in `online` status (per the host status response).
 3.  The bootstrap MarkLogic version satisfies the [minimum supported version](#compatibility).
 
+If the configured bootstrap host appears offline in the listing, the controller confirms its state with a follow-up host probe. An online confirmation continues version validation using the listed version; only a confirmed offline result enters offline handling. Probe errors are surfaced rather than treated as readiness.
+
 If the host-list check fails, the controller transitions to `Degraded` with `BootstrapNotReady` and retries with backoff. If the version check fails, the controller transitions to `Failed` with `InvalidConfiguration` (the `message` identifies the version mismatch) and does not retry until user action changes the bootstrap state.
 
 The controller, not the Pod bootstrap script, owns dynamic group creation and configuration.

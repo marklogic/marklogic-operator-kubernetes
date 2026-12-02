@@ -271,6 +271,9 @@ disposable server configuration is changed; workload queries do not write
 application documents. Task completion is checked through workload evidence,
 not through stored result documents.
 
+Operation identity uses the owning Kubernetes `MarklogicCluster` name and UID;
+its name need not match the cluster name returned by MarkLogic's Management API.
+
 `e2e-test-dynamic-drain` honors the supplied `IMG`, existing `GO_TEST`/JUnit
 override, timeout and parallelism settings. It pins clients and subprocesses to
 `E2E_CONTEXT` using a protected temporary kubeconfig without changing the shared

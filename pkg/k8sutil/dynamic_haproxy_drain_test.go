@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -121,17 +122,25 @@ func TestDynamicHAProxyDrainRequiresFreshCompleteWorkerReports(t *testing.T) {
 		{"future observation", func(r *haproxyreload.PodStatus) { future := time.Now().Add(time.Minute); r.ObservedAt = &future }, metav1.ConditionUnknown},
 		{"replacement pod", func(r *haproxyreload.PodStatus) { r.PodUID = "old-uid" }, metav1.ConditionUnknown},
 		{"wrong configuration", func(r *haproxyreload.PodStatus) { r.Hash = "previous" }, metav1.ConditionUnknown},
+		{"wrong transaction", func(r *haproxyreload.PodStatus) { r.Transaction = "previous" }, metav1.ConditionUnknown},
 		{"transaction acknowledgement only", func(r *haproxyreload.PodStatus) { r.Phase = "applied" }, metav1.ConditionUnknown},
 		{"no current worker", func(r *haproxyreload.PodStatus) { r.WorkerPID = 0 }, metav1.ConditionUnknown},
+		{"negative old workers", func(r *haproxyreload.PodStatus) { r.OldWorkers = -1 }, metav1.ConditionUnknown},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			oc, cluster := newDynamicHAProxyDrainHarness(t)
-			changeDrainReport(t, oc, tc.change)
-			status, _, message := observeDynamicHAProxyDrain(oc.Ctx, oc.drainReader(), cluster, cluster.Status.HAProxyReload.ConfigurationHash, time.Now())
-			if status != tc.want {
-				t.Fatalf("unexpected drain evidence: %s: %s", status, message)
-			}
-		})
+		for _, requireDrainedWorkers := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/drained-workers=%t", tc.name, requireDrainedWorkers), func(t *testing.T) {
+				oc, cluster := newDynamicHAProxyDrainHarness(t)
+				changeDrainReport(t, oc, tc.change)
+				status, _, message, _ := observeDynamicHAProxyDrain(oc.Ctx, oc.drainReader(), cluster, cluster.Status.HAProxyReload.ConfigurationHash, time.Now(), requireDrainedWorkers)
+				want := tc.want
+				if !requireDrainedWorkers && want == metav1.ConditionFalse {
+					want = metav1.ConditionTrue
+				}
+				if status != want {
+					t.Fatalf("unexpected drain evidence: %s: %s", status, message)
+				}
+			})
+		}
 	}
 }
 
@@ -151,9 +160,50 @@ func TestDynamicHAProxyDrainWaitsForEveryReplicaAndReload(t *testing.T) {
 			}
 		}
 
-		status, _, message := observeDynamicHAProxyDrain(oc.Ctx, oc.drainReader(), cluster, cluster.Status.HAProxyReload.ConfigurationHash, time.Now())
-		if status != metav1.ConditionUnknown {
-			t.Fatalf("unconfirmed serving replicas must block retirement: %s: %s", status, message)
+		for _, requireDrainedWorkers := range []bool{false, true} {
+			status, _, message, _ := observeDynamicHAProxyDrain(oc.Ctx, oc.drainReader(), cluster, cluster.Status.HAProxyReload.ConfigurationHash, time.Now(), requireDrainedWorkers)
+			if status != metav1.ConditionUnknown {
+				t.Fatalf("unconfirmed serving replicas must block retirement: %s: %s", status, message)
+			}
+		}
+	}
+}
+
+func TestDynamicHAProxyDrainRejectsOldWorkerCountOverflow(t *testing.T) {
+	oc, cluster := newDynamicHAProxyDrainHarness(t)
+	cluster.Spec.HAProxy.ReplicaCount = 2
+	changeDrainReport(t, oc, func(report *haproxyreload.PodStatus) {
+		report.OldWorkers = math.MaxInt32
+	})
+	cm := &corev1.ConfigMap{}
+	if err := oc.Client.Get(oc.Ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: haproxyReloadStatusMap}, cm); err != nil {
+		t.Fatal(err)
+	}
+	var report haproxyreload.PodStatus
+	if err := json.Unmarshal([]byte(cm.Data["proxy"]), &report); err != nil {
+		t.Fatal(err)
+	}
+	report.PodUID, report.OldWorkers = "second-proxy-uid", 1
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data["second-proxy"] = string(raw)
+	if err := oc.Client.Update(oc.Ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	if err := oc.Client.Create(oc.Ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "second-proxy", Namespace: cluster.Namespace, UID: "second-proxy-uid",
+			Labels: getHAProxySelectorLabels(cluster.Name)},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, requireDrainedWorkers := range []bool{false, true} {
+		status, _, message, oldWorkers := observeDynamicHAProxyDrain(oc.Ctx, oc.drainReader(), cluster,
+			cluster.Status.HAProxyReload.ConfigurationHash, time.Now(), requireDrainedWorkers)
+		if status != metav1.ConditionUnknown || oldWorkers != nil || message != "HAProxy old-worker count exceeds the supported observation range" {
+			t.Fatalf("overflow must not produce verified evidence: status=%s count=%v message=%s", status, oldWorkers, message)
 		}
 	}
 }
@@ -173,6 +223,58 @@ func TestUnifiedHAProxyDrainRequiresFreshVerifiedProof(t *testing.T) {
 				t.Fatalf("observation=%+v error=%v", observation, err)
 			}
 		})
+	}
+}
+
+func TestUnifiedHAProxyDrainOptionalWorkerCompletion(t *testing.T) {
+	for _, wantRoutable := range []bool{false, true} {
+		for _, requireDrainedWorkers := range []bool{false, true} {
+			t.Run(fmt.Sprintf("routable=%t/drained-workers=%t", wantRoutable, requireDrainedWorkers), func(t *testing.T) {
+				oc, cluster := newDynamicHAProxyDrainHarness(t)
+				if wantRoutable {
+					*cluster.Spec.MarkLogicGroups[0].Replicas = 2
+					if err := oc.Client.Update(oc.Ctx, cluster); err != nil {
+						t.Fatal(err)
+					}
+					config, _, err := generateDynamicDrainHAProxyData(oc.Ctx, oc.drainReader(), cluster)
+					if err != nil {
+						t.Fatal(err)
+					}
+					hash := haproxyreload.Hash([]byte(config["haproxy.cfg"]))
+					for _, name := range []string{"marklogic-haproxy", haproxyCandidateConfigMap} {
+						cm := &corev1.ConfigMap{}
+						if err := oc.Client.Get(oc.Ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: name}, cm); err != nil {
+							t.Fatal(err)
+						}
+						if name == "marklogic-haproxy" {
+							cm.Data = config
+						} else {
+							cm.Data["hash"], cm.Data["transaction"] = hash, "restore-enode-1"
+						}
+						if err := oc.Client.Update(oc.Ctx, cm); err != nil {
+							t.Fatal(err)
+						}
+					}
+					cluster.Status.HAProxyReload.ConfigurationHash = hash
+					if err := oc.Client.Status().Update(oc.Ctx, cluster); err != nil {
+						t.Fatal(err)
+					}
+					changeDrainReport(t, oc, func(report *haproxyreload.PodStatus) {
+						report.Hash, report.Transaction = hash, "restore-enode-1"
+					})
+				}
+				changeDrainReport(t, oc, func(report *haproxyreload.PodStatus) {
+					report.OldWorkers = 2
+				})
+				observation, err := oc.observeHAProxyTarget("enode-1", wantRoutable, requireDrainedWorkers)
+				if err != nil || observation.settled() == requireDrainedWorkers {
+					t.Fatalf("observation=%+v error=%v", observation, err)
+				}
+				if !requireDrainedWorkers && (observation.OldWorkers == nil || *observation.OldWorkers != 2) {
+					t.Fatalf("verified observation must preserve the actual old-worker count: %+v", observation)
+				}
+			})
+		}
 	}
 }
 

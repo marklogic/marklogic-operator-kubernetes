@@ -62,8 +62,11 @@ configuration through private Unix sockets. Verification requires:
 - Observations no older than 15 seconds, with at most five seconds of future
   clock skew. Reports refresh every five seconds and on state changes.
 - Full desired proxy coverage, no rollout overlap or terminating proxies, and
-  zero old workers. Any old worker blocks, even if its connections are unrelated
-  to the retiring host.
+  zero old workers before retirement or pod deletion. At these action boundaries,
+  any old worker blocks, even if its connections are unrelated to the retiring
+  host. Cancellation route restoration and post-deletion route cleanup still
+  require all fresh configuration, identity and process evidence above, but do
+  not wait for old workers to finish unrelated connections.
 
 Configuration activation alone is not connection completion. Old workers can
 still serve established sessions after their backend disappears from the new
@@ -259,7 +262,8 @@ target is required again. Before retirement commits, verify the same ready,
 joined, online host, authorize route restoration, confirm all proxy reports
 and finish `Cancelled`. Identity/health are checked again while restoration
 is pending; failure revokes authorization. A never-joined host cannot be
-restored to routing as though it were joined.
+restored to routing as though it were joined. Once fresh reports confirm the
+restored routes, old workers do not prevent cancellation from completing.
 
 After removal intent or deletion commitment, preserve exclusion and finish
 the recorded retirement first. Ordinary scale-up then recovers capacity;

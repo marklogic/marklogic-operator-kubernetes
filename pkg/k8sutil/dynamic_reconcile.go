@@ -190,16 +190,15 @@ func (oc *OperatorContext) ReconcileDynamicGroupConfig() result.ReconcileResult 
 			if probeErr != nil {
 				return result.Error(fmt.Errorf("confirming bootstrap host online: %w", probeErr))
 			}
-			if online {
-				continue
-			}
-			if oc.shouldSuppressBootstrapHostOfflineDegrade() {
+			if !online {
+				if oc.shouldSuppressBootstrapHostOfflineDegrade() {
+					return result.RequeueSoon(5)
+				}
+				if err := oc.setDynamicStatus(dynamicPhaseDegraded, dynamicReasonBootstrapNotReady, "bootstrap hosts are not yet online", false, false, false); err != nil {
+					return result.Error(err)
+				}
 				return result.RequeueSoon(5)
 			}
-			if err := oc.setDynamicStatus(dynamicPhaseDegraded, dynamicReasonBootstrapNotReady, "bootstrap hosts are not yet online", false, false, false); err != nil {
-				return result.Error(err)
-			}
-			return result.RequeueSoon(5)
 		}
 		if version == "" && host.Version != "" {
 			version = host.Version

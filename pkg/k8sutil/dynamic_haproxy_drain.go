@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"time"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
@@ -22,9 +23,9 @@ const (
 	dynamicMarkLogicDrainedCondition = "DynamicMarkLogicDrained"
 )
 
-func observeDynamicHAProxyDrain(ctx context.Context, reader client.Reader, cluster *marklogicv1.MarklogicCluster, hash string, now time.Time) (metav1.ConditionStatus, string, string) {
-	unknown := func(message string) (metav1.ConditionStatus, string, string) {
-		return metav1.ConditionUnknown, "DynamicHAProxyVerificationFailed", message
+func observeDynamicHAProxyDrain(ctx context.Context, reader client.Reader, cluster *marklogicv1.MarklogicCluster, hash string, now time.Time, requireDrainedWorkers bool) (metav1.ConditionStatus, string, string, *int32) {
+	unknown := func(message string) (metav1.ConditionStatus, string, string, *int32) {
+		return metav1.ConditionUnknown, "DynamicHAProxyVerificationFailed", message, nil
 	}
 	reload := cluster.Status.HAProxyReload
 	if reload == nil || reload.Phase != "Success" || reload.ConfigurationHash != hash || reload.ObservedGeneration != cluster.Generation {
@@ -61,7 +62,7 @@ func observeDynamicHAProxyDrain(ctx context.Context, reader client.Reader, clust
 	if len(pods.Items) == 0 || len(pods.Items) != int(cluster.Spec.HAProxy.ReplicaCount) {
 		return unknown("HAProxy replica coverage is incomplete or a rollout is still in progress")
 	}
-	oldWorkers := 0
+	oldWorkers := int32(0)
 	for _, pod := range pods.Items {
 		var report haproxyreload.PodStatus
 		if pod.UID == "" || !podIsReady(&pod) {
@@ -76,14 +77,21 @@ func observeDynamicHAProxyDrain(ctx context.Context, reader client.Reader, clust
 			report.ObservedAt.After(now.Add(5*time.Second)) {
 			return unknown(fmt.Sprintf("HAProxy pod %s has stale, incomplete or mismatched worker observations", pod.Name))
 		}
-		oldWorkers += report.OldWorkers
+		if report.OldWorkers > math.MaxInt32-int(oldWorkers) {
+			return unknown("HAProxy old-worker count exceeds the supported observation range")
+		}
+		oldWorkers += int32(report.OldWorkers)
 	}
-	if oldWorkers > 0 {
+	if requireDrainedWorkers && oldWorkers > 0 {
 		return metav1.ConditionFalse, "DynamicHAProxyConnectionsDraining",
-			fmt.Sprintf("backend exclusion is active; waiting for %d old HAProxy workers to finish existing connections naturally", oldWorkers)
+			fmt.Sprintf("backend exclusion is active; waiting for %d old HAProxy workers to finish existing connections naturally", oldWorkers), &oldWorkers
+	}
+	if !requireDrainedWorkers {
+		return metav1.ConditionTrue, "DynamicHAProxyConfigurationVerified",
+			"current configuration is active on every HAProxy replica with fresh verified worker observations", &oldWorkers
 	}
 	return metav1.ConditionTrue, "DynamicHAProxyDrained",
-		"backend exclusion is active on every HAProxy replica and no old workers remain; MarkLogic queue checks are required before retirement"
+		"backend exclusion is active on every HAProxy replica and no old workers remain; MarkLogic queue checks are required before retirement", &oldWorkers
 }
 
 func (oc *OperatorContext) setDynamicDrainCondition(conditionType string, status metav1.ConditionStatus, reason, message string) error {

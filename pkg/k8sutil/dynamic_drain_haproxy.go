@@ -137,15 +137,13 @@ func (oc *OperatorContext) observeHAProxyTarget(podName string, wantRoutable, re
 	if haproxyreload.Hash([]byte(desired["haproxy.cfg"])) != hash {
 		return unknown("the committed HAProxy configuration does not match current intent")
 	}
-	status, _, message := observeDynamicHAProxyDrain(oc.Ctx, oc.drainReader(), cluster, hash, time.Now())
-	observation := haproxyDrainObservation{ConfigHash: hash, State: marklogicv1.DynamicDrainObservationUnknown, Message: message}
+	status, _, message, oldWorkers := observeDynamicHAProxyDrain(oc.Ctx, oc.drainReader(), cluster, hash, time.Now(), requireDrainedWorkers)
+	observation := haproxyDrainObservation{ConfigHash: hash, State: marklogicv1.DynamicDrainObservationUnknown, Message: message, OldWorkers: oldWorkers}
 	if status != metav1.ConditionTrue {
 		return observation, nil
 	}
 	observation.State = marklogicv1.DynamicDrainObservationVerified
 	observation.Serving, observation.Confirmed = cluster.Spec.HAProxy.ReplicaCount, cluster.Spec.HAProxy.ReplicaCount
-	zero := int32(0)
-	observation.OldWorkers = &zero
 	if wantRoutable {
 		observation.Message = fmt.Sprintf("%d HAProxy replicas route to %s", observation.Confirmed, podName)
 	} else {

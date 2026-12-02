@@ -7,6 +7,7 @@ import (
 	"crypto"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -884,6 +885,50 @@ func TestResolveClusterNameCandidatesVersionEnvelopePreservesInnerNameOrder(t *t
 	if innerIdx >= envelopeIdx {
 		t.Fatalf("expected inner name %q (idx %d) to appear before envelope key %q (idx %d) in %v",
 			innerName, innerIdx, envelopeKey, envelopeIdx, candidates)
+	}
+}
+
+func TestListGroupHostsPreservesHostIDs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		rawID  string
+		hostID string
+	}{
+		{name: "string ID", rawID: `"11167043736970146857"`, hostID: "11167043736970146857"},
+		{name: "numeric ID beyond float precision", rawID: `11167043736970146857`, hostID: "11167043736970146857"},
+		{name: "maximum unsigned numeric ID", rawID: `18446744073709551615`, hostID: "18446744073709551615"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/manage/v2/hosts" ||
+					r.URL.Query().Get("group-id") != "dynamic" ||
+					r.URL.Query().Get("view") != "status" || r.URL.Query().Get("format") != "json" {
+					t.Errorf("unexpected group-list request: %s %s", r.Method, r.URL)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"host-status-list":{"status-list-items":{"status-list-item":[{"nameref":"dynamic-1.example.test","idref":%s,"status":"online"}]}}}`, test.rawID)
+			}))
+			defer server.Close()
+
+			client := &managementClient{baseURL: server.URL, httpClient: server.Client()}
+			hosts, err := client.ListGroupHosts(context.Background(), "dynamic")
+			if err != nil {
+				t.Fatalf("ListGroupHosts returned error: %v", err)
+			}
+			if len(hosts) != 1 {
+				t.Fatalf("expected one group host, got %d", len(hosts))
+			}
+			want := GroupHost{Name: "dynamic-1.example.test", HostID: test.hostID, Online: true}
+			if hosts[0] != want {
+				t.Fatalf("group host = %+v, want %+v", hosts[0], want)
+			}
+		})
 	}
 }
 

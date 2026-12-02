@@ -17,6 +17,8 @@ import (
 )
 
 type stubDynamicManagementClient struct {
+	listHostsFn         func() ([]mlmanage.HostStatus, error)
+	hostOnlineFn        func(hostID string) (bool, error)
 	requestTokenFn      func(clusterName, groupName, hostFQDN, duration string) (string, error)
 	joinFn              func(hostFQDN, token string) error
 	listGroupFn         func(groupName string) ([]mlmanage.GroupHost, error)
@@ -26,6 +28,9 @@ type stubDynamicManagementClient struct {
 }
 
 func (s *stubDynamicManagementClient) ListHostsStatus(ctx context.Context) ([]mlmanage.HostStatus, error) {
+	if s.listHostsFn != nil {
+		return s.listHostsFn()
+	}
 	return nil, nil
 }
 
@@ -151,7 +156,101 @@ func (s *stubDynamicManagementClient) RemoveHost(ctx context.Context, id string)
 }
 
 func (s *stubDynamicManagementClient) GetHostOnline(ctx context.Context, hostID string) (bool, error) {
+	if s.hostOnlineFn != nil {
+		return s.hostOnlineFn(hostID)
+	}
 	return false, errors.New("host status is not configured")
+}
+
+func TestReconcileDynamicGroupConfigBootstrapOnlineProbe(t *testing.T) {
+	probeErr := errors.New("bootstrap probe unavailable")
+	for _, tc := range []struct {
+		name       string
+		version    string
+		online     bool
+		probeErr   error
+		wantPhase  string
+		wantReason string
+	}{
+		{"supported online bootstrap", "12.0-1", true, nil, dynamicPhaseIdle, ""},
+		{"confirmed offline bootstrap", "12.0-1", false, nil, dynamicPhaseDegraded, dynamicReasonBootstrapNotReady},
+		{"unsupported online bootstrap", "11.0-1", true, nil, dynamicPhaseFailed, dynamicReasonInvalidConfig},
+		{"probe error", "12.0-1", false, probeErr, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := &marklogicv1.MarklogicCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "ml", Namespace: drainTestNamespace, UID: "cluster-uid"},
+			}
+			h := newDrainHarness(t, 0, 0, false, cluster, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: dynamicCredentialSecretName(cluster.Name), Namespace: drainTestNamespace},
+				Data:       map[string][]byte{"username": []byte("manage-user"), "password": []byte("test-password")},
+			})
+			group := h.group()
+			group.OwnerReferences = []metav1.OwnerReference{marklogicClusterAsOwner(cluster)}
+			group.Finalizers = []string{dynamicGroupCleanupFinalizer}
+			if err := h.client.Update(context.Background(), group); err != nil {
+				t.Fatal(err)
+			}
+			group.Status.Dynamic.Phase = dynamicPhasePending
+			if err := h.client.Status().Update(context.Background(), group); err != nil {
+				t.Fatal(err)
+			}
+			probeCalls, membershipCalls := 0, 0
+			ml := &stubDynamicManagementClient{
+				listHostsFn: func() ([]mlmanage.HostStatus, error) {
+					return []mlmanage.HostStatus{{Name: group.Spec.BootstrapHost, Online: false, Version: tc.version}}, nil
+				},
+				hostOnlineFn: func(hostID string) (bool, error) {
+					probeCalls++
+					if hostID != group.Spec.BootstrapHost {
+						t.Fatalf("unexpected bootstrap probe target %q", hostID)
+					}
+					return tc.online, tc.probeErr
+				},
+				listGroupFn: func(groupName string) ([]mlmanage.GroupHost, error) {
+					membershipCalls++
+					return nil, nil
+				},
+			}
+			originalFactory := NewDynamicManagementClient
+			NewDynamicManagementClient = func(mlmanage.ClientOptions) mlmanage.Client { return ml }
+			t.Cleanup(func() { NewDynamicManagementClient = originalFactory })
+			oc := &OperatorContext{Ctx: context.Background(), Client: h.client, MarklogicGroup: group, Recorder: h.recorder}
+			step := oc.ReconcileDynamicGroupConfig()
+			if probeCalls != 1 {
+				t.Fatalf("expected one bootstrap probe, got %d", probeCalls)
+			}
+			if tc.probeErr != nil {
+				if !step.Completed() {
+					t.Fatal("expected bootstrap probe error")
+				}
+				_, err := step.Output()
+				if !errors.Is(err, tc.probeErr) || membershipCalls != 0 {
+					t.Fatalf("expected propagated probe error without configuration: error=%v membershipCalls=%d", err, membershipCalls)
+				}
+				return
+			}
+			if step.Completed() {
+				if _, err := step.Output(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			status := h.group().Status.Dynamic
+			if status.Phase != tc.wantPhase || status.Reason != tc.wantReason {
+				t.Fatalf("unexpected bootstrap readiness outcome: %+v", status)
+			}
+			if tc.wantPhase == dynamicPhaseIdle {
+				if !status.BootstrapReady || !status.Configured || !status.DynamicHostsEnabled || membershipCalls != 1 {
+					t.Fatalf("supported bootstrap must proceed through dynamic group configuration: %+v membershipCalls=%d", status, membershipCalls)
+				}
+			} else if membershipCalls != 0 {
+				t.Fatalf("blocked bootstrap must not reach membership reconciliation: %d calls", membershipCalls)
+			}
+			if tc.wantReason == dynamicReasonInvalidConfig && !strings.Contains(status.Message, tc.version) {
+				t.Fatalf("version validation must use the listed bootstrap version: %q", status.Message)
+			}
+		})
+	}
 }
 
 func (s *stubDynamicManagementClient) RemoveDynamicHost(ctx context.Context, clusterName, hostID string) error {

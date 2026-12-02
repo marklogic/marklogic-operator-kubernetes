@@ -1131,6 +1131,8 @@ func toString(value any) string {
 	switch v := value.(type) {
 	case string:
 		return v
+	case json.Number:
+		return v.String()
 	case float64:
 		return fmt.Sprintf("%g", v)
 	case bool:

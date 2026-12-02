@@ -1576,10 +1576,12 @@ var _ = Describe("MarkLogicGroup controller", func() {
 
 			host0 := dynamicHostFQDN(dynamicName, dynamicNamespace, dynamicName+"-0")
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}}, groupInfo: mlmanage.GroupInfo{Exists: false}, autoRegisterOnJoin: true, hostIDsByHost: map[string]string{host0: "host-id-0"}, removeErrByHostID: map[string]error{"host-id-0": errors.New("connection refused")}}
+			callsMu := &sync.Mutex{}
+			removeHostCalls := []string{}
 
 			originalFactory := k8sutil.NewDynamicManagementClient
 			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
-				return &fakeDynamicManagementClient{behavior: behavior, callsMu: &sync.Mutex{}}
+				return &fakeDynamicManagementClient{behavior: behavior, callsMu: callsMu, removeHostCalls: &removeHostCalls}
 			}
 			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
 
@@ -1599,29 +1601,44 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				return err == nil && createdCR.Status.Dynamic != nil && createdCR.Status.Dynamic.ReadyReplicas == 1
 			}, cleanupTimeout, interval).Should(BeTrue())
 
+			sts := &appsv1.StatefulSet{}
+			Eventually(func() error {
+				return k8sClient.Get(ctx, dynamicNsName, sts)
+			}, cleanupTimeout, interval).Should(Succeed())
+			livePod := &corev1.Pod{}
+			Eventually(func() error {
+				if err := k8sClient.Get(ctx, types.NamespacedName{Name: dynamicName + "-0", Namespace: dynamicNamespace}, livePod); err != nil {
+					return err
+				}
+				livePod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}
+				return k8sClient.Update(ctx, livePod)
+			}, cleanupTimeout, interval).Should(Succeed())
+
 			zeroReplicas := int32(0)
 			Expect(k8sClient.Get(ctx, dynamicNsName, createdCR)).Should(Succeed())
 			createdCR.Spec.Replicas = &zeroReplicas
 			Expect(k8sClient.Update(ctx, createdCR)).Should(Succeed())
-
-			deletingPod := &corev1.Pod{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: dynamicName + "-0", Namespace: dynamicNamespace}, deletingPod)).Should(Succeed())
-			Expect(k8sClient.Delete(ctx, deletingPod)).Should(Succeed())
 
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, dynamicNsName, createdCR)
 				if err != nil || createdCR.Status.Dynamic == nil {
 					return false
 				}
-				// The pod was deleted outside the planned scale-in, so cleanup proceeds without drain
-				// gates, but a membership removal that keeps failing blocks the reduction.
 				drain := createdCR.Status.Dynamic.Drain
 				return drain != nil && drain.Phase == marklogicv1.DynamicDrainPhaseBlocked &&
 					drain.Reason == "DynamicHostRetirementFailed" && drain.Target.PodName == dynamicName+"-0" &&
+					drain.Target.PodUID == string(livePod.UID) && drain.Target.StatefulSetUID == string(sts.UID) &&
 					drain.ResumePhase == marklogicv1.DynamicDrainPhaseRetiringHost
 			}, cleanupTimeout, interval).Should(BeTrue())
 
-			sts := &appsv1.StatefulSet{}
+			callsMu.Lock()
+			capturedRemovals := append([]string(nil), removeHostCalls...)
+			callsMu.Unlock()
+			Expect(capturedRemovals).ShouldNot(BeEmpty(), "planned retirement must reach the membership-removal API")
+			for _, hostID := range capturedRemovals {
+				Expect(hostID).Should(Equal("host-id-0"))
+			}
+
 			Expect(k8sClient.Get(ctx, dynamicNsName, sts)).Should(Succeed())
 			Expect(*sts.Spec.Replicas).Should(Equal(int32(1)), "a failed retirement must not authorize the replica reduction")
 
@@ -1631,7 +1648,8 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				if err != nil {
 					return false
 				}
-				return containsString(pod.Finalizers, "marklogic.progress.com/dynamic-host-cleanup")
+				return pod.UID == livePod.UID && pod.DeletionTimestamp == nil &&
+					metav1.IsControlledBy(pod, sts) && containsString(pod.Finalizers, "marklogic.progress.com/dynamic-host-cleanup")
 			}, 2*time.Second, interval).Should(BeTrue())
 		})
 

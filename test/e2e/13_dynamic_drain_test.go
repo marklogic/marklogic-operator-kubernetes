@@ -346,7 +346,7 @@ func (s *drainScenario) assertOperation(record *ml.DynamicDrainStatus, before dr
 		record.Target.PodUID != string(before.pod.UID) || record.Target.HostID != before.hostID ||
 		record.Target.StatefulSetUID != string(before.sts.UID) || record.Target.PVCBacked != s.persistent ||
 		record.Target.GroupUID != string(before.group.UID) || record.Target.ClusterUID != string(before.cluster.UID) ||
-		record.Target.Hostname != s.hostname() || record.Target.ClusterName != before.mlCluster {
+		record.Target.Hostname != s.hostname() || record.Target.ClusterName != before.cluster.Name {
 		s.t.Fatalf("drain operation %q has mismatched target identity", id)
 	}
 }

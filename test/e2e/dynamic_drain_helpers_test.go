@@ -60,7 +60,6 @@ type drainBaseline struct {
 	cluster   ml.MarklogicCluster
 	hostID    string
 	otherHost string
-	mlCluster string
 	unchanged map[string]drainPodIdentity
 	pvcs      map[string]corev1.PersistentVolumeClaim
 }
@@ -302,8 +301,6 @@ func (s *drainScenario) baseline() drainBaseline {
 	if !drainPodReady(*pod) || !metav1.IsControlledBy(pod, sts) {
 		s.t.Fatal("target is not a ready pod owned by the expected StatefulSet")
 	}
-	before.mlCluster, err = s.manage.ResolveClusterName(s.ctx)
-	s.must(err)
 	members, err := s.manage.ListGroupHosts(s.ctx, "dynamic")
 	s.must(err)
 	for _, member := range members {
