@@ -25,6 +25,135 @@ type closeErrorReadCloser struct {
 	err error
 }
 
+func TestListGroupHostsPreservesHostIDPrecision(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/manage/v2/hosts" || r.URL.Query().Get("group-id") != "enode" {
+			t.Errorf("unexpected request URL: %s", r.URL)
+		}
+		_, _ = io.WriteString(w, `{"host-status-list":{"status-list-items":{"status-list-item":[{"nameref":"numeric","idref":18446744073709551615},{"nameref":"string","idref":"18446744073709551614"}]}}}`)
+	}))
+	defer server.Close()
+
+	client := &managementClient{baseURL: server.URL, httpClient: server.Client()}
+	hosts, err := client.ListGroupHosts(context.Background(), "enode")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 2 || hosts[0].HostID != "18446744073709551615" || hosts[1].HostID != "18446744073709551614" {
+		t.Fatalf("unexpected hosts: %+v", hosts)
+	}
+}
+
+func TestListGroupHostsRejectsTrailingJSON(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"host-status-list":{}} {}`)
+	}))
+	defer server.Close()
+
+	client := &managementClient{baseURL: server.URL, httpClient: server.Client()}
+	if _, err := client.ListGroupHosts(context.Background(), "enode"); err == nil {
+		t.Fatal("expected invalid JSON response to fail")
+	}
+}
+
+func TestListHostRequestCount(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		body    string
+		status  int
+		want    uint64
+		wantErr bool
+	}{
+		{
+			name: "empty complete list",
+			body: `{"request-default-list":{"list-summary":{"total-requests":{"value":0}},"list-items":{"list-count":{"value":0}}}}`,
+		},
+		{
+			name: "nonempty complete list",
+			body: `{"request-default-list":{"list-summary":{"total-requests":{"value":2}},"list-items":{"list-count":{"value":2},"list-item":[{},{}]}}}`,
+			want: 2,
+		},
+		{
+			name: "missing summary",
+			body: `{"request-default-list":{"list-items":{"list-count":{"value":0}}}}`, wantErr: true,
+		},
+		{
+			name: "missing count",
+			body: `{"request-default-list":{"list-summary":{"total-requests":{"value":0}},"list-items":{}}}`, wantErr: true,
+		},
+		{
+			name: "paged listing counts the summary total",
+			body: `{"request-default-list":{"list-summary":{"total-requests":{"value":16}},"list-items":{"list-count":{"value":2},"list-item":[{},{}]}}}`,
+			want: 16,
+		},
+		{
+			name: "single item object",
+			body: `{"request-default-list":{"list-summary":{"total-requests":{"value":1}},"list-items":{"list-count":{"value":1},"list-item":{}}}}`,
+			want: 1,
+		},
+		{
+			name: "listing larger than total",
+			body: `{"request-default-list":{"list-summary":{"total-requests":{"value":1}},"list-items":{"list-count":{"value":2},"list-item":[{},{}]}}}`, wantErr: true,
+		},
+		{
+			name: "missing item",
+			body: `{"request-default-list":{"list-summary":{"total-requests":{"value":1}},"list-items":{"list-count":{"value":1}}}}`, wantErr: true,
+		},
+		{
+			name: "invalid count",
+			body: `{"request-default-list":{"list-summary":{"total-requests":{"value":-1}},"list-items":{"list-count":{"value":0}}}}`, wantErr: true,
+		},
+		{
+			name: "malformed response",
+			body: `{"secret-query":`, wantErr: true,
+		},
+		{
+			name: "server error",
+			body: `secret-query`, status: http.StatusServiceUnavailable, wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				query := r.URL.Query()
+				if r.Method != http.MethodGet || r.URL.Path != "/manage/v2/requests" ||
+					query.Get("group-id") != "group & name" || query.Get("host-id") != "18446744073709551615" || query.Get("format") != "json" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+				if tt.status != 0 {
+					w.WriteHeader(tt.status)
+				}
+				_, _ = io.WriteString(w, tt.body)
+			}))
+			defer server.Close()
+			client := &managementClient{baseURL: server.URL, httpClient: server.Client()}
+			count, err := client.ListHostRequestCount(context.Background(), "group & name", "18446744073709551615")
+			if (err != nil) != tt.wantErr || (!tt.wantErr && count != tt.want) {
+				t.Fatalf("count = %d, error = %v; want count %d, error %v", count, err, tt.want, tt.wantErr)
+			}
+			if err != nil && strings.Contains(err.Error(), "secret-query") {
+				t.Fatal("error must not contain response content")
+			}
+		})
+	}
+}
+
+func TestListHostRequestCountRequiresTarget(t *testing.T) {
+	t.Parallel()
+	client := &managementClient{}
+	for _, target := range [][2]string{{"", "1"}, {"group", ""}, {"  ", "1"}} {
+		if _, err := client.ListHostRequestCount(context.Background(), target[0], target[1]); err == nil {
+			t.Fatalf("expected error for target %q", target)
+		}
+	}
+}
+
 func (body closeErrorReadCloser) Close() error {
 	return body.err
 }
@@ -486,6 +615,149 @@ func TestDoJSONRetriesWithDigestAuthChallenge(t *testing.T) {
 	}
 	if !strings.HasPrefix(authHeaders[1], "Digest ") {
 		t.Fatalf("expected second request to use digest auth, got %q", authHeaders[1])
+	}
+}
+
+func TestDoJSONRetriesWithBasicAuthOnlyOverTLS(t *testing.T) {
+	t.Parallel()
+
+	for _, useTLS := range []bool{false, true} {
+		t.Run(map[bool]string{false: "http", true: "https"}[useTLS], func(t *testing.T) {
+			var calls int
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if calls == 1 {
+					if r.Header.Get("Authorization") != "" {
+						t.Error("initial request must not include credentials")
+					}
+					w.Header().Set("WWW-Authenticate", `Basic realm="manage"`)
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				username, password, ok := r.BasicAuth()
+				if !ok || username != "user" || password != "password" {
+					t.Error("retry did not contain expected Basic credentials")
+				}
+				_, _ = io.WriteString(w, `{}`)
+			})
+			var server *httptest.Server
+			if useTLS {
+				server = httptest.NewTLSServer(handler)
+			} else {
+				server = httptest.NewServer(handler)
+			}
+			defer server.Close()
+
+			client := &managementClient{baseURL: server.URL, username: "user", password: "password", httpClient: server.Client()}
+			_, _, err := client.doJSON(context.Background(), http.MethodGet, "/manage/v2", nil, nil, http.StatusOK)
+			if useTLS {
+				if err != nil || calls != 2 {
+					t.Fatalf("HTTPS: calls = %d, error = %v", calls, err)
+				}
+			} else if err == nil || calls != 1 {
+				t.Fatalf("HTTP: calls = %d, error = %v; want unauthorized without a credential retry", calls, err)
+			}
+		})
+	}
+}
+
+func TestDoJSONRefusesBasicAuthWithoutVerifiedTLS(t *testing.T) {
+	t.Parallel()
+
+	var calls int
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get("Authorization") != "" {
+			t.Error("credentials sent to an unverified server")
+		}
+		w.Header().Set("WWW-Authenticate", `Basic realm="manage"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	client := &managementClient{baseURL: server.URL, username: "user", password: "password",
+		httpClient: buildHTTPClient(ClientOptions{UseTLS: true, InsecureSkipVerify: true})}
+	if _, _, err := client.doJSON(context.Background(), http.MethodGet, "/manage/v2", nil, nil, http.StatusOK); err == nil || calls != 1 {
+		t.Fatalf("error = %v, calls = %d; want unauthorized without a credential retry", err, calls)
+	}
+}
+
+func TestDoJSONPrefersDigestOverBasic(t *testing.T) {
+	t.Parallel()
+
+	var calls int
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Add("WWW-Authenticate", `Basic realm="manage"`)
+			w.Header().Add("WWW-Authenticate", `Digest realm="manage", nonce="nonce123", qop="auth", algorithm=MD5`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Digest ") {
+			t.Error("expected Digest authentication on retry")
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer server.Close()
+
+	client := &managementClient{baseURL: server.URL, username: "user", password: "password", httpClient: server.Client()}
+	if _, _, err := client.doJSON(context.Background(), http.MethodGet, "/manage/v2", nil, nil, http.StatusOK); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2", calls)
+	}
+}
+
+func TestDoJSONRejectsBasicAuthRedirectToHTTP(t *testing.T) {
+	t.Parallel()
+
+	var plaintextCalls int
+	plaintext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plaintextCalls++
+	}))
+	defer plaintext.Close()
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="manage"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		http.Redirect(w, r, plaintext.URL, http.StatusFound)
+	}))
+	defer server.Close()
+
+	client := &managementClient{baseURL: server.URL, username: "user", password: "password", httpClient: server.Client()}
+	_, _, err := client.doJSON(context.Background(), http.MethodGet, "/manage/v2", nil, nil, http.StatusOK)
+	if err == nil || plaintextCalls != 0 {
+		t.Fatalf("error = %v, plaintext calls = %d; want rejected redirect", err, plaintextCalls)
+	}
+}
+
+func TestDoJSONDoesNotSendBasicAuthToHTTPRedirector(t *testing.T) {
+	t.Parallel()
+
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="manage"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer secure.Close()
+	var plaintextCalls int
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plaintextCalls++
+		if r.Header.Get("Authorization") != "" {
+			t.Error("credentials sent to HTTP redirector")
+		}
+		http.Redirect(w, r, secure.URL, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	client := &managementClient{baseURL: redirector.URL, username: "user", password: "password", httpClient: secure.Client()}
+	_, _, err := client.doJSON(context.Background(), http.MethodGet, "/manage/v2", nil, nil, http.StatusOK)
+	if err == nil || plaintextCalls != 1 {
+		t.Fatalf("error = %v, plaintext calls = %d; want unauthorized without a credential retry", err, plaintextCalls)
 	}
 }
 

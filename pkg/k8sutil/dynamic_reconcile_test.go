@@ -138,6 +138,18 @@ func (s *stubDynamicManagementClient) ListGroupHosts(ctx context.Context, groupN
 	return s.listGroupFn(groupName)
 }
 
+func (s *stubDynamicManagementClient) ListHostRequestCount(ctx context.Context, groupName, hostID string) (uint64, error) {
+	return 0, errors.New("request observation is not configured")
+}
+
+func (s *stubDynamicManagementClient) GetTaskServerStatus(ctx context.Context, groupName, hostID string) (mlmanage.TaskServerStatus, error) {
+	return mlmanage.TaskServerStatus{}, errors.New("task observation is not configured")
+}
+
+func (s *stubDynamicManagementClient) GetHostOnline(ctx context.Context, hostID string) (bool, error) {
+	return false, errors.New("host status is not configured")
+}
+
 func (s *stubDynamicManagementClient) RemoveDynamicHost(ctx context.Context, clusterName, hostID string) error {
 	if s.removeFn != nil {
 		return s.removeFn(clusterName, hostID)

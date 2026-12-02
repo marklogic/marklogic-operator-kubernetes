@@ -35,6 +35,9 @@ type Client interface {
 	RequestDynamicHostToken(ctx context.Context, clusterName, groupName, hostFQDN, duration string) (string, error)
 	JoinDynamicHost(ctx context.Context, hostFQDN, token string) error
 	ListGroupHosts(ctx context.Context, groupName string) ([]GroupHost, error)
+	ListHostRequestCount(ctx context.Context, groupName, hostID string) (uint64, error)
+	GetTaskServerStatus(ctx context.Context, groupName, hostID string) (TaskServerStatus, error)
+	GetHostOnline(ctx context.Context, hostID string) (bool, error)
 	RemoveDynamicHost(ctx context.Context, clusterName, hostID string) error
 	ImportCertificateAuthority(ctx context.Context, authorityPEM string) error
 	EnsureOAuthExternalSecurity(ctx context.Context, config OAuthExternalSecurityConfig) error
@@ -59,6 +62,13 @@ type HostStatus struct {
 type GroupInfo struct {
 	Exists      bool
 	ForestCount int
+}
+
+// TaskServerStatus is the target host's Task Server work, observed through the bootstrap host.
+type TaskServerStatus struct {
+	HostID         string
+	QueuedTasks    uint64
+	ExecutingTasks uint64
 }
 
 type GroupHost struct {
@@ -454,7 +464,15 @@ func (c *managementClient) ListGroupHosts(ctx context.Context, groupName string)
 	}
 
 	var payload any
-	if err := json.Unmarshal(data, &payload); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&payload); err != nil {
+		return nil, err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("unexpected extra JSON value in group hosts response")
+		}
 		return nil, err
 	}
 	items := extractHostItems(payload)
@@ -472,6 +490,84 @@ func (c *managementClient) ListGroupHosts(ctx context.Context, groupName string)
 		})
 	}
 	return hosts, nil
+}
+
+// ListHostRequestCount returns the number of requests running on the host, including executing
+// Task Server tasks. The response lists only one page of requests, so the summary total is the
+// count; queued tasks are not included. The count alone never authorizes a drain.
+func (c *managementClient) ListHostRequestCount(ctx context.Context, groupName, hostID string) (uint64, error) {
+	if strings.TrimSpace(groupName) == "" || strings.TrimSpace(hostID) == "" {
+		return 0, fmt.Errorf("group name and host ID are required for request observation")
+	}
+	query := url.Values{"group-id": {groupName}, "host-id": {hostID}, "format": {"json"}}
+	endpoint := c.baseURL + "/manage/v2/requests?" + query.Encode()
+	resp, err := c.doRequestWithAuth(ctx, http.MethodGet, endpoint, map[string]string{"Accept": "application/json"}, nil)
+	if err != nil {
+		return 0, fmt.Errorf("request observation failed: %w", err)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProbeResponseBytes+1))
+	closeErr := resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("request observation returned status %d", resp.StatusCode)
+	}
+	if readErr != nil || closeErr != nil {
+		return 0, fmt.Errorf("request observation response incomplete: %w", errors.Join(readErr, closeErr))
+	}
+	if len(data) > maxProbeResponseBytes {
+		return 0, fmt.Errorf("request observation response exceeds %d bytes", maxProbeResponseBytes)
+	}
+
+	var payload struct {
+		Requests *struct {
+			Summary *struct {
+				Total *struct {
+					Value *uint64 `json:"value"`
+				} `json:"total-requests"`
+			} `json:"list-summary"`
+			Items *struct {
+				Count *struct {
+					Value *uint64 `json:"value"`
+				} `json:"list-count"`
+				Entries json.RawMessage `json:"list-item"`
+			} `json:"list-items"`
+		} `json:"request-default-list"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return 0, fmt.Errorf("invalid request observation response")
+	}
+	list := payload.Requests
+	if list == nil || list.Summary == nil || list.Summary.Total == nil || list.Summary.Total.Value == nil ||
+		list.Items == nil || list.Items.Count == nil || list.Items.Count.Value == nil {
+		return 0, fmt.Errorf("request observation response is missing counts")
+	}
+	total, listed := *list.Summary.Total.Value, *list.Items.Count.Value
+	if listed > total {
+		return 0, fmt.Errorf("request observation response is inconsistent: total %d, listed %d", total, listed)
+	}
+	entries := bytes.TrimSpace(list.Items.Entries)
+	actual := 0
+	switch {
+	case len(entries) == 0:
+	case entries[0] == '[':
+		var items []json.RawMessage
+		if err := json.Unmarshal(entries, &items); err != nil {
+			return 0, fmt.Errorf("invalid request observation items")
+		}
+		actual = len(items)
+		for _, item := range items {
+			if len(bytes.TrimSpace(item)) == 0 || bytes.TrimSpace(item)[0] != '{' {
+				return 0, fmt.Errorf("invalid request observation item")
+			}
+		}
+	case entries[0] == '{':
+		actual = 1
+	default:
+		return 0, fmt.Errorf("invalid request observation items")
+	}
+	if uint64(actual) != listed {
+		return 0, fmt.Errorf("request observation response is incomplete: listed %d, received %d", listed, actual)
+	}
+	return total, nil
 }
 
 func (c *managementClient) RemoveDynamicHost(ctx context.Context, clusterName, hostID string) error {
@@ -774,20 +870,51 @@ func (c *managementClient) doRequestWithAuth(ctx context.Context, method, endpoi
 		return resp, nil
 	}
 
-	digestHeader := buildDigestAuthorizationHeader(resp.Header.Get("WWW-Authenticate"), method, req.URL.RequestURI(), c.username, c.password)
-	if digestHeader == "" {
+	var digestHeader string
+	basicOffered := false
+	for _, challenge := range resp.Header.Values("WWW-Authenticate") {
+		if digestHeader == "" {
+			digestHeader = buildDigestAuthorizationHeader(challenge, method, req.URL.RequestURI(), c.username, c.password)
+		}
+		scheme, _, _ := strings.Cut(strings.TrimSpace(challenge), " ")
+		if strings.EqualFold(scheme, "Basic") {
+			basicOffered = true
+		}
+	}
+	// Basic sends the password itself, so it is used only over TLS with a verified server certificate.
+	basicAllowed := basicOffered && req.URL.Scheme == "https" && resp.Request != nil && resp.Request.URL.Scheme == "https" &&
+		resp.TLS != nil && len(resp.TLS.VerifiedChains) > 0
+	if digestHeader == "" && !basicAllowed {
 		return resp, nil
 	}
 	if closeErr := resp.Body.Close(); closeErr != nil {
 		return nil, closeErr
 	}
 
-	digestReq, err := newRequest(ctx, method, endpoint, headers, body)
+	authReq, err := newRequest(ctx, method, endpoint, headers, body)
 	if err != nil {
 		return nil, err
 	}
-	digestReq.Header.Set("Authorization", digestHeader)
-	return c.httpClient.Do(digestReq)
+	if digestHeader != "" {
+		authReq.Header.Set("Authorization", digestHeader)
+		return c.httpClient.Do(authReq)
+	}
+	authReq.SetBasicAuth(c.username, c.password)
+	secureClient := *c.httpClient
+	previousRedirect := secureClient.CheckRedirect
+	secureClient.CheckRedirect = func(redirect *http.Request, via []*http.Request) error {
+		if redirect.URL.Scheme != "https" {
+			return fmt.Errorf("refusing Basic authentication redirect to non-HTTPS URL")
+		}
+		if previousRedirect != nil {
+			return previousRedirect(redirect, via)
+		}
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return secureClient.Do(authReq)
 }
 
 func newRequest(ctx context.Context, method, endpoint string, headers map[string]string, body []byte) (*http.Request, error) {
@@ -1105,6 +1232,8 @@ func toString(value any) string {
 	switch v := value.(type) {
 	case string:
 		return v
+	case json.Number:
+		return v.String()
 	case float64:
 		return fmt.Sprintf("%g", v)
 	case bool:
