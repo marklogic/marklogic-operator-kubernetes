@@ -7,9 +7,9 @@ controllerManager:
     # init container image is part of the pod template, so any change to this value
     # (including the default, which follows the operator tag) rolls them.
     # - The HAProxy pods pull this image, so spec.haproxy.imagePullSecrets must allow it.
-    # - A pinned reloader must stay compatible with the operator; upgrade it together
-    #   with the operator when the reload protocol changes.
-    # - Other pod-template changes (HAProxy image, security context, resources)
+    # - Use the same version as the operator unless the release notes say the reload
+    #   protocol is unchanged for that release.
+    # - Other pod-template changes (HAProxy image, security context, affinity)
     #   still roll the pods.
     haproxyReloaderImage: ""
     containerSecurityContext:

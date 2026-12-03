@@ -335,9 +335,9 @@ if not re.search(r'^    haproxyReloaderImage:', values, re.MULTILINE):
         '    # init container image is part of the pod template, so any change to this value\n'
         '    # (including the default, which follows the operator tag) rolls them.\n'
         '    # - The HAProxy pods pull this image, so spec.haproxy.imagePullSecrets must allow it.\n'
-        '    # - A pinned reloader must stay compatible with the operator; upgrade it together\n'
-        '    #   with the operator when the reload protocol changes.\n'
-        '    # - Other pod-template changes (HAProxy image, security context, resources)\n'
+        '    # - Use the same version as the operator unless the release notes say the reload\n'
+        '    #   protocol is unchanged for that release.\n'
+        '    # - Other pod-template changes (HAProxy image, security context, affinity)\n'
         '    #   still roll the pods.\n'
         '    haproxyReloaderImage: ""\n',
         values, count=1,

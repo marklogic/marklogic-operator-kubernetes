@@ -92,12 +92,15 @@ Subsequent configuration-only changes preserve HAProxy pods, containers, and act
 Image, security context, certificate volume, and other pod-template changes still
 require a rollout.
 
-**Upgrading to 1.4.0 interrupts HAProxy traffic.** Existing HAProxy Deployments change their pod
+**Upgrading to 1.4.0 drops existing HAProxy connections.** Existing HAProxy Deployments change their pod
 template (reloader sidecar, init container, volumes), so Kubernetes rolls every HAProxy pod once.
-Connections to a pod that is replaced are dropped, and with a single replica (or while a new pod
-is still pulling its image) there is a gap in service. Use at least two HAProxy replicas
-(`spec.haproxy.replicas`) and schedule the upgrade in a maintenance window. This applies to the
-upgrade only; after it, configuration changes are hot reloads.
+The Deployment uses the default rolling update (one extra pod, none unavailable), so an old pod keeps
+serving new connections until its replacement is Ready, and a failed image pull stalls the rollout
+instead of taking HAProxy down. What is interrupted is the **existing connections** of each pod that
+is replaced: they are dropped when that pod terminates, so long-lived connections (for example the
+TCP ports) must reconnect. Running at least two HAProxy replicas (`spec.haproxy.replicas`) and
+scheduling the upgrade in a maintenance window limits the impact. This applies to the upgrade only;
+after it, configuration changes are hot reloads.
 
 **Operational requirements.**
 
@@ -114,15 +117,20 @@ upgrade only; after it, configuration changes are hot reloads.
 * **Image pull access.** The init container that installs the reloader uses the **operator**
   image (`HAPROXY_RELOADER_IMAGE`, which the chart defaults to the operator image). With a private
   or air-gapped registry, the pull secrets in `spec.haproxy.imagePullSecrets` must be able to pull
-  that image too; otherwise the one-time upgrade rollout stalls in `ImagePullBackOff` and every
-  later HAProxy change waits for it. If you override `HAPROXY_RELOADER_IMAGE`, the same applies to
-  the image you choose.
+  that image too; otherwise a HAProxy rollout, including the 1.4.0 upgrade rollout described above,
+  stalls in `ImagePullBackOff` and every later HAProxy change waits for it. If you override
+  `HAPROXY_RELOADER_IMAGE`, the same applies to the image you choose.
 * **Operator upgrades and the reloader image.** The init container image is part of the HAProxy pod
-  template and defaults to the operator image, so changing the operator image tag also rolls the
-  HAProxy pods. To avoid that, set the Helm value `controllerManager.manager.haproxyReloaderImage`
-  to a fixed image (also the way to point at a private-registry mirror). The pinned reloader must
-  stay compatible with the operator, so move it forward together with the operator whenever the
-  reload protocol changes. Other pod-template changes still roll the pods, and restarting the
+  template and follows the operator image tag by default, so changing the operator image tag also
+  rolls the HAProxy pods. To avoid that, pin the reloader image:
+  * Helm: set `controllerManager.manager.haproxyReloaderImage` (also the way to point at a
+    private-registry mirror).
+  * kustomize or other manifests: set the `HAPROXY_RELOADER_IMAGE` environment variable of the
+    operator. If it is empty, the operator reads its own Pod's image, which still follows the
+    operator tag.
+
+  Use the same version as the operator unless the release notes say the reload protocol is
+  unchanged for that release. Other pod-template changes still roll the pods, and restarting the
   operator alone, without a pod-template change, does not restart HAProxy.
 
 **Unreachable replicas.** Pods that are being deleted (for example on a node that became
