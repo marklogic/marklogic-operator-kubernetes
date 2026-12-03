@@ -30,8 +30,8 @@ func (c *managementClient) GetHostOnline(ctx context.Context, host string) (bool
 	}
 	var payload struct {
 		Status *struct {
-			ID         *string `json:"id"`
-			Name       *string `json:"name"`
+			ID         *json.Number `json:"id"`
+			Name       *string      `json:"name"`
 			Properties *struct {
 				Online *struct {
 					Value *bool `json:"value"`
@@ -47,7 +47,7 @@ func (c *managementClient) GetHostOnline(ctx context.Context, host string) (bool
 		return false, fmt.Errorf("host status response is missing the online state")
 	}
 	if numericErr == nil {
-		if status.ID == nil || *status.ID != host {
+		if status.ID == nil || status.ID.String() != host {
 			return false, fmt.Errorf("host status response is for another host")
 		}
 	} else if status.Name == nil || !strings.EqualFold(*status.Name, host) {

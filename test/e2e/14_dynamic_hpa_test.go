@@ -140,7 +140,7 @@ func (s *drainScenario) setHPAReplicas(uid types.UID, replicas int32) {
 		if hpa.UID != uid {
 			return false, errors.New("fixture HPA was replaced")
 		}
-		if hpa.Status.ObservedGeneration == nil || *hpa.Status.ObservedGeneration < generation || hpa.Status.DesiredReplicas != replicas {
+		if hpa.Generation < generation || hpa.Status.DesiredReplicas != replicas {
 			return false, nil
 		}
 		group := &ml.MarklogicGroup{}
