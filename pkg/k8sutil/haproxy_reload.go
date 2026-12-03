@@ -454,7 +454,11 @@ func (cc *ClusterContext) reloadBeforeRemovingHAProxyCertificate(desired, live *
 			return result.Error(errors.New("legacy HAProxy TLS deployment has no certificate mount")), true
 		}
 		if findVolume(desiredSpec.Volumes, certificateVolumeName) < 0 {
-			desiredSpec.Volumes = append(desiredSpec.Volumes, *liveSpec.Volumes[findVolume(liveSpec.Volumes, certificateVolumeName)].DeepCopy())
+			liveVolume := findVolume(liveSpec.Volumes, certificateVolumeName)
+			if liveVolume < 0 {
+				return result.Error(errors.New("legacy HAProxy TLS deployment has no certificate volume")), true
+			}
+			desiredSpec.Volumes = append(desiredSpec.Volumes, *liveSpec.Volumes[liveVolume].DeepCopy())
 		}
 		appendCertificateMount := func(container *corev1.Container) {
 			for _, mount := range container.VolumeMounts {
@@ -1080,7 +1084,10 @@ func haproxyDivergedPods(pods []corev1.Pod, statusMap *corev1.ConfigMap, hash st
 func (cc *ClusterContext) waitForHAProxyConvergence(candidate *corev1.ConfigMap, hash, message string) result.ReconcileResult {
 	var started time.Time
 	if recorded, ok := strings.CutPrefix(candidate.Annotations[haproxyConvergenceAnnotation], hash+"|"); ok {
-		started, _ = time.Parse(time.RFC3339, recorded)
+		// An unparsable timestamp leaves started zero, which restarts the timer below.
+		if parsed, err := time.Parse(time.RFC3339, recorded); err == nil {
+			started = parsed
+		}
 	}
 	if started.IsZero() {
 		started = time.Now()
@@ -1215,7 +1222,10 @@ func (cc *ClusterContext) expireHAProxyPhase(candidate, configmap *corev1.Config
 	for _, pod := range pods {
 		var report haproxyreload.PodStatus
 		if raw := statusMap.Data[pod.Name]; raw != "" {
-			_ = json.Unmarshal([]byte(raw), &report)
+			if err := json.Unmarshal([]byte(raw), &report); err != nil {
+				cc.ReqLogger.Error(err, "ignoring unreadable HAProxy reload status", "pod", pod.Name)
+				report = haproxyreload.PodStatus{}
+			}
 		}
 		if report.Transaction == transaction {
 			if report.Phase == want {

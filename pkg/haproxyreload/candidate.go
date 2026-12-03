@@ -86,10 +86,9 @@ func fetchCandidate(ctx context.Context, client *http.Client, endpoint, tokenPat
 	if err != nil {
 		return candidate{}, err
 	}
-	defer response.Body.Close()
+	defer closeLogged(response.Body, "Kubernetes API response body")
 	if response.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		return candidate{}, fmt.Errorf("Kubernetes API returned %s: %s", response.Status, body)
+		return candidate{}, fmt.Errorf("Kubernetes API returned %s: %s", response.Status, readBodyPreview(response.Body))
 	}
 	var configMap struct {
 		Data map[string]string `json:"data"`
@@ -141,7 +140,7 @@ func (s *candidateSource) get(ctx context.Context) (candidate, error) {
 		return c, nil
 	}
 	if err.Error() != s.lastAPIErr {
-		fmt.Fprintf(os.Stderr, "haproxy-reloader: reading candidate through the API (using the last known candidate): %v\n", err)
+		logf("haproxy-reloader: reading candidate through the API (using the last known candidate): %v", err)
 		s.lastAPIErr = err.Error()
 	}
 	s.nextFetch = now.Add(candidateFallbackRetry)

@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -70,7 +69,7 @@ func (l *errorLog) report(category string, err error, what string) {
 		l.last = map[string]string{}
 	}
 	if err.Error() != l.last[category] {
-		fmt.Fprintf(os.Stderr, "haproxy-reloader: %s: %v\n", what, err)
+		logf("haproxy-reloader: %s: %v", what, err)
 		l.last[category] = err.Error()
 	}
 }
@@ -308,7 +307,7 @@ func (w *watcher) processTransaction(ctx context.Context, c candidate) {
 		report, done = processCandidate(ctx, w.r, c)
 		return nil
 	}); err != nil && ctx.Err() == nil {
-		fmt.Fprintf(os.Stderr, "haproxy-reloader: acquiring reload lock: %v\n", err)
+		logf("haproxy-reloader: acquiring reload lock: %v", err)
 	}
 	reportFailed := w.publish(ctx, report)
 	w.tx.settle(phaseKey, c.transaction, report, done, reportFailed)
@@ -335,7 +334,11 @@ func (w *watcher) publish(ctx context.Context, report *PodStatus) (failed bool) 
 	if report == nil {
 		return false
 	}
-	fingerprint, _ := json.Marshal(report)
+	fingerprint, err := json.Marshal(report)
+	if err != nil {
+		w.log.report("report", err, "encoding reload status")
+		return true
+	}
 	if string(fingerprint) == w.tx.lastReported {
 		return false
 	}
@@ -469,13 +472,17 @@ func (s *steadyReporter) report(ctx context.Context, client *http.Client, status
 	}
 	comparable := *status
 	comparable.ObservedAt = nil
-	fingerprint, _ := json.Marshal(comparable)
+	fingerprint, err := json.Marshal(comparable)
+	if err != nil {
+		logf("haproxy-reloader: encoding steady-state status: %v", err)
+		return
+	}
 	if string(fingerprint) == s.last && time.Since(s.lastSent) < 5*time.Second {
 		return
 	}
 	if err := patchPodStatus(ctx, client, statusURL, tokenPath, pod, *status); err != nil {
 		if err.Error() != s.lastErr {
-			fmt.Fprintf(os.Stderr, "haproxy-reloader: reporting steady-state status: %v\n", err)
+			logf("haproxy-reloader: reporting steady-state status: %v", err)
 			s.lastErr = err.Error()
 		}
 		return
@@ -534,10 +541,9 @@ func patchPodStatus(ctx context.Context, client *http.Client, endpoint, tokenPat
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
+	defer closeLogged(response.Body, "Kubernetes API response body")
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		return fmt.Errorf("Kubernetes API returned %s: %s", response.Status, body)
+		return fmt.Errorf("Kubernetes API returned %s: %s", response.Status, readBodyPreview(response.Body))
 	}
 	return nil
 }
