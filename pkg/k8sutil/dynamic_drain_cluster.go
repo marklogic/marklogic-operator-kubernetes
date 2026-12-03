@@ -132,8 +132,8 @@ func dynamicScaleInBlockedCondition(cluster *marklogicv1.MarklogicCluster, group
 			blocked = append(blocked, fmt.Sprintf("%s (%s: %s)", spec.Name, drain.Target.PodName, drain.Reason))
 			continue
 		}
-		if !group.Spec.IsDynamic || group.Spec.Replicas == nil || spec.Replicas == nil ||
-			*group.Spec.Replicas != *spec.Replicas || group.Status.Dynamic.DesiredReplicas != *spec.Replicas {
+		replicas, err := dynamicGroupReplicaIntent(cluster, spec, group)
+		if err != nil || group.Status.Dynamic.DesiredReplicas != replicas {
 			unobserved = append(unobserved, spec.Name)
 		}
 	}

@@ -445,8 +445,11 @@ e2e-test-object-storage-upgrade: ## Upgrade object-storage workloads between sup
 	E2E_OBJECT_STORAGE_UPGRADE_TARGET_IMAGE='$(E2E_OBJECT_STORAGE_UPGRADE_TARGET_IMAGE)' \
 	$(GO_TEST) -v -count=1 -timeout $(E2E_TEST_TIMEOUT) ./test/objectstorage-upgrade -run "$$object_storage_test"
 
-.PHONY: e2e-test-dynamic-drain
+.PHONY: e2e-test-dynamic-drain e2e-test-dynamic-hpa
+e2e-test-dynamic-hpa: ## Run real-HPA PVC/emptyDir scale-up and graceful busy scale-down tests.
+
 e2e-test-dynamic-drain: ## Run cluster-scoped PVC/emptyDir graceful teardown, retry and cancellation tests in E2E_CONTEXT.
+e2e-test-dynamic-hpa e2e-test-dynamic-drain:
 	@set -eu; \
 	umask 077; \
 	drain_kubeconfig=$$(mktemp "$${TMPDIR:-/tmp}/dynamic-drain-kubeconfig.XXXXXX"); \
@@ -460,14 +463,20 @@ e2e-test-dynamic-drain: ## Run cluster-scoped PVC/emptyDir graceful teardown, re
 	fi; \
 	IMG='$(IMG)' E2E_DOCKER_IMAGE='$(IMG)' \
 	$(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout '$(E2E_TEST_TIMEOUT)' \
-		./test/e2e -run '^TestDynamicDrain(PVC|EmptyDir)ClusterScoped$$' \
-		-args --labels='type=dynamic-drain' --context='$(E2E_CONTEXT)'
+		./test/e2e -run '^TestDynamic$(if $(filter e2e-test-dynamic-hpa,$@),HPA,Drain)(PVC|EmptyDir)ClusterScoped$$' \
+		-args --labels='type=$(patsubst e2e-test-%,%,$@)' --context='$(E2E_CONTEXT)'
 
 .PHONY: e2e-test-dynamic-drain-local
 e2e-test-dynamic-drain-local: ## Always build/load the local candidate into MINIKUBE_PROFILE and run focused graceful teardown tests.
 	minikube -p '$(MINIKUBE_PROFILE)' status
 	$(MAKE) docker-build IMG='$(LOCAL_E2E_IMG)'
 	$(MAKE) e2e-test-dynamic-drain IMG='$(LOCAL_E2E_IMG)' E2E_CONTEXT='$(MINIKUBE_PROFILE)'
+
+.PHONY: e2e-test-dynamic-hpa-local
+e2e-test-dynamic-hpa-local: ## Build/load the local candidate and run focused HPA tests on the selected Minikube profile.
+	minikube -p '$(MINIKUBE_PROFILE)' status
+	$(MAKE) docker-build IMG='$(LOCAL_E2E_IMG)'
+	$(MAKE) e2e-test-dynamic-hpa IMG='$(LOCAL_E2E_IMG)' E2E_CONTEXT='$(MINIKUBE_PROFILE)'
 
 .PHONY: e2e-test-dynamic-host  ## Run ONLY the cluster-scoped dynamic-host lifecycle test
 e2e-test-dynamic-host:

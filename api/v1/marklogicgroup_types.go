@@ -31,6 +31,7 @@ import (
 // MarklogicGroupSpec defines the desired state of MarklogicGroup
 type MarklogicGroupSpec struct {
 	// +kubebuilder:default:=1
+	// +kubebuilder:validation:Minimum=0
 	Replicas    *int32            `json:"replicas,omitempty"`
 	Name        string            `json:"name,omitempty"`
 	Labels      map[string]string `json:"labels,omitempty"`
@@ -295,6 +296,11 @@ type StorageStatus struct {
 
 // MarklogicGroupStatus defines the observed state of MarklogicGroup
 type MarklogicGroupStatus struct {
+	// Replicas is the owned StatefulSet's observed pod count, including pods held for draining.
+	// +optional
+	Replicas int32 `json:"replicas"`
+	// Selector is the serialized label selector for this group's pods.
+	Selector string `json:"selector,omitempty"`
 	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
 	Conditions         []metav1.Condition       `json:"conditions,omitempty"`
@@ -498,6 +504,7 @@ type License struct {
 //+kubebuilder:object:root=true
 //+kubebuilder:metadata:annotations="helm.sh/resource-policy=keep"
 //+kubebuilder:subresource:status
+//+kubebuilder:subresource:scale:specpath=.spec.replicas,statuspath=.status.replicas,selectorpath=.status.selector
 
 // MarklogicGroup is the Schema for the marklogicgroup API
 type MarklogicGroup struct {

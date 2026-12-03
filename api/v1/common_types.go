@@ -31,6 +31,9 @@ const (
 )
 
 type DynamicGroupConfig struct {
+	// Autoscaling delegates replica ownership to an external autoscaler.
+	// +optional
+	Autoscaling *DynamicAutoscalingConfig `json:"autoscaling,omitempty"`
 	// +kubebuilder:default:="PT15M"
 	// +kubebuilder:validation:Pattern="^$|^P(?:[0-9]+Y)?(?:[0-9]+M)?(?:[0-9]+W)?(?:[0-9]+D)?(?:T(?:[0-9]+H)?(?:[0-9]+M)?(?:[0-9]+(?:\\.[0-9]+)?S)?)?$"
 	// +kubebuilder:validation:XValidation:rule="self == '' || (self != 'P' && self != 'PT')",message="tokenDuration must include at least one ISO-8601 duration component"
@@ -50,6 +53,12 @@ type DynamicGroupConfig struct {
 	// +kubebuilder:validation:Maximum=60
 	// +optional
 	DrainPollIntervalSeconds *int32 `json:"drainPollIntervalSeconds,omitempty"`
+}
+
+type DynamicAutoscalingConfig struct {
+	// Enabled preserves externally managed child replicas during parent reconciliation.
+	// +kubebuilder:default:=false
+	Enabled bool `json:"enabled,omitempty"`
 }
 
 // Storage is the inteface to add pvc and pv support in marklogic

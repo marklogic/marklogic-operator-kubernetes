@@ -51,6 +51,8 @@ type drainScenario struct {
 	kube       kubernetes.Interface
 	transport  *drainTransport
 	manage     mlmanage.Client
+
+	replicaWriter func(int32)
 }
 
 type drainBaseline struct {
@@ -90,9 +92,21 @@ func newDrainScenario(ctx context.Context, t *testing.T, cfg *envconf.Config, mo
 	s.transport = &drainTransport{config: config, kube: kube, namespace: s.ns}
 	s.manage = mlmanage.NewClient(mlmanage.ClientOptions{
 		Host: s.bootstrapAddress(), Username: adminUsername, Password: adminPassword,
-		HTTPClient: &http.Client{Transport: s.transport, Timeout: 30 * time.Second},
+		HTTPClient: &http.Client{Transport: drainObservationTransport{s.transport}, Timeout: 30 * time.Second},
 	})
 	return s
+}
+
+type drainObservationTransport struct {
+	*drainTransport
+}
+
+func (t drainObservationTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.Method != http.MethodGet || request.URL.Port() != "8002" ||
+		!strings.HasPrefix(request.URL.Path, "/manage/v2/") {
+		return nil, errors.New("drain observations must use Management API GETs on port 8002")
+	}
+	return t.drainTransport.RoundTrip(request)
 }
 
 func (s *drainScenario) bootstrapAddress() string {
@@ -147,7 +161,7 @@ func (s *drainScenario) setup() {
 	s.clusterUID = cluster.UID
 	s.waitIdle(2)
 	s.createAppServices("dynamic")
-	// Setting Task Server threads is cold; apply it before taking pod/container baselines.
+	// Evaluation is fixture-only: configure cold Task Server settings before pod/container baselines.
 	const configure = `xquery version "1.0-ml";
 import module namespace admin="http://marklogic.com/xdmp/admin" at "/MarkLogic/admin.xqy";
 let $c := admin:get-configuration()
@@ -457,6 +471,10 @@ func (s *drainScenario) updateCluster(change func(*ml.MarklogicCluster)) {
 }
 
 func (s *drainScenario) setReplicas(replicas int32) {
+	if s.replicaWriter != nil {
+		s.replicaWriter(replicas)
+		return
+	}
 	s.updateCluster(func(cluster *ml.MarklogicCluster) {
 		for _, group := range cluster.Spec.MarkLogicGroups {
 			if group.Name == "dynamic" {

@@ -121,8 +121,10 @@ func (p *drainPass) freshAction() (bool, *drainFailure) {
 		}
 		matches := false
 		for _, entry := range parent.Spec.MarkLogicGroups {
-			if entry != nil && entry.Name == group.Spec.Name && entry.Replicas != nil && *entry.Replicas == desiredDynamicReplicas(group) {
-				matches = true
+			if entry != nil && entry.Name == group.Spec.Name {
+				replicas, err := dynamicGroupReplicaIntent(parent, entry, group)
+				matches = err == nil && replicas == desiredDynamicReplicas(group)
+				break
 			}
 		}
 		if !matches {

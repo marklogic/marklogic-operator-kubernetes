@@ -285,8 +285,8 @@ void runE2eTests(String scope = 'cluster', String installMode = 'fresh', String 
         return
     }
 
-    if (!(scope in ['cluster', 'dynamic-host', 'dynamic-drain', 'volume-resize'])) {
-        error "Unsupported E2E scope '${scope}'. Supported scopes: cluster, dynamic-host, dynamic-drain, volume-resize"
+    if (!(scope in ['cluster', 'dynamic-host', 'dynamic-drain', 'dynamic-hpa', 'volume-resize'])) {
+        error "Unsupported E2E scope '${scope}'. Supported scopes: cluster, dynamic-host, dynamic-drain, dynamic-hpa, volume-resize"
     }
     ensureGotestsum()
     sh """
@@ -500,7 +500,7 @@ pipeline {
         string(name: 'E2E_MARKLOGIC_IMAGE_VERSION', defaultValue: 'ml-docker-db-dev-tierpoint.bed-artifactory.bedford.progress.com/marklogic/marklogic-server-ubi-rootless:latest-12', description: 'Docker image to use for tests.', trim: true)
         string(name: 'VERSION', defaultValue: '1.3.1', description: 'Version to tag the image with.', trim: true)
         choice(name: 'E2E_INSTALL_MODE', choices: ['fresh', 'upgrade'], description: 'Run the standard fresh-install e2e flow or the upgrade validation flow. Default is fresh.')
-        choice(name: 'E2E_SCOPE', choices: ['namespace-only', 'cluster', 'both', 'dynamic-host', 'dynamic-drain', 'volume-resize'], description: 'Combined test selector: namespace-only runs Helm namespace suite, cluster runs full cluster suite, both runs cluster+namespace in parallel minikube shards, dynamic-host, dynamic-drain and volume-resize run focused cluster tests. dynamic-drain covers busy PVC/emptyDir teardown, retry and cancellation.')
+        choice(name: 'E2E_SCOPE', choices: ['namespace-only', 'cluster', 'both', 'dynamic-host', 'dynamic-drain', 'dynamic-hpa', 'volume-resize'], description: 'Combined test selector: namespace-only runs Helm namespace suite, cluster runs full cluster suite, both runs cluster+namespace in parallel minikube shards. dynamic-host, dynamic-drain, dynamic-hpa and volume-resize run focused cluster tests. dynamic-hpa covers real-HPA scaling with busy PVC/emptyDir teardown.')
         choice(name: 'E2E_RUNTIME', choices: ['minikube', 'eks'], description: 'Execution runtime for e2e tests. minikube runs profile-parallel shards; eks runs the EKS suite only.')
         choice(name: 'E2E_KUBERNETES_VERSION', choices: ['v1.36.6', 'v1.37.2', 'v1.35.10'], description: 'Kubernetes version for minikube e2e clusters. Not used when E2E_RUNTIME=eks, which runs against the existing EKS cluster.')
         booleanParam(name: 'PUBLISH_IMAGE', defaultValue: false, description: 'Publish image to internal registry')
@@ -551,9 +551,9 @@ pipeline {
             steps {
                 script {
                     def runOnEks = params.E2E_RUNTIME == 'eks'
-                    def runClusterScoped = params.E2E_SCOPE in ['cluster', 'both', 'dynamic-host', 'dynamic-drain', 'volume-resize']
+                    def runClusterScoped = params.E2E_SCOPE in ['cluster', 'both', 'dynamic-host', 'dynamic-drain', 'dynamic-hpa', 'volume-resize']
                     def runNamespaceScoped = params.E2E_SCOPE in ['namespace-only', 'both']
-                    def clusterScope = params.E2E_SCOPE in ['dynamic-host', 'dynamic-drain', 'volume-resize'] ? params.E2E_SCOPE : 'cluster'
+                    def clusterScope = params.E2E_SCOPE in ['dynamic-host', 'dynamic-drain', 'dynamic-hpa', 'volume-resize'] ? params.E2E_SCOPE : 'cluster'
                     def topLevelParallelism = env.E2E_TOP_LEVEL_PARALLELISM
 
                     if (!runClusterScoped && !runNamespaceScoped) {

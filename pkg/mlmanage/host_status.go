@@ -6,22 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 )
-
-func (c *managementClient) appServicesURL(path string) (string, error) {
-	base, err := url.Parse(c.baseURL)
-	if err != nil || base.Host == "" {
-		return "", fmt.Errorf("invalid management endpoint")
-	}
-	base.Host = net.JoinHostPort(base.Hostname(), "8000")
-	base.Path = path
-	return base.String(), nil
-}
 
 // GetHostOnline checks one host rather than the cluster-wide offline count.
 func (c *managementClient) GetHostOnline(ctx context.Context, host string) (bool, error) {

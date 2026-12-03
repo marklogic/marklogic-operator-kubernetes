@@ -31,10 +31,17 @@ func generateDynamicDrainHAProxyData(ctx context.Context, reader client.Reader, 
 		}
 		group := &marklogicv1.MarklogicGroup{}
 		if err := reader.Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: entry.Name}, group); err != nil {
-			if apierrors.IsNotFound(err) {
+			if apierrors.IsNotFound(err) && !dynamicAutoscalingEnabled(entry.Dynamic) {
 				continue
 			}
 			return nil, false, fmt.Errorf("reading group %s retirement exclusion: %w", entry.Name, err)
+		}
+		if dynamicAutoscalingEnabled(entry.Dynamic) {
+			replicas, err := dynamicGroupReplicaIntent(cluster, entry, group)
+			if err != nil {
+				return nil, false, fmt.Errorf("resolving group %s autoscaled routing: %w", entry.Name, err)
+			}
+			entry.Replicas = &replicas
 		}
 		if group.Status.Dynamic == nil || group.Status.Dynamic.Drain == nil {
 			continue

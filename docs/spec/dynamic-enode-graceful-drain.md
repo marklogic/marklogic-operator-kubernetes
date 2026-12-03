@@ -35,10 +35,13 @@ only. Direct clients, other proxies and new internal tasks can submit work
 after a zero observation. Absolute zero disruption requires additional
 admission controls and is not guaranteed by this workflow.
 
-For cluster-owned groups, change replicas through the parent's
-`spec.markLogicGroups[]`; its desired configuration is authoritative. For a
-standalone group, change `spec.replicas`. Do not directly reduce StatefulSet
-replicas or delete pods to request a planned drain.
+For manually managed cluster-owned groups, change replicas through the parent's
+`spec.markLogicGroups[]`. With `dynamic.autoscaling.enabled: true` on the parent
+entry, HPA instead owns the child's `spec.replicas`; the parent count only seeds
+new children. Standalone groups use their own `spec.replicas`. See the
+[HPA technical guide](../dynamic-enode-hpa-technical.md) and
+[application guide](../dynamic-enode-hpa-guide.md). Do not directly reduce
+StatefulSet replicas or delete pods to request a planned drain.
 
 ## Implemented sequence
 
@@ -61,8 +64,9 @@ safety-critical decisions.
 
 ### HAProxy exclusion and natural connection draining
 
-HTTP and TCP generation omit ordinals above the parent's requested replica
-count. Explicit operation exclusions additionally keep a committed target out
+HTTP and TCP generation omit ordinals above the authoritative requested replica
+count (the child count for opted-in autoscaling). Explicit operation exclusions
+additionally keep a committed target out
 of routing if desired replicas later increase. Generation reads child status
 uncached and continues reconciling while exclusions exist.
 
@@ -95,34 +99,43 @@ pod template requires a rollout, separate from configuration-only draining.
 ### MarkLogic workload and identity
 
 The [workload client](../../pkg/mlmanage/workload.go) queries the configured
-bootstrap, not the retiring host's App Services:
+bootstrap Management API on port 8002, not App Services:
 
 1. Resolve the exact pod FQDN through the actual MarkLogic group's host listing.
    Preserve unsigned 64-bit IDs as strings; reject ambiguous mappings.
-2. Read host-filtered requests through Management API port 8002. Require the
+2. Read the host's status, verify its exact ID/FQDN, group relation and
+   `status-properties.status-detail.is-dynamic.value`, and require it online.
+   Read host-filtered requests. Require the
    total, listed count and returned entries to be structurally consistent.
    A valid page is accepted, but its total remains authoritative. Partial
    request-state breakdowns are not reported as complete.
-3. Use a fixed read-only XQuery through bootstrap `/v1/eval`, port 8000, with
-   external variables. Verify hostname, host ID, dynamic membership, actual
-   group and Task Server identity. Require `queue-size`, `threads` and
-   `request-statuses`; execution count is the greater of active threads and
-   request-status children. `queue-limit` is capacity, not queue depth.
+3. GET `/manage/v2/servers/TaskServer` with `group-id`, `host-id`, `view=status`
+   and `format=json`. Verify Task Server identity, exactly one matching host
+   relation/detail, and the same group ID/name as the host status. Require
+   runtime `queue-size.value`, `threads.value` and the matching
+   `host-detail[].requests-count.value`; execution count is the greater of the
+   latter two. Counters may be JSON numbers or numeric strings, but must be
+   unsigned integers. `queue-limit` and `max-threads` are capacities, not work.
 4. Require active requests, queued tasks and executing tasks all to be zero.
    An unavailable/offline host, missing field or failed API is unknown, not idle.
 
 A target that never joined may proceed only after a fresh name-bound membership
-query proves it is absent; the operator does not invent an ID or issue a DELETE
-for it. A known host disappearing without recorded removal intent blocks.
+GET returns HTTP 404 with `XDMP-NOSUCHHOST`; a generic 404 does not prove absence.
+For a bound target, both ID and hostname must be absent; a rejoined hostname
+with another ID blocks. The operator does not invent an ID or issue a DELETE
+for an unjoined host. A known host disappearing without recorded removal intent
+still blocks.
 
-Both GET monitoring and POST evaluation retain Basic/Digest challenge support.
+GET monitoring retains Basic/Digest challenge support.
 Use the configured credential Secret and existing TLS policy. Basic over HTTP
 remains compatible, although TLS is recommended to protect credentials.
 Default-App-Server TLS retains existing self-signed-certificate compatibility;
-this feature does not introduce CA configuration. Missing App Services or
-insufficient privileges block draining; the operator does not create servers
-or grant arbitrary evaluation privileges. Responses/errors are bounded and
-sanitized; query text and credentials are not persisted.
+this feature does not introduce CA configuration. Unavailable Management API
+status or insufficient privileges block draining. Teardown does not require
+port 8000, App Services or arbitrary evaluation privileges; the operator does
+not create application servers. Responses/errors are bounded and sanitized;
+duplicate fields, trailing data and embedded errors are rejected, and query
+text and credentials are not persisted.
 
 ### Action-boundary checks and recovery
 
@@ -311,9 +324,10 @@ do not assume legacy fields make new operations understandable to old code.
 
 ## Read-only diagnostics
 
-MarkLogic's [`xdmp:get-dynamic-hosts()`](https://docs.marklogic.com/xdmp:get-dynamic-hosts)
-returns dynamic host IDs. Cross-reference them with the group listing and
-Kubernetes UID; presence alone is not proof of health or drain.
+Management API host status identifies dynamic hosts through
+`status-properties.status-detail.is-dynamic.value`. Cross-reference the
+ID/FQDN and group relation with the group listing and Kubernetes UID;
+presence alone is not proof of health or drain.
 
 Using a protected local credential store and trusted TLS origin:
 
@@ -325,6 +339,14 @@ curl --anyauth --netrc --get "$MANAGE_URL/manage/v2/hosts" \
 curl --anyauth --netrc --get "$MANAGE_URL/manage/v2/requests" \
   --data-urlencode "group-id=$GROUP_NAME" \
   --data-urlencode "host-id=$HOST_ID" --data-urlencode 'format=json'
+
+curl --anyauth --netrc --get "$MANAGE_URL/manage/v2/hosts/$HOST_ID" \
+  --data-urlencode 'view=status' --data-urlencode 'format=json'
+
+curl --anyauth --netrc --get "$MANAGE_URL/manage/v2/servers/TaskServer" \
+  --data-urlencode "group-id=$GROUP_NAME" \
+  --data-urlencode "host-id=$HOST_ID" \
+  --data-urlencode 'view=status' --data-urlencode 'format=json'
 ```
 
 `MANAGE_URL` normally uses port 8002. Do not put credentials in command lines
@@ -334,22 +356,12 @@ under `request-default-list.list-summary.total-requests.value`, with listed
 entries and their `item-properties.request-state.value` under `list-items`.
 Treat IDs as strings and avoid logging request bodies/text.
 
-For supplementary Task Server inspection through bootstrap `/v1/eval`:
-
-```xquery
-xquery version "1.0-ml";
-declare variable $host-id as xs:unsignedLong external;
-declare variable $group-name as xs:string external;
-let $s := xdmp:server-status(
-  $host-id, xdmp:server("TaskServer", xdmp:group($group-name)))
-return $s
-```
-
-This returns multipart XML; required status fields use namespace
-`http://marklogic.com/xdmp/status/server`. Inspect `queue-size`, `threads`
-and `request-statuses`, not just `queue-limit`. This diagnostic alone is not
-the production drain predicate: it lacks the full identity/completeness checks.
-Do not assume `xdmp:host()` selects the retiring host.
+Task Server counters are under `server-status.status-properties`. Inspect
+`queue-size.value`, `threads.value` and `host-detail[].requests-count.value`,
+not `queue-limit` or `max-threads`. Verify the response contains exactly the
+selected host and group, not a group-wide aggregate. These diagnostics alone
+are not the production drain predicate: fresh identity, Kubernetes and HAProxy
+checks are also required.
 
 ## Validation boundaries
 

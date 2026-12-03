@@ -50,6 +50,8 @@ var (
 		"ml-dynamic-host",
 		"ml-dynamic-drain-pvc",
 		"ml-dynamic-drain-emptydir",
+		"ml-dynamic-drain-hpa-pvc",
+		"ml-dynamic-drain-hpa-emptydir",
 		"ml-cluster-test",
 		"ednode",
 		"tls-self-signed",

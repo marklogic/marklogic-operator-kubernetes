@@ -70,6 +70,13 @@ kubectl get pods -n marklogic-operator-system
 kubectl get crd -n marklogic-operator-system | grep 'marklogic'
 ```
 
+### Dynamic E-node autoscaling
+
+For dynamic E-node autoscaling and safe scale-in, see the
+[administrator/engineering guide](./docs/dynamic-enode-hpa-technical.md) and
+[application developer guide](./docs/dynamic-enode-hpa-guide.md), including
+opt-in configuration and an `autoscaling/v2` HPA example.
+
 ### HAProxy configuration hot reload
 
 HAProxy uses a pod-local sidecar for validated master-worker reloads by default;

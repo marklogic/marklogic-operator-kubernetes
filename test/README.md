@@ -261,6 +261,12 @@ defaults. Creation accepts HTTP 201 or 202; fixture readiness and evaluation
 checks run before recording baselines. The suite also configures one Task Server
 thread (this setting restarts MarkLogic).
 
+Port 8000 and `/v1/eval` are used only to configure these disposable fixtures
+and generate application requests/read-only tasks. Teardown observations use
+Management API GETs on bootstrap port 8002; the suite's observation transport
+rejects other ports and evaluation endpoints. Existing nonzero task checks
+exercise REST queue depth and execution counters before allowing retirement.
+
 Coverage includes naturally draining existing HAProxy requests without proxy
 restart, backend exclusion verified by real affinity requests and fresh worker
 reports, active requests and nonzero queued/executing read-only tasks, exact
@@ -279,6 +285,10 @@ using fake MarkLogic responses. Envtest has no StatefulSet controller, so these
 fixtures assign the expected pod ownership and simulate pod deletion only after
 the operator records retirement authorization and applies the replica reduction.
 Deleting a fixture pod earlier exercises unplanned termination instead.
+Its busy EmptyDir case uses the actual group `/scale` endpoint and verifies
+desired one versus observed two while work holds retirement. Separate API
+coverage verifies discovery, defaults, negative-count rejection and invalid
+static opt-in. Envtest has no HPA controller.
 
 `e2e-test-dynamic-drain` honors the supplied `IMG`, existing `GO_TEST`/JUnit
 override, timeout and parallelism settings. It pins clients and subprocesses to
@@ -291,6 +301,36 @@ In Jenkins select `E2E_SCOPE=dynamic-drain`, `E2E_RUNTIME=minikube` and
 `E2E_INSTALL_MODE=fresh`. Existing JUnit/shard collection applies. Full cluster
 runs, including EKS, discover these tests automatically; namespace-only and
 focused EKS/upgrade restrictions are unchanged.
+
+### Dynamic HPA
+
+Use the same disposable-cluster precautions and prerequisites as dynamic drain:
+
+```sh
+make e2e-test-dynamic-hpa IMG=my-operator:candidate E2E_CONTEXT=dynamic-hpa MINIKUBE_PROFILE=dynamic-hpa
+make e2e-test-dynamic-hpa-local MINIKUBE_PROFILE=dynamic-hpa
+```
+
+This runs `TestDynamicHPAPVCClusterScoped` and
+`TestDynamicHPAEmptyDirClusterScoped` with `type=dynamic-hpa`. Each fixture
+creates a real `autoscaling/v2` HPA targeting an opted-in `MarklogicGroup`,
+then changes min/max bounds to drive the Kubernetes HPA controller's scale
+writes. No direct child/StatefulSet updates substitute for HPA scale decisions.
+The parent seed remains unchanged; a parent configuration update must preserve
+the HPA-owned child count. The tests reuse real busy request/task, routing,
+membership, exact retirement and PVC-reuse assertions.
+
+Fixed min/max bounds make this an HPA integration/safety test, **not** a
+CPU-threshold or metric-stabilization test. Metrics Server is not needed for
+out-of-bounds scaling; missing CPU metrics after reaching the fixed bounds
+are expected when that addon is absent. HPAs are removed before fixture cleanup.
+The runnable production CPU example and prerequisites are in the
+[developer guide](../docs/dynamic-enode-hpa-guide.md).
+
+Focused Make targets pin context/image like dynamic drain. In Jenkins select
+`E2E_SCOPE=dynamic-hpa`, `E2E_RUNTIME=minikube`,
+`E2E_INSTALL_MODE=fresh`. Full cluster runs also discover these tests;
+namespace-only and focused EKS/upgrade restrictions remain unchanged.
 
 Compilation and registration have been checked; the new E2E scenarios have
 **not yet been executed against a cluster**. Compile safely without running

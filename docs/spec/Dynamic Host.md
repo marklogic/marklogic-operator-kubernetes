@@ -263,7 +263,9 @@ Acceptance criteria:
 #### Out of Scope
 
 1.  Schedule-based autoscaling in v1.
-2.  Metrics-based autoscaling in v1.
+2.  Built-in metrics collection, scaler policy and automatic scale-from-zero.
+    Standard HPA integration is supported through the opt-in
+    [group scale API](../dynamic-enode-hpa-technical.md).
 3.  Dynamic hosts with persistent forests.
 4.  Making the bootstrap group itself dynamic.
 5.  Replacing the existing static group initialization workflow.
@@ -277,6 +279,12 @@ Users manage dynamic capacity by editing entries in `spec.markLogicGroups`.
 Static groups keep their current behavior. A group becomes dynamic when `isDynamic: true` is set. Users scale a dynamic group by changing that group's `replicas` field. Users remove a dynamic group entirely by removing the entry from `markLogicGroups` after scaling it to zero, or by allowing the operator to scale it to zero as part of deletion handling.
 
 `MarklogicCluster` remains the user-authored source of truth. Child `MarklogicGroup` resources are controller-managed projections of that intent. Users should not edit propagated dynamic-group fields on child resources directly, because the `MarklogicCluster` controller may overwrite them on the next reconcile.
+
+Exception: `dynamic.autoscaling.enabled: true` on a parent group entry delegates
+only child `spec.replicas` to an external HPA through the group's `/scale`
+subresource. Parent replicas seed newly created children; existing child counts
+are preserved, including on enable. Other child configuration remains
+parent-owned. See the [HPA guides](../dynamic-enode-hpa-guide.md).
 
 Example:
 
@@ -1200,8 +1208,13 @@ Why a separate CR rather than nesting scaling policy under `markLogicGroups[i].d
 
 1.  **Single writer per field.** Keeping the scaler CR separate means `MarklogicCluster.spec.markLogicGroups[i].replicas` has exactly one writer (the scaler) and the rest of that object has one writer (the user or GitOps). This matches the pattern Kubernetes already uses for HPA vs. Deployment and avoids write-write contention between the MarkLogic Operator and a scaler that both edit the same CR.
 2.  **Clear schema ownership.** The MarkLogic Operator's CRD only defines fields it actually implements. Scaling policy lives on a CRD owned by the scaler project and versions independently.
-3.  **Pluggable.** Users who prefer HPA, KEDA `ScaledObject`, or a custom scheduler can point those at `spec.markLogicGroups[i].replicas` directly without installing the MarkLogic scaler CRD or carrying unused fields under `dynamic`.
-4.  **Minimal surface in v1.** The only dynamic-host field v1 defines under `dynamic` is `tokenDuration` (see [`markLogicGroups[].dynamic`](#marklogicgroupsdynamic)). Nothing in the MarkLogic Operator CRD has to change when or if a scaler project ships later.
+3.  **Pluggable.** A custom scheduler may write the parent replica field in manual
+    mode. Native HPA instead targets an opted-in child `MarklogicGroup /scale`;
+    it cannot target a nested parent list entry. KEDA requires its own setup
+    and validation and is not included in this implementation.
+4.  **Separate policy.** The implemented dynamic configuration also includes
+    drain settings and the autoscaling ownership switch. Replica bounds and
+    metrics policies stay in the standard HPA, not in this future scaler proposal.
 
 ## Open Questions
 

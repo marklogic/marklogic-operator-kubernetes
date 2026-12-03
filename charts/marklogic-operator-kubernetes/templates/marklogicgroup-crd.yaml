@@ -3359,6 +3359,16 @@ spec:
                 type: boolean
               dynamic:
                 properties:
+                  autoscaling:
+                    description: Autoscaling delegates replica ownership to an external
+                      autoscaler.
+                    properties:
+                      enabled:
+                        default: false
+                        description: Enabled preserves externally managed child replicas
+                          during parent reconciliation.
+                        type: boolean
+                    type: object
                   drainPollIntervalSeconds:
                     default: 5
                     description: |-
@@ -4722,6 +4732,7 @@ spec:
               replicas:
                 default: 1
                 format: int32
+                minimum: 0
                 type: integer
               resources:
                 description: ResourceRequirements describes the compute resource requirements.
@@ -5704,6 +5715,15 @@ spec:
               markLogicGroupStatus:
                 description: InternalState defines the observed state of MarklogicGroup
                 type: string
+              replicas:
+                description: Replicas is the owned StatefulSet's observed pod count,
+                  including pods held for draining.
+                format: int32
+                type: integer
+              selector:
+                description: Selector is the serialized label selector for this group's
+                  pods.
+                type: string
               stage:
                 type: string
               storage:
@@ -6058,6 +6078,10 @@ spec:
     served: true
     storage: true
     subresources:
+      scale:
+        labelSelectorPath: .status.selector
+        specReplicasPath: .spec.replicas
+        statusReplicasPath: .status.replicas
       status: {}
 status:
   acceptedNames:

@@ -122,10 +122,21 @@ func TestDynamicDrainConfigurationSchemas(t *testing.T) {
 			if object["drainPollIntervalSeconds"] != int64(5) && object["drainPollIntervalSeconds"] != float64(5) {
 				t.Fatalf("poll interval was not defaulted: %v", object)
 			}
+			enabled := map[string]any{"autoscaling": map[string]any{"enabled": true}}
+			pruning.Prune(enabled, structural, true)
+			if !reflect.DeepEqual(enabled, map[string]any{"autoscaling": map[string]any{"enabled": true}}) {
+				t.Fatalf("autoscaling opt-in was pruned by %s", path)
+			}
+			disabled := map[string]any{"autoscaling": map[string]any{}}
+			defaulting.Default(disabled, structural)
+			if disabled["autoscaling"].(map[string]any)["enabled"] != false {
+				t.Fatalf("autoscaling must default to disabled: %v", disabled)
+			}
 			validator, _, err := validation.NewSchemaValidator(&internal)
 			if err != nil {
 				t.Fatal(err)
 			}
+
 			for _, tc := range []struct {
 				field string
 				value float64
@@ -144,6 +155,26 @@ func TestDynamicDrainConfigurationSchemas(t *testing.T) {
 		}
 	}
 }
+func TestGroupScaleSubresourceSchemas(t *testing.T) {
+	var native apiextensionsv1.CustomResourceDefinitionVersion
+	for index, path := range []string{
+		"../../config/crd/bases/marklogic.progress.com_marklogicgroups.yaml",
+		"../../charts/marklogic-operator-kubernetes/templates/marklogicgroup-crd.yaml",
+	} {
+		version := readStorageCRD(t, path).Spec.Versions[0]
+		if index == 0 {
+			native = version
+		} else if !reflect.DeepEqual(native, version) {
+			t.Fatal("native and Helm group CRD versions differ")
+		}
+		scale := version.Subresources.Scale
+		if scale == nil || scale.SpecReplicasPath != ".spec.replicas" || scale.StatusReplicasPath != ".status.replicas" ||
+			scale.LabelSelectorPath == nil || *scale.LabelSelectorPath != ".status.selector" {
+			t.Fatalf("invalid HPA scale contract in %s: %+v", path, scale)
+		}
+	}
+}
+
 func TestMarklogicGroupXdqpSSLOnWire(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

@@ -923,6 +923,8 @@ func TestDynamicScaleInBlockedCondition(t *testing.T) {
 	cluster.Spec.MarkLogicGroups = append(cluster.Spec.MarkLogicGroups, &marklogicv1.MarklogicGroups{Name: "bootstrap"})
 	observed := func(phase marklogicv1.DynamicDrainPhase) marklogicv1.MarklogicGroup {
 		group := marklogicv1.MarklogicGroup{Spec: marklogicv1.MarklogicGroupSpec{Name: "dynamic", IsDynamic: true, Replicas: ptr.To(int32(1))}, Status: marklogicv1.MarklogicGroupStatus{Dynamic: &marklogicv1.DynamicGroupStatus{DesiredReplicas: 1}}}
+		group.Name, group.Namespace = "dynamic", cluster.Namespace
+		group.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(cluster, marklogicv1.GroupVersion.WithKind("MarklogicCluster"))}
 		if phase != "" {
 			group.Status.Dynamic.Drain = &marklogicv1.DynamicDrainStatus{Phase: phase, Reason: drainReasonTimedOut, Target: marklogicv1.DynamicDrainTarget{PodName: "dynamic-2"}}
 		}

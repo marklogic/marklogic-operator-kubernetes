@@ -12,6 +12,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -214,6 +215,12 @@ func (cc *ClusterContext) ReconsileMarklogicCluster() (reconcile.Result, error) 
 			if err := immutableMarklogicGroupSpecMismatch(currentMlg, markLogicGroupDef); err != nil {
 				logger.Error(err, "Existing MarkLogicGroup cannot be reconciled to desired immutable spec")
 				return result.Error(err).Output()
+			}
+			if markLogicGroupDef.Spec.IsDynamic && dynamicAutoscalingEnabled(markLogicGroupDef.Spec.Dynamic) {
+				if !metav1.IsControlledBy(currentMlg, cr) || currentMlg.DeletionTimestamp != nil {
+					return result.Error(fmt.Errorf("cannot preserve autoscaled replicas for unverified group %s/%s", namespace, name)).Output()
+				}
+				markLogicGroupDef.Spec.Replicas = currentMlg.Spec.Replicas
 			}
 			// Retry tokens are set directly on the child group and must survive parent updates.
 			for _, annotation := range []string{volumeAttributesClassAdmissionRetryAnnotation, DynamicDrainRetryAnnotation} {

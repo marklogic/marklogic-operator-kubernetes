@@ -9008,6 +9008,16 @@ spec:
                       type: object
                     dynamic:
                       properties:
+                        autoscaling:
+                          description: Autoscaling delegates replica ownership to
+                            an external autoscaler.
+                          properties:
+                            enabled:
+                              default: false
+                              description: Enabled preserves externally managed child
+                                replicas during parent reconciliation.
+                              type: boolean
+                          type: object
                         drainPollIntervalSeconds:
                           default: 5
                           description: |-
@@ -9722,6 +9732,7 @@ spec:
                     replicas:
                       default: 1
                       format: int32
+                      minimum: 0
                       type: integer
                     resources:
                       description: ResourceRequirements describes the compute resource

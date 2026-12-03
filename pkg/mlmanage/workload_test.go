@@ -3,15 +3,12 @@
 package mlmanage
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"net/textproto"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,36 +16,33 @@ import (
 
 const workloadTestID = "11167043736970146857"
 const workloadTestHost = "enode-1.enode.ml.svc.cluster.local"
+const workloadTestGroupID = "11510496086548419121"
 const emptyRequests = `{"request-default-list":{"list-summary":{"total-requests":{"value":0}},"list-items":{"list-count":{"value":0}}}}`
+const missingWorkloadHost = `{"errorResponse":{"statusCode":"404","messageCode":"XDMP-NOSUCHHOST"}}`
 
-func taskResultXML(queue, threads, active string) string {
-	return fmt.Sprintf(`<workload><host-id>%s</host-id><hostname>%s</hostname><queued-tasks>%s</queued-tasks><threads>%s</threads><active-tasks>%s</active-tasks></workload>`,
-		workloadTestID, workloadTestHost, queue, threads, active)
+func taskResultJSON(queue, threads, active string) string {
+	return fmt.Sprintf(`{"server-status":{
+		"id":"16152133037663381665","name":"TaskServer","server-kind":"task",
+		"relations":{"relation-group":[
+			{"typeref":"groups","relation-count":{"value":1},"relation":[{"idref":%q,"nameref":"enode"}]},
+			{"typeref":"hosts","relation-count":{"value":1},"relation":[{"idref":%q,"nameref":%q}]}
+		]},
+		"status-properties":{"queue-size":{"value":%s},"threads":{"value":%s},
+			"queue-limit":{"value":100000},"max-threads":{"value":16},
+			"host-detail":[{"relation-id":%q,"requests-count":{"value":%s}}]}
+	}}`, workloadTestGroupID, workloadTestID, workloadTestHost, queue, threads, workloadTestID, active)
 }
 
-func taskMultipart(t *testing.T, results ...string) (string, []byte) {
-	t.Helper()
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	for _, result := range results {
-		part, err := writer.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/xml"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := io.WriteString(part, result); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return "multipart/mixed; boundary=" + writer.Boundary(), body.Bytes()
+func hostStatusJSON(id, hostname, group string, dynamic bool) string {
+	return fmt.Sprintf(`{"host-status":{"id":%q,"name":%q,
+		"relations":{"relation-group":[{"typeref":"groups","relation":[{"idref":%q,"nameref":%q}]}]},
+		"status-properties":{"online":{"value":true},"status-detail":{"is-dynamic":{"value":%t}}}}}`,
+		id, hostname, workloadTestGroupID, group, dynamic)
 }
 
 func TestObserveHostWorkloadAuthenticationAndTargetAttribution(t *testing.T) {
 	for _, scheme := range []string{"Basic", "Digest"} {
 		t.Run(scheme, func(t *testing.T) {
-			contentType, body := taskMultipart(t, taskResultXML("3", "2", "1"))
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") == "" {
 					challenge := `Basic realm="public"`
@@ -62,41 +56,44 @@ func TestObserveHostWorkloadAuthenticationAndTargetAttribution(t *testing.T) {
 				if !strings.HasPrefix(r.Header.Get("Authorization"), scheme+" ") {
 					t.Error("authentication method changed")
 				}
+				if r.Method != http.MethodGet || r.URL.Query().Get("format") != "json" {
+					t.Error("monitoring must use JSON GETs, not App Services evaluation")
+				}
 				switch r.URL.Path {
 				case "/manage/v2/hosts":
 					if r.URL.Query().Get("group-id") != "enode" || r.URL.Query().Get("view") != "status" {
 						t.Error("host discovery scope is incorrect")
 					}
 					fmt.Fprintf(w, `{"host-status-list":{"status-list-items":{"status-list-item":[{"nameref":%q,"idref":%s}]}}}`, workloadTestHost, workloadTestID)
+				case "/manage/v2/hosts/" + workloadTestID:
+					if r.URL.Query().Get("view") != "status" {
+						t.Error("host identity must use the status view")
+					}
+					io.WriteString(w, hostStatusJSON(workloadTestID, workloadTestHost, "enode", true))
 				case "/manage/v2/requests":
 					if r.URL.Query().Get("host-id") != workloadTestID || r.URL.Query().Get("group-id") != "enode" {
 						t.Error("host ID lost precision or request scope changed")
 					}
 					io.WriteString(w, `{"request-default-list":{"list-summary":{"total-requests":{"value":1}},"list-items":{"list-count":{"value":1},"list-item":[{"item-properties":{"request-state":{"value":"running"}}}]}}}`)
-				case "/v1/eval":
-					if r.Method != http.MethodPost || r.ParseForm() != nil || r.Form.Get("xquery") != taskWorkloadQuery {
-						t.Error("evaluation must submit the fixed read-only query")
+				case "/manage/v2/servers/TaskServer":
+					if r.URL.Query().Get("host-id") != workloadTestID || r.URL.Query().Get("group-id") != "enode" ||
+						r.URL.Query().Get("view") != "status" {
+						t.Error("Task Server status must be host and group filtered")
 					}
-					var vars map[string]string
-					if err := json.Unmarshal([]byte(r.Form.Get("vars")), &vars); err != nil || vars["host-id"] != workloadTestID || vars["group-name"] != "enode" {
-						t.Error("evaluation variables do not identify the target")
-					}
-					w.Header().Set("Content-Type", contentType)
-					w.Write(body)
+					io.WriteString(w, taskResultJSON(`"3"`, `"2"`, "1"))
 				default:
 					t.Errorf("unexpected endpoint: %s", r.URL.Path)
 					w.WriteHeader(http.StatusNotFound)
 				}
 			}))
 			defer server.Close()
-			c := &workloadClient{
-				manage:  &managementClient{baseURL: server.URL, username: "user", password: "password", httpClient: server.Client()},
-				evalURL: server.URL + "/v1/eval",
-			}
-			work, err := c.ObserveHostWorkload(context.Background(), "enode", workloadTestHost)
-			if err != nil || work.HostID != workloadTestID || work.ActiveRequests != 1 || work.QueuedTasks != 3 ||
-				work.ExecutingTasks != 2 || work.RequestStates["running"] != 1 || work.Empty() {
-				t.Fatalf("incorrect workload: %+v, %v", work, err)
+			opts := ClientOptions{Host: strings.TrimPrefix(server.URL, "http://"), Username: "user", Password: "password", HTTPClient: server.Client()}
+			for _, c := range []WorkloadClient{NewClient(opts), NewWorkloadClient(opts)} {
+				work, err := c.ObserveHostWorkload(context.Background(), "enode", workloadTestHost)
+				if err != nil || work.HostID != workloadTestID || work.ActiveRequests != 1 || work.QueuedTasks != 3 ||
+					work.ExecutingTasks != 2 || work.RequestStates["running"] != 1 || work.Empty() {
+					t.Fatalf("incorrect workload: %+v, %v", work, err)
+				}
 			}
 		})
 	}
@@ -138,31 +135,76 @@ func TestRequestStatusPaginationUsesSummaryAndOmitsPartialStates(t *testing.T) {
 	}
 }
 func TestTaskStatusRejectsIncompleteOrMismatchedResults(t *testing.T) {
-	valid := taskResultXML("0", "0", "0")
+	valid := taskResultJSON("0", "0", "0")
 	for _, tc := range []struct {
-		name    string
-		results []string
-		valid   bool
+		name, data string
+		valid      bool
 	}{
-		{"idle", []string{valid}, true},
-		{"missing queue size", []string{strings.Replace(valid, "<queued-tasks>0</queued-tasks>", "", 1)}, false},
-		{"missing execution count", []string{strings.Replace(valid, "<active-tasks>0</active-tasks>", "", 1)}, false},
-		{"duplicate queue size", []string{strings.Replace(valid, "<queued-tasks>0</queued-tasks>", "<queued-tasks>1</queued-tasks><queued-tasks>0</queued-tasks>", 1)}, false},
-		{"wrong host", []string{strings.Replace(valid, workloadTestID, "123", 1)}, false},
-		{"wrong hostname", []string{strings.Replace(valid, workloadTestHost, "another-host", 1)}, false},
-		{"negative tasks", []string{taskResultXML("-1", "0", "0")}, false},
-		{"multiple results", []string{valid, valid}, false},
-		{"multiple XML documents", []string{valid + `<error>offline</error>`}, false},
-		{"no results", nil, false},
-		{"error result", []string{`<error>internal-error</error>`}, false},
+		{"idle", valid, true},
+		{"string counters", taskResultJSON(`"0"`, `"0"`, `"0"`), true},
+		{"numeric IDs", strings.ReplaceAll(strings.ReplaceAll(valid, `"`+workloadTestID+`"`, workloadTestID), `"`+workloadTestGroupID+`"`, workloadTestGroupID), true},
+		{"missing queue size", strings.Replace(valid, `"queue-size":{"value":0}`, `"other":{"value":0}`, 1), false},
+		{"missing threads", strings.Replace(valid, `"threads":{"value":0}`, `"other":{"value":0}`, 1), false},
+		{"missing execution count", strings.Replace(valid, `"requests-count":{"value":0}`, `"other":{"value":0}`, 1), false},
+		{"missing host detail", strings.Replace(valid, `"host-detail"`, `"other"`, 1), false},
+		{"missing host detail identity", strings.Replace(valid, `"relation-id"`, `"other"`, 1), false},
+		{"duplicate queue size", strings.Replace(valid, `"queue-size":{"value":0}`, `"queue-size":{"value":1},"queue-size":{"value":0}`, 1), false},
+		{"duplicate counter value", strings.Replace(valid, `"queue-size":{"value":0}`, `"queue-size":{"value":1,"value":0}`, 1), false},
+		{"case variant duplicate", strings.Replace(valid, `"queue-size":{"value":0}`, `"queue-size":{"value":1},"QUEUE-SIZE":{"value":0}`, 1), false},
+		{"wrong host relation", strings.Replace(valid, workloadTestID, "123", 1), false},
+		{"wrong host detail", strings.Replace(valid, `"relation-id":"`+workloadTestID+`"`, `"relation-id":"123"`, 1), false},
+		{"wrong hostname", strings.Replace(valid, workloadTestHost, "another-host", 1), false},
+		{"wrong group name", strings.Replace(valid, `"nameref":"enode"`, `"nameref":"another-group"`, 1), false},
+		{"recreated group", strings.Replace(valid, workloadTestGroupID, "123", 1), false},
+		{"wrong server name", strings.Replace(valid, `"name":"TaskServer"`, `"name":"App-Services"`, 1), false},
+		{"wrong server kind", strings.Replace(valid, `"server-kind":"task"`, `"server-kind":"http"`, 1), false},
+		{"invalid server ID", strings.Replace(valid, `"id":"16152133037663381665"`, `"id":"0"`, 1), false},
+		{"group-wide aggregation", strings.Replace(valid, `"relation-count":{"value":1}`, `"relation-count":{"value":2}`, 1), false},
+		{"duplicate host details", strings.Replace(valid, `"host-detail":[`, `"host-detail":[{"relation-id":"`+workloadTestID+`","requests-count":{"value":1}},`, 1), false},
+		{"multiple host relations", strings.Replace(valid, `"typeref":"hosts","relation-count":{"value":1},"relation":[`,
+			`"typeref":"hosts","relation-count":{"value":1},"relation":[{"idref":"123","nameref":"other-host"},`, 1), false},
+		{"error envelope", strings.TrimSuffix(valid, "}") + `,"errorResponse":{"statusCode":503}}`, false},
+		{"nested view error", strings.Replace(valid, `"requests-count"`, `"view-error":"XDMP-HOSTOFFLINE","requests-count"`, 1), false},
+		{"multiple documents", valid + valid, false},
+		{"no result", "", false},
+		{"unknown shape", `{}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			contentType, body := taskMultipart(t, tc.results...)
-			work, err := parseTaskWorkload(contentType, body, workloadTestID, workloadTestHost)
+			work, err := parseTaskWorkload([]byte(tc.data), "enode", workloadTestGroupID, workloadTestID, workloadTestHost)
 			if (err == nil) != tc.valid || tc.valid && !work.Empty() {
 				t.Fatalf("workload=%+v error=%v", work, err)
 			}
 		})
+	}
+}
+
+func TestTaskStatusRuntimeCounters(t *testing.T) {
+	for _, counters := range []struct {
+		queue, threads, requests string
+		queued, executing        uint64
+	}{
+		{"7", "2", "1", 7, 2},
+		{`"7"`, `"0"`, `"4"`, 7, 4},
+		{"0", "0", "0", 0, 0},
+	} {
+		work, err := parseTaskWorkload([]byte(taskResultJSON(counters.queue, counters.threads, counters.requests)),
+			"enode", workloadTestGroupID, workloadTestID, workloadTestHost)
+		if err != nil || work.QueuedTasks != counters.queued || work.ExecutingTasks != counters.executing {
+			t.Fatalf("runtime counters or capacity were misinterpreted: %+v, %v", work, err)
+		}
+	}
+	for _, invalid := range []string{"-1", `"-1"`, "0.5", `"0.5"`, "1e2", `"1e2"`, "null", `""`, `"unknown"`, `"18446744073709551616"`} {
+		for field := range 3 {
+			t.Run(fmt.Sprintf("%s/field%d", invalid, field), func(t *testing.T) {
+				counters := []string{"0", "0", "0"}
+				counters[field] = invalid
+				_, err := parseTaskWorkload([]byte(taskResultJSON(counters[0], counters[1], counters[2])),
+					"enode", workloadTestGroupID, workloadTestID, workloadTestHost)
+				if err == nil {
+					t.Fatal("invalid runtime counter must block draining")
+				}
+			})
+		}
 	}
 }
 
@@ -188,53 +230,134 @@ func TestWorkloadHostRequiresExactUnambiguousIdentity(t *testing.T) {
 	}
 }
 
-func TestTaskEvaluationErrorDoesNotExposeResponseContent(t *testing.T) {
+func TestTaskStatusErrorDoesNotExposeResponseContent(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		io.WriteString(w, "sensitive-query-text")
 	}))
 	defer server.Close()
-	c := &workloadClient{manage: &managementClient{httpClient: server.Client()}, evalURL: server.URL}
-	_, err := c.taskWorkload(context.Background(), "enode", workloadTestID, workloadTestHost)
+	c := &workloadClient{manage: &managementClient{httpClient: server.Client(), baseURL: server.URL}}
+	_, err := c.taskWorkload(context.Background(), "enode", workloadTestGroupID, workloadTestID, workloadTestHost)
 	if err == nil || !strings.Contains(err.Error(), "403") || strings.Contains(err.Error(), "sensitive-query-text") {
 		t.Fatalf("error must identify the failure without response text: %v", err)
 	}
 }
 
 func TestRetirementMembershipRequiresExplicitIdentityBoundAbsence(t *testing.T) {
-	valid := fmt.Sprintf(`<membership><host-id>%s</host-id><hostname>%s</hostname><present>false</present></membership>`, workloadTestID, workloadTestHost)
+	valid := hostStatusJSON(workloadTestID, workloadTestHost, "enode", true)
 	for _, tc := range []struct {
-		name, xml      string
-		valid, present bool
+		name, idBody, nameBody string
+		status                 int
+		valid, present         bool
 	}{
-		{"absent", valid, true, false},
-		{"present", strings.Replace(valid, "false", "true", 1), true, true},
-		{"wrong identity", strings.Replace(valid, workloadTestID, "123", 1), false, false},
-		{"missing presence", strings.Replace(valid, "<present>false</present>", "", 1), false, false},
-		{"unknown presence", strings.Replace(valid, "false", "unknown", 1), false, false},
-		{"error result", "<error>offline</error>", false, false},
+		{"absent", missingWorkloadHost, missingWorkloadHost, 404, true, false},
+		{"present", valid, "", 200, true, true},
+		{"numeric IDs", strings.ReplaceAll(strings.ReplaceAll(valid, `"`+workloadTestID+`"`, workloadTestID), `"`+workloadTestGroupID+`"`, workloadTestGroupID), "", 200, true, true},
+		{"offline but present", strings.Replace(valid, `"online":{"value":true}`, `"online":{"value":false}`, 1), "", 200, true, true},
+		{"wrong ID", hostStatusJSON("123", workloadTestHost, "enode", true), "", 200, false, false},
+		{"wrong hostname", hostStatusJSON(workloadTestID, "another-host", "enode", true), "", 200, false, false},
+		{"wrong group", hostStatusJSON(workloadTestID, workloadTestHost, "other-group", true), "", 200, false, false},
+		{"static host", hostStatusJSON(workloadTestID, workloadTestHost, "enode", false), "", 200, false, false},
+		{"missing dynamic flag", strings.Replace(valid, `"is-dynamic"`, `"other"`, 1), "", 200, false, false},
+		{"unknown status", `{}`, "", 200, false, false},
+		{"HTTP success error envelope", missingWorkloadHost, "", 200, false, false},
+		{"unconfirmed HTTP 404", `{}`, "", 404, false, false},
+		{"other HTTP 404 error", strings.Replace(missingWorkloadHost, "XDMP-NOSUCHHOST", "MANAGE-NOSUCHRESOURCE", 1), "", 404, false, false},
+		{"malformed HTTP 404", missingWorkloadHost + `{}`, "", 404, false, false},
+		{"contradictory HTTP 404", strings.TrimSuffix(missingWorkloadHost, "}") + `,"host-status":{}}`, "", 404, false, false},
+		{"unauthorized", "sensitive-response", "", 401, false, false},
+		{"unavailable", "sensitive-response", "", 503, false, false},
+		{"hostname rejoined", missingWorkloadHost, hostStatusJSON("123", workloadTestHost, "enode", true), 404, false, false},
+		{"hostname lookup failed", missingWorkloadHost, `{}`, 404, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			contentType, body := taskMultipart(t, tc.xml)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if err := r.ParseForm(); err != nil || r.Form.Get("xquery") != hostMembershipQuery {
-					t.Error("membership must use the fixed read-only evaluation")
+				if r.Method != http.MethodGet || r.URL.Query().Get("view") != "status" || r.URL.Query().Get("format") != "json" {
+					t.Error("membership must use a Management API status GET")
 				}
-				var vars map[string]string
-				if err := json.Unmarshal([]byte(r.Form.Get("vars")), &vars); err != nil ||
-					vars["host-id"] != workloadTestID || vars["hostname"] != workloadTestHost || vars["group-name"] != "enode" {
-					t.Error("membership evaluation target is incorrect")
+				switch r.URL.Path {
+				case "/manage/v2/hosts/" + workloadTestID:
+					w.WriteHeader(tc.status)
+					io.WriteString(w, tc.idBody)
+				case "/manage/v2/hosts/" + workloadTestHost:
+					if tc.nameBody == "" {
+						t.Error("unexpected hostname lookup")
+					}
+					if strings.Contains(tc.nameBody, `"host-status"`) {
+						w.WriteHeader(http.StatusOK)
+					} else {
+						w.WriteHeader(http.StatusNotFound)
+					}
+					io.WriteString(w, tc.nameBody)
+				default:
+					t.Errorf("unexpected membership endpoint: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
 				}
-				w.Header().Set("Content-Type", contentType)
-				w.Write(body)
 			}))
 			defer server.Close()
-			c := &workloadClient{manage: &managementClient{httpClient: server.Client()}, evalURL: server.URL}
-			present, err := c.HostPresent(context.Background(), "enode", workloadTestHost, workloadTestID)
-			if (err == nil) != tc.valid || tc.valid && present != tc.present {
-				t.Fatalf("present=%t error=%v", present, err)
+			opts := ClientOptions{Host: strings.TrimPrefix(server.URL, "http://"), HTTPClient: server.Client()}
+			for _, c := range []HostRetirementClient{NewClient(opts), NewHostRetirementClient(opts)} {
+				present, err := c.HostPresent(context.Background(), "enode", workloadTestHost, workloadTestID)
+				if (err == nil) != tc.valid || tc.valid && present != tc.present ||
+					err != nil && strings.Contains(err.Error(), "sensitive-response") {
+					t.Fatalf("present=%t error=%v", present, err)
+				}
 			}
 		})
+	}
+}
+
+func TestRetirementMembershipRejectsIncompleteResponses(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusNotFound} {
+		for _, failure := range []string{"read", "close", "size"} {
+			t.Run(fmt.Sprintf("%d/%s", status, failure), func(t *testing.T) {
+				body := &failingBody{reader: strings.NewReader(missingWorkloadHost)}
+				switch failure {
+				case "read":
+					body.readErr = errors.New("sensitive-response")
+				case "close":
+					body.closeErr = errors.New("sensitive-response")
+				case "size":
+					body.reader = io.MultiReader(strings.NewReader(missingWorkloadHost), strings.NewReader(strings.Repeat(" ", maxProbeResponseBytes)))
+				}
+				c := &workloadClient{manage: clientWithBody(status, body)}
+				present, err := c.HostPresent(context.Background(), "enode", workloadTestHost, workloadTestID)
+				var responseErr *CredentialError
+				if present || !errors.As(err, &responseErr) || !responseErr.ResponseIncomplete ||
+					strings.Contains(err.Error(), "sensitive-response") {
+					t.Fatalf("incomplete response must not establish presence or absence: %t, %v", present, err)
+				}
+			})
+		}
+	}
+}
+
+func TestWorkloadRejectsUnboundOrOfflineHost(t *testing.T) {
+	valid := hostStatusJSON(workloadTestID, workloadTestHost, "enode", true)
+	for _, host := range []string{
+		strings.Replace(valid, `"online":{"value":true}`, `"online":{"value":false}`, 1),
+		strings.Replace(valid, `"online"`, `"missing"`, 1),
+		hostStatusJSON(workloadTestID, workloadTestHost, "enode", false),
+		hostStatusJSON("123", workloadTestHost, "enode", true),
+		hostStatusJSON(workloadTestID, workloadTestHost, "other-group", true),
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/manage/v2/hosts":
+				fmt.Fprintf(w, `{"host-status-list":{"status-list-items":{"status-list-item":[{"nameref":%q,"idref":%s}]}}}`, workloadTestHost, workloadTestID)
+			case "/manage/v2/hosts/" + workloadTestID:
+				io.WriteString(w, host)
+			default:
+				t.Error("work must not be declared idle after a failed host identity/online check")
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		}))
+		c := &workloadClient{manage: &managementClient{httpClient: server.Client(), baseURL: server.URL}}
+		_, err := c.ObserveHostWorkload(context.Background(), "enode", workloadTestHost)
+		server.Close()
+		if err == nil {
+			t.Fatal("invalid host evidence must block workload observation")
+		}
 	}
 }
 
@@ -266,26 +389,23 @@ func TestRetirementRemovalUsesResolvedMarkLogicCluster(t *testing.T) {
 }
 
 func TestMembershipWithoutKnownIDOnlyAcceptsConfirmedAbsence(t *testing.T) {
-	for _, present := range []string{"false", "true"} {
-		t.Run(present, func(t *testing.T) {
-			contentType, body := taskMultipart(t, fmt.Sprintf(`<membership><host-id></host-id><hostname>%s</hostname><present>%s</present></membership>`, workloadTestHost, present))
+	for _, present := range []bool{false, true} {
+		t.Run(fmt.Sprint(present), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if err := r.ParseForm(); err != nil {
-					t.Error(err)
-					w.WriteHeader(http.StatusBadRequest)
-					return
-				}
-				var vars map[string]string
-				if err := json.Unmarshal([]byte(r.Form.Get("vars")), &vars); err != nil || vars["host-id"] != "" || vars["hostname"] != workloadTestHost {
+				if r.Method != http.MethodGet || r.URL.Path != "/manage/v2/hosts/"+workloadTestHost {
 					t.Error("absence lookup must bind the exact hostname without inventing an ID")
 				}
-				w.Header().Set("Content-Type", contentType)
-				w.Write(body)
+				if present {
+					io.WriteString(w, hostStatusJSON(workloadTestID, workloadTestHost, "enode", true))
+				} else {
+					w.WriteHeader(http.StatusNotFound)
+					io.WriteString(w, missingWorkloadHost)
+				}
 			}))
 			defer server.Close()
-			c := &workloadClient{manage: &managementClient{httpClient: server.Client()}, evalURL: server.URL}
+			c := &workloadClient{manage: &managementClient{httpClient: server.Client(), baseURL: server.URL}}
 			found, err := c.HostPresent(context.Background(), "enode", workloadTestHost, "")
-			if found || (err == nil) != (present == "false") {
+			if found || (err == nil) != !present {
 				t.Fatalf("found=%t error=%v", found, err)
 			}
 		})

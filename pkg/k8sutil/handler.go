@@ -11,6 +11,10 @@ import (
 func (oc *OperatorContext) ReconsileMarklogicGroupHandler() (outcome reconcile.Result, reconcileErr error) {
 	var resizeWait reconcile.Result
 	defer func() {
+		scaleErr := oc.observeGroupScale()
+		if scaleErr != nil {
+			oc.ReqLogger.Error(scaleErr, "Failed to observe MarkLogicGroup scale")
+		}
 		unusedResult, unusedErr := oc.observeUnusedPrecreatedPVCs()
 		progressResult, progressErr := oc.observeVolumeAttributesClasses(reconcileErr)
 		for _, observation := range []reconcile.Result{resizeWait, unusedResult, progressResult} {
@@ -18,7 +22,7 @@ func (oc *OperatorContext) ReconsileMarklogicGroupHandler() (outcome reconcile.R
 				outcome.RequeueAfter = observation.RequeueAfter
 			}
 		}
-		reconcileErr = errors.Join(reconcileErr, unusedErr, progressErr)
+		reconcileErr = errors.Join(reconcileErr, unusedErr, progressErr, scaleErr)
 	}()
 	oc.ReqLogger.Info("handler::ReconsileMarklogicGroupHandler")
 
