@@ -18,10 +18,6 @@ Related work:
 
 - [MLE-34723](https://progresssoftware.atlassian.net/browse/MLE-34723)
 - [MLE-34722](https://progresssoftware.atlassian.net/browse/MLE-34722)
-- [Dynamic host scaling specification](./Dynamic%20Host.md)
-- [Drain implementation and recovery reference](./dynamic-enode-graceful-drain.md)
-- [Engineering and administrator guide](../dynamic-enode-hpa-technical.md)
-- [Customer autoscaling guide](../dynamic-enode-hpa-guide.md)
 
 ## 2. Scope
 
@@ -430,6 +426,5 @@ reuse. They have been compiled, but have not yet been executed against a
 cluster. Therefore the idle live REST check is not evidence of a successful
 live task-backlog drain.
 
-Use the [test instructions](../../test/README.md#dynamic-graceful-teardown) for
-an isolated E2E cluster. Envtest does not supply StatefulSet, HPA or garbage-
+Envtest does not supply StatefulSet, HPA or garbage-
 collection controllers and cannot replace those live integration scenarios.

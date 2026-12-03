@@ -126,7 +126,9 @@ with another ID blocks. The operator does not invent an ID or issue a DELETE
 for an unjoined host. A known host disappearing without recorded removal intent
 still blocks.
 
-GET monitoring retains Basic/Digest challenge support.
+GET monitoring supports Basic and Digest challenges, including multiple
+challenges in one header. A supported Digest challenge is preferred; Basic is
+used if offered when no usable Digest challenge is available.
 Use the configured credential Secret and existing TLS policy. Basic over HTTP
 remains compatible, although TLS is recommended to protect credentials.
 Default-App-Server TLS retains existing self-signed-certificate compatibility;

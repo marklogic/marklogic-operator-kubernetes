@@ -456,6 +456,21 @@ func TestDoJSONAuthenticationChallenges(t *testing.T) {
 		{name: "basic", challenges: []string{`Basic realm="public"`}, scheme: "Basic", wantCalls: 2},
 		{name: "case insensitive basic", challenges: []string{`bAsIc realm="public"`}, scheme: "Basic", wantCalls: 2},
 		{name: "prefer digest", challenges: []string{`Basic realm="public"`, digestChallenge}, scheme: "Digest", wantCalls: 2},
+		{name: "combined basic then digest", challenges: []string{`Basic realm="public", ` + digestChallenge}, scheme: "Digest", wantCalls: 2},
+		{name: "combined digest then basic", challenges: []string{digestChallenge + `, Basic realm="public"`}, scheme: "Digest", wantCalls: 2},
+		{name: "unsupported before basic", challenges: []string{`Bearer realm="public", Basic realm="public"`}, scheme: "Basic", wantCalls: 2},
+		{name: "unsupported token68 before basic", challenges: []string{`Negotiate YWJj==, Basic realm="public"`}, scheme: "Basic", wantCalls: 2},
+		{name: "comma in unsupported quoted value", challenges: []string{`Bearer realm="public, Basic realm=fake", Basic realm="real"`}, scheme: "Basic", wantCalls: 2},
+		{name: "no scheme within quoted value", challenges: []string{`Bearer realm="public, Basic realm=fake"`}, reject: true, wantCalls: 1},
+		{name: "quoted escape before basic", challenges: []string{`Bearer realm="public\" , Basic realm=fake", Basic realm="real"`}, scheme: "Basic", wantCalls: 2},
+		{name: "case and tab before digest", challenges: []string{"Basic realm=\"public\", dIgEsT\trealm=\"manage\", nonce=\"nonce123\", qop=\"auth\""}, scheme: "Digest", wantCalls: 2},
+		{name: "digest unsupported qop then basic", challenges: []string{`Digest realm="manage", nonce="nonce123", qop="auth-int", Basic realm="public"`}, scheme: "Basic", wantCalls: 2},
+		{name: "digest empty qop then basic", challenges: []string{`Digest realm="manage", nonce="nonce123", qop="", Basic realm="public"`}, scheme: "Basic", wantCalls: 2},
+		{name: "digest quoted qop list and realm", challenges: []string{`Basic realm="public", Digest realm="manage,service", nonce="nonce123", qop="auth-int,auth"`}, scheme: "Digest", wantCalls: 2},
+		{name: "unsupported quoted digest is not a challenge", challenges: []string{`Bearer realm="public, Digest realm=fake"`}, reject: true, wantCalls: 1},
+		{name: "unterminated quoted value", challenges: []string{`Bearer realm="public, Basic realm=ignored`}, reject: true, wantCalls: 1},
+		{name: "digest unsupported algorithm then digest", challenges: []string{`Digest realm="manage", nonce="nonce123", algorithm=SHA-512, ` + digestChallenge}, scheme: "Digest", wantCalls: 2},
+		{name: "multiple fields with combined challenges", challenges: []string{`Bearer realm="x", Basic realm="public"`, `Negotiate, ` + digestChallenge}, scheme: "Digest", wantCalls: 2},
 		{name: "rejected basic credentials", challenges: []string{`Basic realm="public"`}, scheme: "Basic", reject: true, wantCalls: 2},
 		{name: "unsupported challenge", challenges: []string{`Bearer realm="public"`}, reject: true, wantCalls: 1},
 	} {
@@ -512,6 +527,44 @@ func TestDoJSONAuthenticationChallenges(t *testing.T) {
 				t.Errorf("expected %d requests, got %d", tt.wantCalls, calls)
 			}
 		})
+	}
+}
+
+func TestDigestChallengeQuotedValues(t *testing.T) {
+	t.Parallel()
+
+	challenge := `Digest realm="manage,service", nonce="n,123", qop="auth-int,auth", algorithm=SHA-256`
+	header := buildDigestAuthorizationHeader(challenge, http.MethodGet, "/manage/v2", "user", "password")
+	if !strings.HasPrefix(header, "Digest ") || !strings.Contains(header, `realm="manage,service"`) ||
+		!strings.Contains(header, `nonce="n,123"`) || !strings.Contains(header, "qop=auth") {
+		t.Fatalf("quoted comma values were not preserved: %q", header)
+	}
+	parts := parseDigestChallenge(header)
+	if parts["realm"] != "manage,service" || parts["nonce"] != "n,123" {
+		t.Fatalf("authorization values were not preserved: %#v", parts)
+	}
+	ha1 := digestHex("user:manage,service:password", crypto.SHA256)
+	ha2 := digestHex("GET:/manage/v2", crypto.SHA256)
+	expected := digestHex(ha1+":n,123:00000001:"+parts["cnonce"]+":auth:"+ha2, crypto.SHA256)
+	if parts["response"] != expected {
+		t.Fatalf("digest was computed with incorrect quoted values")
+	}
+}
+
+func TestDigestChallengeEscapedQuotedValues(t *testing.T) {
+	t.Parallel()
+
+	challenge := `Digest realm="quoted\"realm", nonce="n\\123", opaque="a\"b", qop="auth"`
+	header := buildDigestAuthorizationHeader(challenge, http.MethodGet, "/manage/v2", "user", "password")
+	values := parseDigestChallenge(header)
+	if values["realm"] != `quoted"realm` || values["nonce"] != `n\123` || values["opaque"] != `a"b` {
+		t.Fatalf("escaped values were not preserved: %#v", values)
+	}
+	ha1 := digestHex(`user:quoted"realm:password`, crypto.MD5)
+	ha2 := digestHex("GET:/manage/v2", crypto.MD5)
+	expected := digestHex(ha1+`:`+`n\123`+`:00000001:`+values["cnonce"]+`:auth:`+ha2, crypto.MD5)
+	if values["response"] != expected {
+		t.Fatal("digest was computed with incorrect escaped values")
 	}
 }
 
