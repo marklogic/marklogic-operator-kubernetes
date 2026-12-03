@@ -28,6 +28,14 @@ rules:
 - apiGroups:
   - marklogic.progress.com
   resources:
+  - marklogicgroups/scale
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - marklogic.progress.com
+  resources:
   - marklogicgroups/status
   verbs:
   - get

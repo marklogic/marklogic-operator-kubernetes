@@ -128,6 +128,47 @@ func TestGroupPredicateDoesNotMutateInformerObjects(t *testing.T) {
 	}
 }
 
+func TestClusterPredicateTracksDrainRoutingAndBlockersNotCounters(t *testing.T) {
+	group := &marklogicv1.MarklogicGroup{Status: marklogicv1.MarklogicGroupStatus{
+		Dynamic: &marklogicv1.DynamicGroupStatus{Drain: &marklogicv1.DynamicDrainStatus{
+			OperationID: "operation", Phase: marklogicv1.DynamicDrainPhaseWaitingForWork,
+			Target: marklogicv1.DynamicDrainTarget{PodName: "enode-1", Ordinal: 1},
+		}},
+	}}
+	for _, tc := range []struct {
+		name   string
+		change func(*marklogicv1.DynamicDrainStatus)
+		want   bool
+	}{
+		{"blocked", func(d *marklogicv1.DynamicDrainStatus) {
+			d.Phase = marklogicv1.DynamicDrainPhaseBlocked
+			d.Reason = "Unavailable"
+		}, true},
+		{"route restoration", func(d *marklogicv1.DynamicDrainStatus) { d.TrafficRestoreAuthorized = true }, true},
+		{"counter update", func(d *marklogicv1.DynamicDrainStatus) {
+			count := int64(2)
+			d.MarkLogic = &marklogicv1.DynamicDrainMarkLogicStatus{ActiveRequests: &count}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			updated := group.DeepCopy()
+			tc.change(updated.Status.Dynamic.Drain)
+			before := updated.DeepCopy()
+			if got := markLogicClusterCreateUpdateDeletePredicate().Update(event.UpdateEvent{ObjectOld: group, ObjectNew: updated}); got != tc.want {
+				t.Fatalf("predicate=%t want=%t", got, tc.want)
+			}
+			if !reflect.DeepEqual(before, updated) {
+				t.Fatal("predicate mutated informer state")
+			}
+		})
+	}
+	updated := group.DeepCopy()
+	updated.Status.Dynamic.DesiredReplicas = 2
+	if !markLogicClusterCreateUpdateDeletePredicate().Update(event.UpdateEvent{ObjectOld: group, ObjectNew: updated}) {
+		t.Fatal("newly observed replica intent must refresh parent coverage")
+	}
+}
+
 func TestSecretRevisionPredicate(t *testing.T) {
 	t.Parallel()
 	predicate := secretRevisionPredicate()

@@ -263,7 +263,9 @@ Acceptance criteria:
 #### Out of Scope
 
 1.  Schedule-based autoscaling in v1.
-2.  Metrics-based autoscaling in v1.
+2.  Built-in metrics collection, scaler policy and automatic scale-from-zero.
+    Standard HPA integration is supported through the opt-in
+    [group scale API](../dynamic-enode-hpa-technical.md).
 3.  Dynamic hosts with persistent forests.
 4.  Making the bootstrap group itself dynamic.
 5.  Replacing the existing static group initialization workflow.
@@ -277,6 +279,12 @@ Users manage dynamic capacity by editing entries in `spec.markLogicGroups`.
 Static groups keep their current behavior. A group becomes dynamic when `isDynamic: true` is set. Users scale a dynamic group by changing that group's `replicas` field. Users remove a dynamic group entirely by removing the entry from `markLogicGroups` after scaling it to zero, or by allowing the operator to scale it to zero as part of deletion handling.
 
 `MarklogicCluster` remains the user-authored source of truth. Child `MarklogicGroup` resources are controller-managed projections of that intent. Users should not edit propagated dynamic-group fields on child resources directly, because the `MarklogicCluster` controller may overwrite them on the next reconcile.
+
+Exception: `dynamic.autoscaling.enabled: true` on a parent group entry delegates
+only child `spec.replicas` to an external HPA through the group's `/scale`
+subresource. Parent replicas seed newly created children; existing child counts
+are preserved, including on enable. Other child configuration remains
+parent-owned. See the [HPA guides](../dynamic-enode-hpa-guide.md).
 
 Example:
 
@@ -744,6 +752,8 @@ A bootstrap cluster is considered "ready enough" to accept dynamic-host configur
 2.  Every host listed by the bootstrap is in `online` status (per the host status response).
 3.  The bootstrap MarkLogic version satisfies the [minimum supported version](#compatibility).
 
+If the configured bootstrap host appears offline in the listing, the controller confirms its state with a follow-up host probe. An online confirmation continues version validation using the listed version; only a confirmed offline result enters offline handling. Probe errors are surfaced rather than treated as readiness.
+
 If the host-list check fails, the controller transitions to `Degraded` with `BootstrapNotReady` and retries with backoff. If the version check fails, the controller transitions to `Failed` with `InvalidConfiguration` (the `message` identifies the version mismatch) and does not retry until user action changes the bootstrap state.
 
 The controller, not the Pod bootstrap script, owns dynamic group creation and configuration.
@@ -817,6 +827,11 @@ Failure behavior:
 
 ### Dynamic Scale-Down Workflow
 
+The implemented phase/status, timeout/retry, cancellation and upgrade contract is
+defined in the [teardown specification and operational reference](./dynamic-enode-teardown-functional-spec.md).
+It applies to standalone and HAProxy-disabled groups as well as cluster-owned
+HAProxy-enabled groups. Manual deletion, eviction and outages are separate paths.
+
 Entry criteria:
 
 1.  Desired replicas < number of currently joined hosts.
@@ -824,11 +839,13 @@ Entry criteria:
 
 Phase: `Reconciling` (scale-down sub-activity; `message` indicates scale-down)
 
-#### Step 1: Identify Hosts to Remove
+#### Step 1: Hold Replicas and Drain One Target
 
-1.  Compute the highest ordinal Pods above the desired replica count.
-2.  Resolve the corresponding `hostId` values from `status.dynamic.hosts[]`.
-3.  Determine the resolved main datadir storage mode for those ordinals from the group's effective `persistence.enabled` setting.
+1.  Hold the live StatefulSet count and persist an operation for its highest ordinal above the desired count.
+2.  Resolve the exact pod UID, FQDN and current MarkLogic host ID through fresh observations, not status alone.
+3.  Exclude HAProxy routes and verify all current reports and naturally finished old workers, or explicitly record routing as not applicable.
+4.  Require zero active requests and queued/executing tasks for this target. Lower retiring ordinals may remain busy.
+5.  Revalidate identity, routing, workload and PVC retention before irreversible actions.
 
 Note: Scale-down removes only the highest-ordinal hosts. If a lower-ordinal host (e.g., pod-2 in a 5-replica group) is in `Failed` state, it persists until the user scales below that ordinal or manually intervenes. The `Degraded` phase remains active as long as any `Failed` host exists in the group.
 
@@ -838,24 +855,23 @@ The leader-elected controller replica branches on the resolved storage mode.
 
 For `EmptyDir`-backed hosts:
 
-1.  Call `DELETE /manage/v2/clusters/{cluster-name}/dynamic-hosts` with the host IDs to remove.
-2.  Wait for a successful response.
-3.  Update each host state to `Removed`.
-4.  Remove the dynamic cleanup finalizer from successfully deregistered Pods.
+1.  Persist removal intent for the one target before calling `DELETE /manage/v2/clusters/{cluster-name}/dynamic-hosts`.
+2.  Confirm exact target absence, including after an uncertain DELETE outcome; HTTP success alone is insufficient.
+3.  Keep routing excluded and retain the checkpoint until pod disappearance is confirmed.
 
 For PVC-backed hosts:
 
 1.  Do not call the dynamic-host remove API during ordinary replica scale-down.
 2.  Preserve the host's `hostId` and MarkLogic registration.
-3.  Update each retained host state to `Retained`.
-4.  Remove the dynamic cleanup finalizer from the Pods being scaled down so Kubernetes can terminate them.
+3.  Enforce both StatefulSet PVC policies as `Retain` and wait for unsafe garbage-collection owner references to disappear.
+4.  Preserve PVC identity, contents and configuration; never delete/reset the claim during ordinary scale-down.
 
 #### Step 3: Scale Down the StatefulSet
 
-1.  Reduce the StatefulSet replica count to the desired value.
-2.  Allow Kubernetes to delete Pods whose finalizers have been removed.
-3.  Remove deleted `EmptyDir`-backed hosts from `status.dynamic.hosts[]`.
-4.  Keep PVC-backed retained hosts in `status.dynamic.hosts[]` with state `Retained`.
+1.  Persist and apply exactly one replica reduction after fresh action-boundary checks, not the full desired reduction.
+2.  Recover uncertain updates by exact StatefulSet UID and recorded from/to counts; never decrement twice.
+3.  Release only the operator's finalizer on the matching pod UID, preserving other finalizers, and wait for disappearance.
+4.  Update removed/retained membership status and repeat with a fresh operation if further scale-in is requested.
 
 #### Step 4: Update Group Status
 
@@ -1192,8 +1208,13 @@ Why a separate CR rather than nesting scaling policy under `markLogicGroups[i].d
 
 1.  **Single writer per field.** Keeping the scaler CR separate means `MarklogicCluster.spec.markLogicGroups[i].replicas` has exactly one writer (the scaler) and the rest of that object has one writer (the user or GitOps). This matches the pattern Kubernetes already uses for HPA vs. Deployment and avoids write-write contention between the MarkLogic Operator and a scaler that both edit the same CR.
 2.  **Clear schema ownership.** The MarkLogic Operator's CRD only defines fields it actually implements. Scaling policy lives on a CRD owned by the scaler project and versions independently.
-3.  **Pluggable.** Users who prefer HPA, KEDA `ScaledObject`, or a custom scheduler can point those at `spec.markLogicGroups[i].replicas` directly without installing the MarkLogic scaler CRD or carrying unused fields under `dynamic`.
-4.  **Minimal surface in v1.** The only dynamic-host field v1 defines under `dynamic` is `tokenDuration` (see [`markLogicGroups[].dynamic`](#marklogicgroupsdynamic)). Nothing in the MarkLogic Operator CRD has to change when or if a scaler project ships later.
+3.  **Pluggable.** A custom scheduler may write the parent replica field in manual
+    mode. Native HPA instead targets an opted-in child `MarklogicGroup /scale`;
+    it cannot target a nested parent list entry. KEDA requires its own setup
+    and validation and is not included in this implementation.
+4.  **Separate policy.** The implemented dynamic configuration also includes
+    drain settings and the autoscaling ownership switch. Replica bounds and
+    metrics policies stay in the standard HPA, not in this future scaler proposal.
 
 ## Open Questions
 

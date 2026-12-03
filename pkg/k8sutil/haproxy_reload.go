@@ -150,6 +150,7 @@ func (cc *ClusterContext) configureHAProxyHotReload(deployment *appsv1.Deploymen
 		Env: []corev1.EnvVar{
 			{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
 			{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
+			{Name: "POD_UID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}},
 		},
 		VolumeMounts: []corev1.VolumeMount{runtimeMount, readOnlyBinMount, candidateMount, apiMount, healthMount},
 		LivenessProbe: &corev1.Probe{
@@ -484,8 +485,7 @@ func hasHAProxyReloader(deployment *appsv1.Deployment) bool {
 
 func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 	cr := cc.MarklogicCluster
-	data := generateHAProxyConfigMapData(cc.Ctx, cr)
-	hash := haproxyreload.Hash([]byte(data["haproxy.cfg"]))
+	hash := ""
 	fail := func(err error) result.ReconcileResult {
 		cc.ReqLogger.Error(err, "Reconciling hot-reload HAProxy resources")
 		return result.Error(errors.Join(err, cc.setHAProxyReloadStatus("Failed", hash, err.Error())))
@@ -493,6 +493,11 @@ func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 	if err := validateHAProxySpec(cr); err != nil {
 		return fail(err)
 	}
+	data, committedDrain, err := generateDynamicDrainHAProxyData(cc.Ctx, cc.haproxyReader(), cr)
+	if err != nil {
+		return fail(err)
+	}
+	hash = haproxyreload.Hash([]byte(data["haproxy.cfg"]))
 	objectMeta := generateObjectMeta("marklogic-haproxy", cr.Namespace, cc.GetHAProxyLabels(cr.Name), cc.GetClusterAnnotations())
 	key := types.NamespacedName{Name: objectMeta.Name, Namespace: cr.Namespace}
 	desiredDeployment := cc.createHAProxyDeploymentDef(objectMeta)
@@ -589,6 +594,9 @@ func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 				return fail(err)
 			}
 		}
+	}
+	if committedDrain {
+		return result.RequeueSoon(5)
 	}
 	return result.Continue()
 }

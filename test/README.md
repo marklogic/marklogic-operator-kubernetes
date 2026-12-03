@@ -227,11 +227,124 @@ make e2e-test-dynamic-host-local
 # Optional: override the local test image tag
 make e2e-test-dynamic-host-local LOCAL_E2E_IMG=my-operator:e2e-local
 
+# Graceful dynamic teardown (PVC/emptyDir, real workload, retry and cancellation)
+make e2e-test-dynamic-drain IMG=my-operator:candidate E2E_CONTEXT=dynamic-drain MINIKUBE_PROFILE=dynamic-drain
+
+# Always rebuild/load the current code into a running disposable Minikube profile
+make e2e-test-dynamic-drain-local MINIKUBE_PROFILE=dynamic-drain
+
 # Volume resize (recommended)
 make e2e-test-volume-resize
 ```
 
 When testing newly added operator behavior (such as dynamic-host reconciliation), prefer `make e2e-test-dynamic-host-local`. This target now builds and loads a dedicated local tag (`marklogic-operator-kubernetes:e2e-local` by default), which avoids accidentally reusing a stale released image such as `progressofficial/marklogic-operator-kubernetes:1.2.0`.
+
+### Dynamic graceful teardown
+
+**Use a disposable, exclusive cluster.** `test/e2e` TestMain installs the operator
+and cleans up suite namespaces/cluster resources. Do not point these commands at
+an application cluster, including the manually tested `ml` namespace. Prepare the
+selected Minikube profile first with `e2e-setup-minikube`; the focused test target
+does not create it.
+
+The focused selector runs `TestDynamicDrainPVCClusterScoped` and
+`TestDynamicDrainEmptyDirClusterScoped` with `type=dynamic-drain`. Each uses its
+own namespace, one bootstrap host and two dynamic hosts, and restores two ready
+replicas between scenarios. MarkLogic 12+ and a default PVC StorageClass are
+required. Images identified as pre-12 are skipped, like the existing dynamic-host
+test. The suite explicitly creates `App-Services` in the dynamic group using
+[`POST /manage/v2/servers`](https://docs.marklogic.com/REST/POST/manage/v2/servers)
+with `server-type=http`, root `/`, port `8000`, modules database `Modules`,
+content database `Documents`, authentication `basic` and URL rewriter
+`/MarkLogic/rest-api/8000-rewriter.xml`. Other App Server settings keep their
+defaults. Creation accepts HTTP 201 or 202; fixture readiness and evaluation
+checks run before recording baselines. The suite also configures one Task Server
+thread (this setting restarts MarkLogic).
+
+Port 8000 and `/v1/eval` are used only to configure these disposable fixtures
+and generate application requests/read-only tasks. Teardown observations use
+Management API GETs on bootstrap port 8002; the suite's observation transport
+rejects other ports and evaluation endpoints. Existing nonzero task checks
+exercise REST queue depth and execution counters before allowing retirement.
+
+Coverage includes naturally draining existing HAProxy requests without proxy
+restart, backend exclusion verified by real affinity requests and fresh worker
+reports, active requests and nonzero queued/executing read-only tasks, exact
+highest-ordinal pod retirement, emptyDir membership removal, PVC/membership
+retention and claim/volume/host-ID reuse, timeout-latched safety with explicit
+one-use retry, and pre-commit cancellation restoring the original host. Only
+disposable server configuration is changed; workload queries do not write
+application documents. Task completion is checked through workload evidence,
+not through stored result documents.
+
+Operation identity uses the owning Kubernetes `MarklogicCluster` name and UID;
+its name need not match the cluster name returned by MarkLogic's Management API.
+
+The controller `TestAPIs` suite also checks storage-aware planned scale-down
+using fake MarkLogic responses. Envtest has no StatefulSet controller, so these
+fixtures assign the expected pod ownership and simulate pod deletion only after
+the operator records retirement authorization and applies the replica reduction.
+Deleting a fixture pod earlier exercises unplanned termination instead.
+Its busy EmptyDir case uses the actual group `/scale` endpoint and verifies
+desired one versus observed two while work holds retirement. Separate API
+coverage verifies discovery, defaults, negative-count rejection and invalid
+static opt-in. Envtest has no HPA controller.
+
+`e2e-test-dynamic-drain` honors the supplied `IMG`, existing `GO_TEST`/JUnit
+override, timeout and parallelism settings. It pins clients and subprocesses to
+`E2E_CONTEXT` using a protected temporary kubeconfig without changing the shared
+current context. For a running matching Minikube profile it loads that exact
+image, never substitutes another tag. The `-local` wrapper always rebuilds the
+chosen `LOCAL_E2E_IMG` before loading it.
+
+In Jenkins select `E2E_SCOPE=dynamic-drain`, `E2E_RUNTIME=minikube` and
+`E2E_INSTALL_MODE=fresh`. Existing JUnit/shard collection applies. Full cluster
+runs, including EKS, discover these tests automatically; namespace-only and
+focused EKS/upgrade restrictions are unchanged.
+
+### Dynamic HPA
+
+Use the same disposable-cluster precautions and prerequisites as dynamic drain:
+
+```sh
+make e2e-test-dynamic-hpa IMG=my-operator:candidate E2E_CONTEXT=dynamic-hpa MINIKUBE_PROFILE=dynamic-hpa
+make e2e-test-dynamic-hpa-local MINIKUBE_PROFILE=dynamic-hpa
+```
+
+This runs `TestDynamicHPAPVCClusterScoped` and
+`TestDynamicHPAEmptyDirClusterScoped` with `type=dynamic-hpa`. Each fixture
+creates a real `autoscaling/v2` HPA targeting an opted-in `MarklogicGroup`,
+then changes min/max bounds to drive the Kubernetes HPA controller's scale
+writes. No direct child/StatefulSet updates substitute for HPA scale decisions.
+The parent seed remains unchanged; a parent configuration update must preserve
+the HPA-owned child count. The tests reuse real busy request/task, routing,
+membership, exact retirement and PVC-reuse assertions.
+
+Fixed min/max bounds make this an HPA integration/safety test, **not** a
+CPU-threshold or metric-stabilization test. Metrics Server is not needed for
+out-of-bounds scaling; missing CPU metrics after reaching the fixed bounds
+are expected when that addon is absent. HPAs are removed before fixture cleanup.
+The runnable production CPU example and prerequisites are in the
+[developer guide](../docs/dynamic-enode-hpa-guide.md).
+
+Focused Make targets pin context/image like dynamic drain. In Jenkins select
+`E2E_SCOPE=dynamic-hpa`, `E2E_RUNTIME=minikube`,
+`E2E_INSTALL_MODE=fresh`. Full cluster runs also discover these tests;
+namespace-only and focused EKS/upgrade restrictions remain unchanged.
+
+Compilation and registration have been checked; the new E2E scenarios have
+**not yet been executed against a cluster**. Compile safely without running
+TestMain:
+
+```bash
+binary=$(mktemp "${TMPDIR:-/tmp}/marklogic-e2e.XXXXXX")
+go test -c -o "$binary" ./test/e2e
+go tool nm "$binary" | grep 'e2e.TestDynamicDrain'
+rm "$binary"
+```
+
+Do not use `go test -run '^$'` or execute the binary with `-test.list` for a
+compile-only check: both execute the suite's TestMain and can change the cluster.
 
 If you need direct label filtering, each test is assigned a `type` label:
 

@@ -18,19 +18,21 @@ import (
 )
 
 type OperatorContext struct {
-	Ctx            context.Context
-	Labels         map[string]string
-	Annotations    map[string]string
-	Request        *reconcile.Request
-	Client         controllerClient.Client
-	Scheme         *runtime.Scheme
-	MarklogicGroup *marklogicv1.MarklogicGroup
-	ReqLogger      logr.Logger
-	Recorder       record.EventRecorder
-	Services       []*corev1.Service
-	StatefulSets   []*appsv1.StatefulSet
-	VACValidator   *VolumeAttributesClassValidator
-	APIReader      controllerClient.Reader
+	Ctx                         context.Context
+	Labels                      map[string]string
+	Annotations                 map[string]string
+	Request                     *reconcile.Request
+	Client                      controllerClient.Client
+	Scheme                      *runtime.Scheme
+	MarklogicGroup              *marklogicv1.MarklogicGroup
+	ReqLogger                   logr.Logger
+	Recorder                    record.EventRecorder
+	Services                    []*corev1.Service
+	StatefulSets                []*appsv1.StatefulSet
+	VACValidator                *VolumeAttributesClassValidator
+	APIReader                   controllerClient.Reader
+	WorkloadClientFactory       func(mlmanage.ClientOptions) mlmanage.WorkloadClient
+	HostRetirementClientFactory func(mlmanage.ClientOptions) mlmanage.HostRetirementClient
 }
 
 type ClusterContext struct {
@@ -245,5 +247,6 @@ func propagatedAnnotations(annotations map[string]string) map[string]string {
 	delete(copied, "e2e.marklogic.progress.com/reconcile-kick")
 	delete(copied, ReconcileRequestAnnotation)
 	delete(copied, volumeAttributesClassAdmissionRetryAnnotation)
+	delete(copied, DynamicDrainRetryAnnotation)
 	return copied
 }

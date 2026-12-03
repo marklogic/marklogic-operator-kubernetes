@@ -386,6 +386,9 @@ func TestVolumeAttributesClassHelmifyRBAC(t *testing.T) {
 			if err := os.CopyFS(chart, os.DirFS(filepath.Join("../..", chartPath))); err != nil {
 				t.Fatal(err)
 			}
+			if err := os.CopyFS(filepath.Join(root, "config", "crd", "bases"), os.DirFS("../../config/crd/bases")); err != nil {
+				t.Fatal(err)
+			}
 			seed := bytes.ReplaceAll(expected, []byte("volumeattributesclasses"), []byte("legacy-vac"))
 			if fresh {
 				seed, err = os.ReadFile("../../config/rbac/role.yaml")
