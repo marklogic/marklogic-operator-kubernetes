@@ -1,4 +1,4 @@
-# Functional Spec: Dynamic E-node Teardown
+# Dynamic E-node Teardown: Functional Specification and Operational Reference
 
 ## 1. Purpose
 
@@ -12,7 +12,15 @@ target's MarkLogic requests and queued/executing tasks are empty. It then applie
 the storage-specific membership policy and authorizes one replica reduction.
 
 This specification describes the implemented behavior, not a proposed HAProxy
-Runtime API DRAIN/MAINT design.
+Runtime API DRAIN/MAINT design. It combines the functional requirements,
+implementation contract, operational procedures and validation boundaries in
+one reference.
+
+The [drain reconciler](../../pkg/k8sutil/dynamic_drain.go) runs before ordinary
+scale-down can change replicas. It persists identity-bound status and uses
+uncached Kubernetes reads for safety-critical decisions. See the
+[HPA technical guide](../dynamic-enode-hpa-technical.md) and
+[application guide](../dynamic-enode-hpa-guide.md) for autoscaling configuration.
 
 Related work:
 
@@ -63,7 +71,7 @@ controls.
 | Held replicas | StatefulSet replicas retained while the selected target drains. |
 | Target | One highest-ordinal pod, bound to its Kubernetes and MarkLogic identities. |
 | Retirement | The storage-specific membership decision followed by an authorized replica reduction. |
-| Commitment | Persisted membership-removal intent or replica-deletion authorization; compensation must not abandon it. |
+| Commitment | Persisted membership-removal intent, replica-deletion authorization or identity-bound external-termination cleanup; compensation must not abandon it. |
 | Unknown observation | Evidence that is missing, malformed, failed or unverifiable; never equivalent to zero work. |
 
 | Group mode | Authoritative desired count |
@@ -82,6 +90,10 @@ replicas, not pretend that the requested reduction has already happened.
 Ordinary HPA examples require `minReplicas >= 1`; manual zero remains supported.
 
 ## 4. Functional requirements
+
+The HAProxy, zero-work and deadline gates below govern planned retirement.
+Section 4.5 defines the degraded-cleanup exception for an already terminating
+target; it does not extend graceful-drain guarantees to external deletion.
 
 ### 4.1 Operation creation and target identity
 
@@ -119,11 +131,28 @@ Verification requires the intended and committed configuration to agree and
 the current reload transaction to be idle. Reports must identify the current
 proxy pod UID, transaction and valid worker PID, with verified process evidence.
 Successful observations must be no older than 15 seconds and no more than
-five seconds in the future.
+five seconds in the future. Reports refresh every five seconds and on state
+changes.
+
+HTTP/TCP generation omits ordinals above the authoritative requested count.
+Explicit operation exclusions also keep committed targets out of routing if
+desired replicas increase. Generation reads child status uncached and keeps
+reconciling while exclusions exist. The candidate/prepare/commit hot-reload
+protocol activates configuration through private Unix sockets.
 
 Retirement requires full expected serving-proxy coverage without rollout
 overlap or terminating proxy pods. Any old worker blocks the destructive
 boundary, even if its connections are unrelated to the target.
+
+Configuration activation is not connection completion: old workers can still
+serve established sessions after their backend disappears from the new
+configuration. Generated configuration has no `hard-stop-after`; existing
+client/server idle timeouts and external failures still apply. Long-lived
+workers may retain resources indefinitely and need monitoring.
+
+Workers started under an older hard-stop policy retain that policy; a new
+configuration cannot revoke it. Installing the reloader sidecar or changing a
+pod template requires a rollout, separate from configuration-only draining.
 
 Routing may exclude several ordinals outside the desired count at once;
 actual pod retirement remains sequential.
@@ -146,7 +175,8 @@ External routing remains the administrator's responsibility.
 
 All teardown monitoring and membership verification must use the configured
 bootstrap Management API on port **8002**, using the existing authentication
-and TLS settings.
+and TLS settings. The [workload client](../../pkg/mlmanage/workload.go)
+implements these observations.
 
 | Observation | Endpoint |
 | --- | --- |
@@ -185,6 +215,16 @@ evaluation privilege is required by this monitoring contract.
 Busy work is normal waiting. An offline host, failed authentication,
 unavailable API or incomplete response is unknown, not idle.
 
+GET monitoring supports Basic and Digest challenges, including multiple
+challenges in one header. A supported Digest challenge is preferred; Basic is
+used if offered when no usable Digest challenge is available. Use the
+configured credential Secret and existing TLS policy. Basic over HTTP remains
+compatible, although TLS is recommended to protect credentials.
+Default-App-Server TLS retains existing self-signed-certificate compatibility;
+this feature does not introduce CA configuration or create application servers.
+Insufficient Management API privileges block draining. Responses/errors are
+bounded and sanitized; query text and credentials are not persisted.
+
 ### 4.4 Membership and storage policy
 
 | ID | Requirement |
@@ -215,7 +255,8 @@ has taken effect, fresh absence replaces workload checks on the removed host.
 
 Whole-cluster restart, lost membership and group-deletion cleanup remain
 separate policies; retaining registration is not a guarantee that every later
-restart will reuse the original identity.
+restart will reuse the original identity. See the
+[dynamic-host specification](./Dynamic%20Host.md) for restart/rejoin policy.
 
 ### 4.5 Destructive-action authorization and completion
 
@@ -231,7 +272,15 @@ restart will reuse the original identity.
 
 Persisted observations and success timestamps are diagnostic evidence, never
 reusable deletion permission. Status-write or read-back failure must stop
-further side effects.
+further side effects. The
+[fresh action checks](../../pkg/k8sutil/dynamic_drain_safety.go) reobserve the
+required gates and identities at destructive boundaries. Optimistic-lock writes
+protect status and replica updates.
+
+After an uncertain membership DELETE, verify exact membership before retrying;
+confirmed absence can recover an applied DELETE, but an error alone cannot.
+For replica updates, accept only the recorded StatefulSet UID and exact from/to
+counts. Recover an applied-but-failed response without another decrement.
 
 Post-deletion routing cleanup still requires fresh configuration, identity and
 process evidence, but does not require unrelated old workers to finish.
@@ -309,6 +358,12 @@ capacity still requires scale-in; no new user update is required.
 Configuration belongs in the parent's group entry under `dynamic`, or in a
 standalone group's `spec.dynamic`.
 
+```yaml
+dynamic:
+  drainTimeoutSeconds: 300
+  drainPollIntervalSeconds: 5
+```
+
 | Field | Default | Valid range |
 | --- | --- | --- |
 | `drainTimeoutSeconds` | 300 | 10-86400 seconds |
@@ -333,10 +388,20 @@ An explicit retry is requested on the child or standalone group through:
 marklogic.progress.com/drain-retry: OPERATION_ID/UNIQUE_TOKEN
 ```
 
+For example:
+
+```sh
+OPERATION_ID=$(kubectl -n ml get marklogicgroup "$GROUP_RESOURCE" \
+  -o jsonpath='{.status.dynamic.drain.operationId}')
+kubectl -n ml annotate marklogicgroup "$GROUP_RESOURCE" \
+  "marklogic.progress.com/drain-retry=$OPERATION_ID/$(date +%s)" --overwrite
+```
+
 Only a distinct token matching the current blocked operation is consumed,
 once. It increments the attempt and refreshes the deadline; it does not weaken
 any gate. Pre-commit retry can rediscover identity. Committed recovery preserves
-the original target and uncertain removal/reduction intent.
+the original target and uncertain removal/reduction intent. Parent
+reconciliation preserves the child's annotation and finalizers.
 
 ### Cancellation
 
@@ -357,17 +422,21 @@ deadline cannot undo an already accepted DELETE or replica patch.
 
 The durable record is `MarklogicGroup.status.dynamic.drain`.
 
-| Field group | Required information |
+| Status field | Meaning |
 | --- | --- |
-| Operation | `operationId`, `attempt`, observed generation, requested/held replicas. |
-| Target | Group/parent/StatefulSet/pod identities, ordinal, FQDN, host ID and storage mode. |
-| Progress | Phase, recovery phase, reason, sanitized message and transition time. |
-| Timing | Started time, deadline, timeout, last observation, next retry and retry count. |
-| HAProxy | Observation state, configuration hash, serving/confirmed counts and optional old-worker count. |
-| MarkLogic | Observation state, host ID and optional active/queued/executing counters. |
-| Checkpoint | Membership policy, removal intent, drain/membership confirmation times and exact authorized from/to reduction. |
-| Recovery | Last sanitized error, route-restoration authorization, consumed retry token and durable `unplannedTermination` marker. |
-| Terminal | Completion time; retain the active or most recent operation, not an unlimited history. |
+| `operationId`, `attempt` | Stable target-operation ID; attempt starts at one. |
+| `observedGeneration`, `requestedReplicas`, `heldReplicas` | Evaluated group generation, desired count and pre-reduction live count. |
+| `target` | Pod name/UID/ordinal/FQDN/host ID, group and parent identity, StatefulSet UID and storage mode. |
+| `phase`, `resumePhase`, `reason`, `message` | Current phase, safe recovery phase and actionable explanation. |
+| `timeoutSeconds`, `startedAt`, `deadline`, `lastTransitionTime` | Attempt timing and last phase change. |
+| `lastObservationTime`, `nextRetryAt`, `retryCount` | Latest monitoring attempt and transient backoff. |
+| `haproxy` | Observation state, configuration hash, serving/confirmed proxy counts, optional old-worker count and successful-check time. Detailed UID/process proof stays in reload reports. |
+| `marklogic` | Observation state, host ID, optional request/task counters and successful-check time. |
+| `lastError` | Sanitized component, reason, message and occurrence time. |
+| `retirementCheckpoint` | Drain observation time, membership policy/intent/outcome and exact authorized replica reduction. |
+| `trafficRestoreAuthorized` | Verified cancellation may restore routing; revoked if target health/identity subsequently fails verification. |
+| `unplannedTermination` | Durable degraded-cleanup marker for an externally terminating bound target; never proves traffic or work drained. |
+| `lastHandledRetryToken`, `completedAt` | Deduplicated explicit retry and terminal time. Only the active or most recent operation is retained. |
 
 Observation states are `Unknown`, `Verified` and `NotApplicable`. Unknown
 counters are absent, not zero. MarkLogic `NotApplicable` is limited to verified
@@ -384,22 +453,40 @@ in section 4.2.
 After checkpoint consumption, readiness becomes false with
 `RetirementCommitted`. Unrelated conditions and dynamic-host readiness must
 remain intact. Legacy separate HAProxy/MarkLogic drain conditions must not
-retain stale success alongside the unified conditions.
+retain stale success alongside the unified conditions: the workflow removes
+`DynamicHAProxyDrained` and `DynamicMarkLogicDrained` conditions.
+`DynamicHostsReady` remains independent. Child watch predicates admit
+routing/blocker transitions without reconciling on every counter update.
+
+### Events
 
 Events follow durable transitions and include operation, attempt and target
 identity. Counter-only polls must not emit repeated events. Events expire and
 are best-effort; status is authoritative.
 
-Representative normal reasons include `DynamicDrainStarted`,
-`DynamicHAProxyDrained`, `DynamicDrainWaitingForWork`, `DynamicHostRetired`,
+Normal reasons: `DynamicDrainStarted`, `DynamicHAProxyDrained`,
+`DynamicDrainWaitingForWork`, `DynamicDrainReady`, `DynamicHostRetired`,
 `DynamicPodDeletionAuthorized`, `DynamicDrainCompleted`,
-`DynamicDrainRetryRequested` and `DynamicDrainCancelled`.
+`DynamicDrainRecovered`, `DynamicDrainRetryRequested`,
+`DynamicDrainCancelling` and `DynamicDrainCancelled`.
 
-Warning reasons distinguish proxy verification, unavailable/authentication or
-incomplete MarkLogic status, identity changes, membership removal, pod deletion,
-unsafe PVC retention, timeout, cancellation failure and unplanned termination.
-The [drain reference](./dynamic-enode-graceful-drain.md#events) lists the exact
-reason strings and recovery actions.
+Warning reasons and recovery:
+
+| Reason | Handling |
+| --- | --- |
+| `DynamicHAProxyVerificationFailed` | Keep exclusion; repair reload/report/coverage and reverify. |
+| `DynamicMarkLogicStatusUnavailable` | Retry monitoring; an unavailable host is not empty. |
+| `DynamicDrainStatusIncomplete` | Fix missing/malformed observations; require complete fresh evidence. |
+| `DynamicDrainAuthenticationFailed` | Repair credentials/privileges; no automatic server-authentication changes. |
+| `DynamicDrainIdentityChanged` | Latch blocked; require explicit retry or cancellation, without abandoning committed identity. An exact already terminating target can enter the degraded-cleanup exception. |
+| `DynamicHostRetirementFailed` | Reobserve membership before retrying uncertain removal. |
+| `DynamicPodDeletionFailed` | Read exact StatefulSet/pod outcome; never decrement twice. |
+| `DynamicDrainPVCNotRetained` | Wait for Retain policies and safe PVC ownership. |
+| `DynamicDrainTimedOut` | Latch blocked; require explicit retry or cancellation for planned drain. Never force deletion; an already terminating target can enter degraded cleanup. |
+| `DynamicDrainCancellationFailed` | Keep/reinstate exclusion until original membership, health and routing are verified. |
+| `DynamicDrainUnplannedTermination` | Warn that graceful draining is not guaranteed. For the exact already terminating target, perform storage-specific membership cleanup, one replica reduction and release only the operator's finalizer. |
+
+An event cannot substitute for a durable checkpoint.
 
 ## 8. Restart, upgrade and security requirements
 
@@ -415,6 +502,29 @@ reason strings and recovery actions.
 - Use configured credentials and existing Basic/Digest and TLS behavior.
 - Bound response sizes and sanitize errors; never persist credentials or query text.
 - Do not erase active status or remove finalizers as a recovery shortcut.
+
+### Upgrade and legacy checkpoint migration
+
+1. Install updated native **or** Helm group and cluster CRDs first. Helm does
+   not necessarily upgrade CRDs automatically; verify the installed schema
+   retains the new status/configuration fields.
+2. Upgrade the operator and compatible HAProxy reloader/report protocol.
+   Legacy/missing process-bound reports block draining rather than weakening
+   verification. Pod-template migration still requires its own rollout.
+3. The first reconciliation automatically converts legacy flat checkpoints.
+   Migration validates identity using uncached reads and verifies the persisted
+   schema round-trip. That pass performs no DELETE, replica reduction or
+   finalizer release.
+
+Legacy `Prepared` resumes fresh HAProxy/work verification. `RemovingHost`
+preserves uncertain removal intent. Legacy `DeletingPod` preserves exact
+reduction intent and recognizes an already-applied reduction without another
+decrement. Invalid, pruned or unwritable records are preserved and surfaced
+as errors, not silently reset.
+
+There is no supported downgrade to the old binary during an active
+new-format operation. Resolve active operations before planning rollback;
+do not assume legacy fields make new operations understandable to old code.
 
 ## 9. Acceptance criteria and verification
 
@@ -446,6 +556,22 @@ Verification evidence for the implementation includes changed-package race
 tests, operator build, controller/API coverage for planned retirement and HPA
 scale behavior, and compilation/registration of teardown and HPA E2E scenarios.
 
+Unit/schema coverage includes old/new checkpoint preservation, automatic
+migration, defaults/ranges, independent targets, missing/stale proxy proof,
+busy/malformed workload, identity replacement, timeout/retry/cancellation,
+uncertain DELETE/replica outcomes, PVC ownership and finalizer preservation.
+Focused envtest coverage also verifies planned deletion after work completes
+and externally initiated deletion of a busy target using real API finalizer
+semantics and a fake MarkLogic client.
+
+A live test on `ml-test` in namespace `ml` verified PVC-backed `enode` scale
+2 -> 1 -> 2 with controlled read-only queries. HAProxy excluded the target
+and waited for its old worker without restarting the proxy pod. The operator
+then held replicas while MarkLogic reported an active request, removed only
+`enode-1` after zero-work verification, and retained its PVC and membership.
+Scale-up reused the same PVC, volume and host ID; both replicas and proxy routing
+recovered, and unrelated pods were unchanged.
+
 The migrated Management API client was also exercised read-only against both
 dynamic hosts in namespace `ml`: 17 GETs, all on port 8002, verified identity,
 zero-work observations, group mismatch, explicit absence and rebound-name
@@ -456,7 +582,56 @@ The disposable-cluster E2E scenarios assert real busy requests and nonzero
 queued/executing tasks, timeout/retry, cancellation, EmptyDir removal and PVC
 reuse. They have been compiled, but have not yet been executed against a
 cluster. Therefore the idle live REST check is not evidence of a successful
-live task-backlog drain.
+live task-backlog drain. Task counters were also zero during the earlier live
+PVC scale test.
 
-Envtest does not supply StatefulSet, HPA or garbage-
-collection controllers and cannot replace those live integration scenarios.
+Use `make e2e-test-dynamic-drain` or its `-local` wrapper; Jenkins exposes the
+fresh Minikube `dynamic-drain` selector. See
+[test instructions](../../test/README.md#dynamic-graceful-teardown).
+Automated live runtime validation, reload-overlap fault scenarios, broader
+restart/failure paths and uncertain live outcomes still need exercising before
+production rollout.
+
+Envtest does not supply StatefulSet, HPA or garbage-collection controllers and
+cannot replace those live integration scenarios.
+
+## 10. Read-only diagnostics
+
+Management API host status identifies dynamic hosts through
+`status-properties.status-detail.is-dynamic.value`. Cross-reference the
+ID/FQDN and group relation with the group listing and Kubernetes UID;
+presence alone is not proof of health or drain.
+
+Using a protected local credential store and trusted TLS origin:
+
+```sh
+curl --anyauth --netrc --get "$MANAGE_URL/manage/v2/hosts" \
+  --data-urlencode "group-id=$GROUP_NAME" \
+  --data-urlencode 'view=status' --data-urlencode 'format=json'
+
+curl --anyauth --netrc --get "$MANAGE_URL/manage/v2/requests" \
+  --data-urlencode "group-id=$GROUP_NAME" \
+  --data-urlencode "host-id=$HOST_ID" --data-urlencode 'format=json'
+
+curl --anyauth --netrc --get "$MANAGE_URL/manage/v2/hosts/$HOST_ID" \
+  --data-urlencode 'view=status' --data-urlencode 'format=json'
+
+curl --anyauth --netrc --get "$MANAGE_URL/manage/v2/servers/TaskServer" \
+  --data-urlencode "group-id=$GROUP_NAME" \
+  --data-urlencode "host-id=$HOST_ID" \
+  --data-urlencode 'view=status' --data-urlencode 'format=json'
+```
+
+`MANAGE_URL` normally uses port 8002. Do not put credentials in command lines
+or artifacts. Host records are under
+`host-status-list.status-list-items.status-list-item`; request totals are
+under `request-default-list.list-summary.total-requests.value`, with listed
+entries and their `item-properties.request-state.value` under `list-items`.
+Treat IDs as strings and avoid logging request bodies/text.
+
+Task Server counters are under `server-status.status-properties`. Inspect
+`queue-size.value`, `threads.value` and `host-detail[].requests-count.value`,
+not `queue-limit` or `max-threads`. Verify the response contains exactly the
+selected host and group, not a group-wide aggregate. These diagnostics alone
+are not the production drain predicate: fresh identity, Kubernetes and HAProxy
+checks are also required.

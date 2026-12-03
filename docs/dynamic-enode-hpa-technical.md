@@ -11,9 +11,8 @@ MarkLogic 12+ is required for dynamic hosts.
 Read the [customer/developer guide](./dynamic-enode-hpa-guide.md) for deployable
 configuration, the
 [teardown functional specification](./spec/dynamic-enode-teardown-functional-spec.md)
-for requirements and acceptance criteria, and the
-[drain reference](./spec/dynamic-enode-graceful-drain.md)
-for the complete state machine and checkpoint contract.
+for requirements, acceptance criteria, the state machine, checkpoint contract
+and operational reference.
 
 ### Replica ownership
 
@@ -274,7 +273,7 @@ rejoined with another ID blocks the operation. No App Services listener or
 arbitrary evaluation privilege is required for teardown. Application listeners
 are independent of monitoring. See the
 [workload client](../pkg/mlmanage/workload.go) and
-[existing manual investigation](./spec/dynamic-enode-graceful-drain.md).
+[read-only diagnostics](./spec/dynamic-enode-teardown-functional-spec.md#10-read-only-diagnostics).
 
 For a blocked attempt, after addressing its cause:
 

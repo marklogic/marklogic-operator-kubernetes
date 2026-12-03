@@ -70,12 +70,18 @@ kubectl get pods -n marklogic-operator-system
 kubectl get crd -n marklogic-operator-system | grep 'marklogic'
 ```
 
-### Dynamic E-node autoscaling
+### Dynamic E-node autoscaling and teardown
 
-For dynamic E-node autoscaling and safe scale-in, see the
+Dynamic E-nodes require MarkLogic 12 or later. Opted-in HPAs target the
+`MarklogicGroup` through its `/scale` endpoint; the operator safely realizes
+the requested capacity.
+
+For autoscaling configuration and an `autoscaling/v2` HPA example, see the
 [administrator/engineering guide](./docs/dynamic-enode-hpa-technical.md) and
-[application developer guide](./docs/dynamic-enode-hpa-guide.md), including
-opt-in configuration and an `autoscaling/v2` HPA example.
+[application developer guide](./docs/dynamic-enode-hpa-guide.md). The consolidated
+[teardown specification and operational reference](./docs/spec/dynamic-enode-teardown-functional-spec.md)
+covers requirements, state transitions, checkpoints, recovery, diagnostics and
+validation boundaries.
 
 ### HAProxy configuration hot reload
 
@@ -149,7 +155,8 @@ proof that connections have finished.
 **Dynamic scale-in.** A durable operation drains one highest-ordinal pod at a time,
 independently of busy lower ordinals. It verifies HAProxy exclusion and natural
 old-worker completion, then checks host-specific requests and queued/executing
-Task Server work through the bootstrap APIs using Basic or Digest authentication.
+Task Server work through the bootstrap Management API on port 8002 using Basic
+or Digest authentication.
 Fresh identity, workload and routing checks precede irreversible actions; unavailable
 evidence never means idle. EmptyDir membership is removed and absence confirmed;
 PVC-backed membership and PVC contents are retained, with `Retain` policies and
@@ -168,6 +175,18 @@ scale-in/out test confirmed PVC reuse. Cluster-scoped automated teardown tests
 cover PVC/emptyDir, busy requests/tasks, timeout/retry and cancellation; they are
 compile-checked but not yet run against a cluster. Broader fault scenarios remain
 deferred.
+
+If the active target is externally deleted or evicted before the replica patch,
+including after authorization or during timeout/cancellation, the operator
+emits `DynamicDrainUnplannedTermination` and persists
+`status.dynamic.drain.unplannedTermination: true`. It performs identity-bound,
+storage-aware cleanup, completes the single recorded reduction and releases
+only its own finalizer. Identity and PVC-retention protections still apply,
+but the graceful deadline and HAProxy/work gates do not strand an already
+terminating target. This is degraded cleanup, not a successful graceful drain;
+raised desired capacity is restored through normal scaling afterward.
+Focused envtest coverage verifies externally initiated deletion of a busy
+target using a fake MarkLogic client; it is not a live eviction test.
 
 Removing a previously generated `hard-stop-after` is itself a hot reload. Workers
 already started with that directive retain their original policy; it cannot be
