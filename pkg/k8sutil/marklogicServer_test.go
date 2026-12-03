@@ -95,12 +95,23 @@ func TestMarklogicClusterReconcileOwnerReferences(t *testing.T) {
 				}
 				if replicas == 1 {
 					group.Annotations[volumeAttributesClassAdmissionRetryAnnotation] = "after-admission-repair"
+					group.Annotations[DynamicDrainRetryAnnotation] = "op/1"
+					group.Finalizers = []string{dynamicGroupCleanupFinalizer}
 					if err := apiClient.Update(ctx, group); err != nil {
 						t.Fatal(err)
 					}
-				} else if group.Annotations[volumeAttributesClassAdmissionRetryAnnotation] != "after-admission-repair" {
-					t.Fatal("unrelated parent updates must preserve the group's explicit admission retry token")
+				} else {
+					if group.Annotations[volumeAttributesClassAdmissionRetryAnnotation] != "after-admission-repair" || group.Annotations[DynamicDrainRetryAnnotation] != "op/1" {
+						t.Fatal("unrelated parent updates must preserve the group's explicit retry tokens")
+					}
+					if len(group.Finalizers) != 1 || group.Finalizers[0] != dynamicGroupCleanupFinalizer {
+						t.Fatalf("parent updates must preserve the group's finalizers, got %v", group.Finalizers)
+					}
 				}
+			}
+			// An unchanged parent must not update the child again.
+			if _, err := clusterContext.ReconsileMarklogicCluster(); err != nil {
+				t.Fatal(err)
 			}
 			if creates != 1 || updates != 1 || apiReads != 0 {
 				t.Fatalf("expected one create/update using the reconciled parent and cached client: creates=%d updates=%d apiReads=%d", creates, updates, apiReads)

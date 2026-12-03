@@ -11,6 +11,10 @@ import (
 func (oc *OperatorContext) ReconsileMarklogicGroupHandler() (reconcile.Result, error) {
 	var resizeWait reconcile.Result
 	outcome, reconcileErr := oc.reconcileMarklogicGroup(&resizeWait)
+	scaleErr := oc.observeGroupScale()
+	if scaleErr != nil {
+		oc.ReqLogger.Error(scaleErr, "Failed to observe MarkLogicGroup scale")
+	}
 	unusedResult, unusedErr := oc.observeUnusedPrecreatedPVCs()
 	progressResult, progressErr := oc.observeVolumeAttributesClasses(reconcileErr)
 	for _, observation := range []reconcile.Result{resizeWait, unusedResult, progressResult} {
@@ -18,7 +22,7 @@ func (oc *OperatorContext) ReconsileMarklogicGroupHandler() (reconcile.Result, e
 			outcome.RequeueAfter = observation.RequeueAfter
 		}
 	}
-	return outcome, errors.Join(reconcileErr, unusedErr, progressErr)
+	return outcome, errors.Join(reconcileErr, unusedErr, progressErr, scaleErr)
 }
 
 // reconcileMarklogicGroup runs the reconcile steps; a deferred volume resize is reported through resizeWait.
@@ -32,6 +36,10 @@ func (oc *OperatorContext) reconcileMarklogicGroup(resizeWait *reconcile.Result)
 			return dynamicResult.Output()
 		}
 		return reconcile.Result{Requeue: true}, nil
+	}
+
+	if step := oc.migrateLegacyDynamicDrain(); step.Completed() {
+		return step.Output()
 	}
 
 	if result := oc.ReconcileServices(); result.Completed() {
@@ -88,6 +96,7 @@ func (cc *ClusterContext) ReconsileMarklogicClusterHandler() (reconcile.Result, 
 	// Object storage is independent of the core steps: it always runs once the cluster context exists.
 	outcome.add(cc.ReconcileObjectStorage())
 	outcome.add(cc.observeVolumeAttributesClasses())
+	outcome.addStep(cc.ReconcileDynamicScaleInCondition())
 	return outcome.output()
 }
 

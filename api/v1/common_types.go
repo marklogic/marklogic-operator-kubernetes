@@ -31,10 +31,34 @@ const (
 )
 
 type DynamicGroupConfig struct {
+	// Autoscaling delegates replica ownership to an external autoscaler.
+	// +optional
+	Autoscaling *DynamicAutoscalingConfig `json:"autoscaling,omitempty"`
 	// +kubebuilder:default:="PT15M"
 	// +kubebuilder:validation:Pattern="^$|^P(?:[0-9]+Y)?(?:[0-9]+M)?(?:[0-9]+W)?(?:[0-9]+D)?(?:T(?:[0-9]+H)?(?:[0-9]+M)?(?:[0-9]+(?:\\.[0-9]+)?S)?)?$"
 	// +kubebuilder:validation:XValidation:rule="self == '' || (self != 'P' && self != 'PT')",message="tokenDuration must include at least one ISO-8601 duration component"
 	TokenDuration string `json:"tokenDuration,omitempty"`
+	// DrainTimeoutSeconds bounds how long one planned scale-in operation may wait for its dynamic host
+	// to drain. A timeout blocks the operation; it never authorizes pod deletion.
+	// The value is captured when an operation attempt starts.
+	// +kubebuilder:default:=300
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	DrainTimeoutSeconds *int32 `json:"drainTimeoutSeconds,omitempty"`
+	// DrainPollIntervalSeconds is the interval between drain observations while work is still running.
+	// Transient failures back off exponentially from this interval up to 30 seconds.
+	// +kubebuilder:default:=5
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=60
+	// +optional
+	DrainPollIntervalSeconds *int32 `json:"drainPollIntervalSeconds,omitempty"`
+}
+
+type DynamicAutoscalingConfig struct {
+	// Enabled preserves externally managed child replicas during parent reconciliation.
+	// +kubebuilder:default:=false
+	Enabled bool `json:"enabled,omitempty"`
 }
 
 // Storage is the inteface to add pvc and pv support in marklogic

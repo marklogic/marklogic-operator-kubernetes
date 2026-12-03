@@ -30,10 +30,12 @@ type PodStatus struct {
 	Phase       string `json:"phase"`
 	Hash        string `json:"hash"`
 	WorkerPID   int    `json:"workerPID,omitempty"`
-	// OldWorkers counts workers of earlier configurations that are still draining
-	// connections; hard-stop-after bounds how long they may linger.
-	OldWorkers int    `json:"oldWorkers,omitempty"`
-	Message    string `json:"message,omitempty"`
+	// Old workers must finish naturally; their presence prevents node retirement.
+	OldWorkers        int        `json:"oldWorkers,omitempty"`
+	ProcessesVerified bool       `json:"processesVerified,omitempty"`
+	ObservedAt        *time.Time `json:"observedAt,omitempty"`
+	PodUID            string     `json:"podUID,omitempty"`
+	Message           string     `json:"message,omitempty"`
 }
 
 // WatchConfig says where the Kubernetes API, the pod's identity and the files the loop
@@ -41,6 +43,7 @@ type PodStatus struct {
 type WatchConfig struct {
 	APIHost, APIPort string
 	Namespace, Pod   string
+	PodUID           string
 	APITokenDir      string
 	CandidateDir     string
 	HealthDir        string
@@ -52,6 +55,7 @@ func Watch(ctx context.Context, r Reloader) error {
 	return WatchWith(ctx, r, WatchConfig{
 		APIHost: os.Getenv("KUBERNETES_SERVICE_HOST"), APIPort: os.Getenv("KUBERNETES_SERVICE_PORT"),
 		Namespace: os.Getenv("POD_NAMESPACE"), Pod: os.Getenv("POD_NAME"),
+		PodUID:      os.Getenv("POD_UID"),
 		APITokenDir: APITokenDir, CandidateDir: CandidateDir, HealthDir: HealthDir, Tick: time.Second,
 	})
 }
@@ -127,6 +131,8 @@ type watcher struct {
 	idle      idleState
 
 	workerPID, oldWorkers int
+	observedAt            *time.Time
+	processError          string
 }
 
 func newWatcher(ctx context.Context, r Reloader, cfg WatchConfig) (*watcher, error) {
@@ -158,7 +164,7 @@ func newWatcher(ctx context.Context, r Reloader, cfg WatchConfig) (*watcher, err
 	w.source = &candidateSource{
 		client: client, url: configMapURL(CandidateMap), tokenPath: w.tokenPath, dir: cfg.CandidateDir, now: time.Now,
 	}
-	w.workerPID, w.oldWorkers = currentWorker(ctx, r)
+	w.observeHAProxy(ctx)
 	return w, nil
 }
 
@@ -237,8 +243,15 @@ func (w *watcher) recoverInterrupted(ctx context.Context) error {
 
 // observeHAProxy records the worker and detects a restart of the HAProxy container.
 func (w *watcher) observeHAProxy(ctx context.Context) {
-	if pid, old := currentWorker(ctx, w.r); pid != 0 {
+	if pid, old, err := currentWorker(ctx, w.r); err == nil {
 		w.workerPID, w.oldWorkers = pid, old
+		now := time.Now().UTC()
+		w.observedAt, w.processError = &now, ""
+		w.log.clear("processes")
+	} else {
+		w.workerPID, w.oldWorkers, w.observedAt = 0, 0, nil
+		w.processError = err.Error()
+		w.log.report("processes", err, "observing HAProxy workers")
 	}
 	// Only a container restart justifies processing a transaction again. A new worker PID
 	// is what every reload produces, including a failed activation, and treating it as a
@@ -268,8 +281,16 @@ func (w *watcher) convergeIdle(ctx context.Context, c candidate) {
 			w.idle = idleState{}
 		}
 	}
-	w.steady.report(ctx, w.client, w.statusURL, w.tokenPath, w.cfg.Pod,
-		steadyStatus(w.r, c, w.idle.err, w.workerPID, w.oldWorkers))
+	w.observeHAProxy(ctx)
+	status := steadyStatus(w.r, c, w.idle.err, w.workerPID, w.oldWorkers)
+	if status != nil {
+		status.PodUID, status.ObservedAt = w.cfg.PodUID, w.observedAt
+		status.ProcessesVerified = w.observedAt != nil
+		if w.processError != "" {
+			status.Message = w.processError
+		}
+	}
+	w.steady.report(ctx, w.client, w.statusURL, w.tokenPath, w.cfg.Pod, status)
 }
 
 // processTransaction acts on the candidate's phase once and reports the outcome.
@@ -438,22 +459,25 @@ func steadyStatus(r Reloader, c candidate, applyError string, workerPID, oldWork
 	return status
 }
 
-// steadyReporter publishes steady-state status only when it changes.
+// Steady reports include a heartbeat so an unavailable observer cannot look drained.
 type steadyReporter struct {
-	last    string
-	lastErr string
+	last     string
+	lastErr  string
+	lastSent time.Time
 }
 
 func (s *steadyReporter) report(ctx context.Context, client *http.Client, statusURL, tokenPath, pod string, status *PodStatus) {
 	if status == nil {
 		return
 	}
-	fingerprint, err := json.Marshal(status)
+	comparable := *status
+	comparable.ObservedAt = nil
+	fingerprint, err := json.Marshal(comparable)
 	if err != nil {
 		logf("haproxy-reloader: encoding steady-state status: %v", err)
 		return
 	}
-	if string(fingerprint) == s.last {
+	if string(fingerprint) == s.last && time.Since(s.lastSent) < 5*time.Second {
 		return
 	}
 	if err := patchPodStatus(ctx, client, statusURL, tokenPath, pod, *status); err != nil {
@@ -464,6 +488,7 @@ func (s *steadyReporter) report(ctx context.Context, client *http.Client, status
 		return
 	}
 	s.last, s.lastErr = string(fingerprint), ""
+	s.lastSent = time.Now()
 }
 
 // reconcileIdle converges a restarted HAProxy on the committed configuration.
@@ -485,14 +510,10 @@ func reconcileIdle(ctx context.Context, r Reloader, c candidate) error {
 	return r.Apply(opCtx, c.config)
 }
 
-func currentWorker(ctx context.Context, r Reloader) (pid, old int) {
+func currentWorker(ctx context.Context, r Reloader) (pid, old int, err error) {
 	workerCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	pid, old, err := r.Processes(workerCtx)
-	if err != nil {
-		return 0, 0
-	}
-	return pid, old
+	return r.Processes(workerCtx)
 }
 
 func patchPodStatus(ctx context.Context, client *http.Client, endpoint, tokenPath, pod string, status PodStatus) error {

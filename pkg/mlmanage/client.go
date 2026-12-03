@@ -24,6 +24,8 @@ import (
 )
 
 type Client interface {
+	WorkloadClient
+	HostRetirementClient
 	ListHostsStatus(ctx context.Context) ([]HostStatus, error)
 	GetHostGroupName(ctx context.Context, hostName string) (string, error)
 	GetGroup(ctx context.Context, groupName string) (GroupInfo, error)
@@ -35,6 +37,7 @@ type Client interface {
 	RequestDynamicHostToken(ctx context.Context, clusterName, groupName, hostFQDN, duration string) (string, error)
 	JoinDynamicHost(ctx context.Context, hostFQDN, token string) error
 	ListGroupHosts(ctx context.Context, groupName string) ([]GroupHost, error)
+	GetHostOnline(ctx context.Context, hostID string) (bool, error)
 	RemoveDynamicHost(ctx context.Context, clusterName, hostID string) error
 	ImportCertificateAuthority(ctx context.Context, authorityPEM string) error
 	EnsureOAuthExternalSecurity(ctx context.Context, config OAuthExternalSecurityConfig) error
@@ -454,7 +457,15 @@ func (c *managementClient) ListGroupHosts(ctx context.Context, groupName string)
 	}
 
 	var payload any
-	if err := json.Unmarshal(data, &payload); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&payload); err != nil {
+		return nil, err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("unexpected extra JSON value in group hosts response")
+		}
 		return nil, err
 	}
 	items := extractHostItems(payload)
@@ -774,20 +785,104 @@ func (c *managementClient) doRequestWithAuth(ctx context.Context, method, endpoi
 		return resp, nil
 	}
 
-	digestHeader := buildDigestAuthorizationHeader(resp.Header.Get("WWW-Authenticate"), method, req.URL.RequestURI(), c.username, c.password)
-	if digestHeader == "" {
+	digestHeader := ""
+	basicOffered := false
+	for _, field := range resp.Header.Values("WWW-Authenticate") {
+		for _, challenge := range splitAuthChallenges(field) {
+			digestHeader = buildDigestAuthorizationHeader(challenge, method, req.URL.RequestURI(), c.username, c.password)
+			if digestHeader != "" {
+				break
+			}
+			scheme := strings.Fields(challenge)
+			if len(scheme) > 0 && strings.EqualFold(scheme[0], "Basic") {
+				basicOffered = true
+			}
+		}
+		if digestHeader != "" {
+			break
+		}
+	}
+	if digestHeader == "" && !basicOffered {
 		return resp, nil
 	}
 	if closeErr := resp.Body.Close(); closeErr != nil {
 		return nil, closeErr
 	}
 
-	digestReq, err := newRequest(ctx, method, endpoint, headers, body)
+	authReq, err := newRequest(ctx, method, endpoint, headers, body)
 	if err != nil {
 		return nil, err
 	}
-	digestReq.Header.Set("Authorization", digestHeader)
-	return c.httpClient.Do(digestReq)
+	if digestHeader != "" {
+		authReq.Header.Set("Authorization", digestHeader)
+	} else {
+		authReq.SetBasicAuth(c.username, c.password)
+	}
+	return c.httpClient.Do(authReq)
+}
+
+// Commas separate both challenges and their parameters; only a token not followed
+// by '=' starts a new challenge.
+func splitAuthChallenges(field string) []string {
+	parts, ok := splitAuthCommaList(field)
+	if !ok {
+		return nil
+	}
+	var challenges []string
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		end := 0
+		for end < len(part) && isAuthTokenChar(part[end]) {
+			end++
+		}
+		if end == 0 {
+			return nil
+		}
+		rest := strings.TrimLeft(part[end:], " \t")
+		if strings.HasPrefix(rest, "=") {
+			if len(challenges) == 0 {
+				return nil
+			}
+			challenges[len(challenges)-1] += ", " + part
+			continue
+		}
+		if end < len(part) && part[end] != ' ' && part[end] != '\t' {
+			return nil
+		}
+		challenges = append(challenges, part)
+	}
+	return challenges
+}
+
+func isAuthTokenChar(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' ||
+		strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c))
+}
+
+func splitAuthCommaList(value string) ([]string, bool) {
+	var parts []string
+	start := 0
+	quoted, escaped := false, false
+	for i := 0; i < len(value); i++ {
+		switch {
+		case escaped:
+			escaped = false
+		case quoted && value[i] == '\\':
+			escaped = true
+		case value[i] == '"':
+			quoted = !quoted
+		case value[i] == ',' && !quoted:
+			parts = append(parts, value[start:i])
+			start = i + 1
+		}
+	}
+	if quoted || escaped {
+		return nil, false
+	}
+	return append(parts, value[start:]), true
 }
 
 func newRequest(ctx context.Context, method, endpoint string, headers map[string]string, body []byte) (*http.Request, error) {
@@ -825,7 +920,7 @@ func buildDigestAuthorizationHeader(wwwAuthenticate, method, uri, username, pass
 		return ""
 	}
 	qop := chooseQOP(params["qop"])
-	if qop != "" && qop != "auth" {
+	if _, offered := params["qop"]; offered && qop == "" {
 		return ""
 	}
 
@@ -848,17 +943,17 @@ func buildDigestAuthorizationHeader(wwwAuthenticate, method, uri, username, pass
 	}
 
 	fields := []string{
-		`Digest username="` + username + `"`,
-		`realm="` + realm + `"`,
-		`nonce="` + nonce + `"`,
-		`uri="` + uri + `"`,
-		`response="` + response + `"`,
+		"Digest username=" + quoteAuthValue(username),
+		"realm=" + quoteAuthValue(realm),
+		"nonce=" + quoteAuthValue(nonce),
+		"uri=" + quoteAuthValue(uri),
+		"response=" + quoteAuthValue(response),
 	}
 	if qop != "" {
 		fields = append(fields, "qop="+qop, "nc="+nc, `cnonce="`+cnonce+`"`)
 	}
 	if opaque := params["opaque"]; opaque != "" {
-		fields = append(fields, `opaque="`+opaque+`"`)
+		fields = append(fields, "opaque="+quoteAuthValue(opaque))
 	}
 	if algorithm != "" {
 		fields = append(fields, "algorithm="+algorithm)
@@ -866,13 +961,22 @@ func buildDigestAuthorizationHeader(wwwAuthenticate, method, uri, username, pass
 	return strings.Join(fields, ", ")
 }
 
+func quoteAuthValue(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	value = strings.ReplaceAll(value, `"`, `\"`)
+	return `"` + value + `"`
+}
+
 func parseDigestChallenge(header string) map[string]string {
 	header = strings.TrimSpace(header)
-	if !strings.HasPrefix(strings.ToLower(header), "digest ") {
+	separator := strings.IndexAny(header, " \t")
+	if separator < 0 || !strings.EqualFold(header[:separator], "digest") {
 		return nil
 	}
-	header = strings.TrimSpace(header[len("Digest "):])
-	parts := strings.Split(header, ",")
+	parts, ok := splitAuthCommaList(header[separator+1:])
+	if !ok {
+		return nil
+	}
 	params := make(map[string]string, len(parts))
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
@@ -881,11 +985,34 @@ func parseDigestChallenge(header string) map[string]string {
 		}
 		key, value, ok := strings.Cut(part, "=")
 		if !ok {
-			continue
+			return nil
 		}
 		key = strings.ToLower(strings.TrimSpace(key))
 		value = strings.TrimSpace(value)
-		value = strings.Trim(value, `"`)
+		if key == "" || value == "" {
+			return nil
+		}
+		if value[0] == '"' {
+			if len(value) < 2 || value[len(value)-1] != '"' {
+				return nil
+			}
+			var decoded strings.Builder
+			for i := 1; i < len(value)-1; i++ {
+				if value[i] == '\\' {
+					i++
+					if i >= len(value)-1 {
+						return nil
+					}
+				} else if value[i] == '"' {
+					return nil
+				}
+				decoded.WriteByte(value[i])
+			}
+			value = decoded.String()
+		}
+		if _, exists := params[key]; exists {
+			return nil
+		}
 		params[key] = value
 	}
 	if len(params) == 0 {
@@ -1105,6 +1232,8 @@ func toString(value any) string {
 	switch v := value.(type) {
 	case string:
 		return v
+	case json.Number:
+		return v.String()
 	case float64:
 		return fmt.Sprintf("%g", v)
 	case bool:
