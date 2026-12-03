@@ -32,6 +32,7 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1218,14 +1219,11 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				return err == nil && createdCR.Status.Dynamic != nil && createdCR.Status.Dynamic.Phase == "Idle" && createdCR.Status.Dynamic.ReadyReplicas == 2
 			}, cleanupTimeout, interval).Should(BeTrue())
 
+			livePod := bindDynamicPodToStatefulSet(ctx, dynamicNamespace, dynamicName, dynamicName+"-1")
 			oneReplica := int32(1)
 			Expect(k8sClient.Get(ctx, dynamicNsName, createdCR)).Should(Succeed())
 			createdCR.Spec.Replicas = &oneReplica
 			Expect(k8sClient.Update(ctx, createdCR)).Should(Succeed())
-
-			deletingPod := &corev1.Pod{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: dynamicName + "-1", Namespace: dynamicNamespace}, deletingPod)).Should(Succeed())
-			Expect(k8sClient.Delete(ctx, deletingPod)).Should(Succeed())
 
 			Eventually(func() bool {
 				callsMu.Lock()
@@ -1238,10 +1236,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				return false
 			}, cleanupTimeout, interval).Should(BeTrue())
 
-			Eventually(func() bool {
-				err := k8sClient.Get(ctx, types.NamespacedName{Name: dynamicName + "-1", Namespace: dynamicNamespace}, &corev1.Pod{})
-				return err != nil
-			}, cleanupTimeout, interval).Should(BeTrue())
+			deleteDynamicPodAfterScaleDown(ctx, livePod, 1)
 
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, dynamicNsName, createdCR)
@@ -1298,14 +1293,11 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				return err == nil && createdCR.Status.Dynamic != nil && createdCR.Status.Dynamic.Phase == "Idle" && createdCR.Status.Dynamic.ReadyReplicas == 2
 			}, cleanupTimeout, interval).Should(BeTrue())
 
+			livePod := bindDynamicPodToStatefulSet(ctx, dynamicNamespace, dynamicName, dynamicName+"-1")
 			oneReplica := int32(1)
 			Expect(k8sClient.Get(ctx, dynamicNsName, createdCR)).Should(Succeed())
 			createdCR.Spec.Replicas = &oneReplica
 			Expect(k8sClient.Update(ctx, createdCR)).Should(Succeed())
-
-			deletingPod := &corev1.Pod{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: dynamicName + "-1", Namespace: dynamicNamespace}, deletingPod)).Should(Succeed())
-			Expect(k8sClient.Delete(ctx, deletingPod)).Should(Succeed())
 
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, dynamicNsName, createdCR)
@@ -1325,6 +1317,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				defer callsMu.Unlock()
 				return len(removeHostCalls) == 0
 			}, 2*time.Second, interval).Should(BeTrue())
+			deleteDynamicPodAfterScaleDown(ctx, livePod, 1)
 		})
 
 		It("Should apply storage-aware scale-to-zero behavior", func() {
@@ -1379,6 +1372,8 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				return errOne == nil && errTwo == nil && emptyDirCR.Status.Dynamic != nil && pvcCR.Status.Dynamic != nil && emptyDirCR.Status.Dynamic.ReadyReplicas == 1 && pvcCR.Status.Dynamic.ReadyReplicas == 1
 			}, cleanupTimeout, interval).Should(BeTrue())
 
+			emptyDirPod := bindDynamicPodToStatefulSet(ctx, emptyDirNamespace, emptyDirName, emptyDirName+"-0")
+			pvcPod := bindDynamicPodToStatefulSet(ctx, pvcNamespace, pvcName, pvcName+"-0")
 			zeroReplicas := int32(0)
 			Expect(k8sClient.Get(ctx, emptyDirNsName, emptyDirCR)).Should(Succeed())
 			emptyDirCR.Spec.Replicas = &zeroReplicas
@@ -1386,13 +1381,6 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Get(ctx, pvcNsName, pvcCR)).Should(Succeed())
 			pvcCR.Spec.Replicas = &zeroReplicas
 			Expect(k8sClient.Update(ctx, pvcCR)).Should(Succeed())
-
-			emptyDirPod := &corev1.Pod{}
-			pvcPod := &corev1.Pod{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: emptyDirName + "-0", Namespace: emptyDirNamespace}, emptyDirPod)).Should(Succeed())
-			Expect(k8sClient.Delete(ctx, emptyDirPod)).Should(Succeed())
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: pvcName + "-0", Namespace: pvcNamespace}, pvcPod)).Should(Succeed())
-			Expect(k8sClient.Delete(ctx, pvcPod)).Should(Succeed())
 
 			Eventually(func() []string {
 				callsMu.Lock()
@@ -1422,6 +1410,8 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				}
 				return false
 			}, cleanupTimeout, interval).Should(BeTrue())
+			deleteDynamicPodAfterScaleDown(ctx, emptyDirPod, 0)
+			deleteDynamicPodAfterScaleDown(ctx, pvcPod, 0)
 		})
 
 		It("Should remove retained PVC hosts during dynamic group deletion", func() {
@@ -1463,14 +1453,11 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				return err == nil && createdCR.Status.Dynamic != nil && createdCR.Status.Dynamic.ReadyReplicas == 1
 			}, cleanupTimeout, interval).Should(BeTrue())
 
+			livePod := bindDynamicPodToStatefulSet(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 			zeroReplicas := int32(0)
 			Expect(k8sClient.Get(ctx, dynamicNsName, createdCR)).Should(Succeed())
 			createdCR.Spec.Replicas = &zeroReplicas
 			Expect(k8sClient.Update(ctx, createdCR)).Should(Succeed())
-
-			deletingPod := &corev1.Pod{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: dynamicName + "-0", Namespace: dynamicNamespace}, deletingPod)).Should(Succeed())
-			Expect(k8sClient.Delete(ctx, deletingPod)).Should(Succeed())
 
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, dynamicNsName, createdCR)
@@ -1485,6 +1472,12 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				return false
 			}, cleanupTimeout, interval).Should(BeTrue())
 
+			deleteDynamicPodAfterScaleDown(ctx, livePod, 0)
+			callsMu.Lock()
+			capturedRemovals := append([]string(nil), removeHostCalls...)
+			callsMu.Unlock()
+			Expect(capturedRemovals).Should(BeEmpty(), "ordinary PVC scale-down must retain membership")
+			Expect(k8sClient.Get(ctx, dynamicNsName, createdCR)).Should(Succeed())
 			Expect(k8sClient.Delete(ctx, createdCR)).Should(Succeed())
 
 			Eventually(func() bool {
@@ -1500,7 +1493,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, dynamicNsName, &marklogicv1.MarklogicGroup{})
-				return err != nil
+				return apierrors.IsNotFound(err)
 			}, cleanupTimeout, interval).Should(BeTrue())
 		})
 
@@ -2478,6 +2471,73 @@ func findEnvVar(envVars []corev1.EnvVar, envName string) *corev1.EnvVar {
 		}
 	}
 	return nil
+}
+
+func bindDynamicPodToStatefulSet(ctx context.Context, namespace, groupName, podName string) *corev1.Pod {
+	sts := &appsv1.StatefulSet{}
+	groupKey := types.NamespacedName{Name: groupName, Namespace: namespace}
+	Eventually(func() error {
+		return k8sClient.Get(ctx, groupKey, sts)
+	}, timeout, interval).Should(Succeed())
+	group := &marklogicv1.MarklogicGroup{}
+	Expect(k8sClient.Get(ctx, groupKey, group)).Should(Succeed())
+	Expect(metav1.IsControlledBy(sts, group)).Should(BeTrue())
+	pod := &corev1.Pod{}
+	Eventually(func() error {
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: podName, Namespace: namespace}, pod); err != nil {
+			return err
+		}
+		pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}
+		return k8sClient.Update(ctx, pod)
+	}, timeout, interval).Should(Succeed())
+	return pod.DeepCopy()
+}
+
+// Envtest has no StatefulSet controller; simulate its deletion only after the operator reduces replicas.
+func deleteDynamicPodAfterScaleDown(ctx context.Context, original *corev1.Pod, replicas int32) {
+	owner := metav1.GetControllerOf(original)
+	Expect(owner).ShouldNot(BeNil())
+	groupKey := types.NamespacedName{Name: owner.Name, Namespace: original.Namespace}
+	podKey := ctrlclient.ObjectKeyFromObject(original)
+	operationID := ""
+	Eventually(func(g Gomega) {
+		group := &marklogicv1.MarklogicGroup{}
+		g.Expect(k8sClient.Get(ctx, groupKey, group)).Should(Succeed())
+		g.Expect(group.Status.Dynamic).ShouldNot(BeNil())
+		drain := group.Status.Dynamic.Drain
+		g.Expect(drain).ShouldNot(BeNil())
+		g.Expect(drain.Phase).Should(Equal(marklogicv1.DynamicDrainPhaseDeletingPod))
+		g.Expect(drain.OperationID).ShouldNot(BeEmpty())
+		g.Expect(drain.Target.PodName).Should(Equal(original.Name))
+		g.Expect(drain.Target.PodUID).Should(Equal(string(original.UID)))
+		g.Expect(drain.Target.StatefulSetUID).Should(Equal(string(owner.UID)))
+		g.Expect(drain.Checkpoint).ShouldNot(BeNil())
+		g.Expect(drain.Checkpoint.AuthorizedAt).ShouldNot(BeNil())
+		g.Expect(drain.Checkpoint.MembershipConfirmedAt).ShouldNot(BeNil())
+		g.Expect(drain.Checkpoint.ReplicasTo).Should(Equal(replicas))
+		sts := &appsv1.StatefulSet{}
+		g.Expect(k8sClient.Get(ctx, groupKey, sts)).Should(Succeed())
+		g.Expect(sts.UID).Should(Equal(owner.UID))
+		g.Expect(sts.Spec.Replicas).ShouldNot(BeNil())
+		g.Expect(*sts.Spec.Replicas).Should(Equal(replicas))
+		pod := &corev1.Pod{}
+		g.Expect(k8sClient.Get(ctx, podKey, pod)).Should(Succeed())
+		g.Expect(pod.UID).Should(Equal(original.UID))
+		g.Expect(pod.DeletionTimestamp).Should(BeNil())
+		operationID = drain.OperationID
+	}, 45*time.Second, interval).Should(Succeed())
+	Expect(k8sClient.Delete(ctx, original, ctrlclient.Preconditions{UID: &original.UID})).Should(Succeed())
+	Eventually(func() bool {
+		return apierrors.IsNotFound(k8sClient.Get(ctx, podKey, &corev1.Pod{}))
+	}, timeout, interval).Should(BeTrue())
+	Eventually(func(g Gomega) {
+		group := &marklogicv1.MarklogicGroup{}
+		g.Expect(k8sClient.Get(ctx, groupKey, group)).Should(Succeed())
+		g.Expect(group.Status.Dynamic).ShouldNot(BeNil())
+		g.Expect(group.Status.Dynamic.Drain).ShouldNot(BeNil())
+		g.Expect(group.Status.Dynamic.Drain.OperationID).Should(Equal(operationID))
+		g.Expect(group.Status.Dynamic.Drain.Phase).Should(Equal(marklogicv1.DynamicDrainPhaseCompleted))
+	}, timeout, interval).Should(Succeed())
 }
 
 func createReadyDynamicPod(ctx context.Context, namespace, groupName, podName string) {

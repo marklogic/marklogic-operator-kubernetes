@@ -274,6 +274,12 @@ not through stored result documents.
 Operation identity uses the owning Kubernetes `MarklogicCluster` name and UID;
 its name need not match the cluster name returned by MarkLogic's Management API.
 
+The controller `TestAPIs` suite also checks storage-aware planned scale-down
+using fake MarkLogic responses. Envtest has no StatefulSet controller, so these
+fixtures assign the expected pod ownership and simulate pod deletion only after
+the operator records retirement authorization and applies the replica reduction.
+Deleting a fixture pod earlier exercises unplanned termination instead.
+
 `e2e-test-dynamic-drain` honors the supplied `IMG`, existing `GO_TEST`/JUnit
 override, timeout and parallelism settings. It pins clients and subprocesses to
 `E2E_CONTEXT` using a protected temporary kubeconfig without changing the shared
