@@ -14,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // haproxyDrainObservation describes whether HAProxy can still route to a draining target.
@@ -48,7 +49,7 @@ func (oc *OperatorContext) owningCluster() (*marklogicv1.MarklogicCluster, error
 	return nil, nil
 }
 
-// haproxyServesGroup reports whether the cluster's HAProxy configuration routes to this group.
+// haproxyServesGroup reports routing intent, not the configuration running on existing proxies.
 func haproxyServesGroup(cluster *marklogicv1.MarklogicCluster, groupName string) (bool, string) {
 	if cluster == nil {
 		return false, "group is not owned by a MarklogicCluster; no operator-managed HAProxy routes to it"
@@ -73,6 +74,37 @@ func haproxyTargetAddress(group *marklogicv1.MarklogicGroup, podName string) str
 	return dynamicPodFQDN(group, podName) + ":"
 }
 
+// absentDynamicHAProxy verifies that no proxies remain and no controller can recreate them.
+func (oc *OperatorContext) absentDynamicHAProxy(cluster *marklogicv1.MarklogicCluster) (bool, error) {
+	reader := oc.drainReader()
+	options := []client.ListOption{client.InNamespace(cluster.Namespace), client.MatchingLabels(getHAProxySelectorLabels(cluster.Name))}
+	pods := &corev1.PodList{}
+	if err := reader.List(oc.Ctx, pods, options...); err != nil {
+		return false, fmt.Errorf("listing HAProxy pods for absence verification: %w", err)
+	}
+	if len(pods.Items) != 0 {
+		return false, nil
+	}
+	deployment := &appsv1.Deployment{}
+	if err := reader.Get(oc.Ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: "marklogic-haproxy"}, deployment); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("reading HAProxy deployment for absence verification: %w", err)
+		}
+	} else if deployment.Spec.Replicas == nil || *deployment.Spec.Replicas != 0 {
+		return false, nil
+	}
+	replicaSets := &appsv1.ReplicaSetList{}
+	if err := reader.List(oc.Ctx, replicaSets, options...); err != nil {
+		return false, fmt.Errorf("listing HAProxy ReplicaSets for absence verification: %w", err)
+	}
+	for _, rs := range replicaSets.Items {
+		if rs.Spec.Replicas == nil || *rs.Spec.Replicas != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // observeHAProxyTarget verifies, from current configuration and the reloader's per-pod reports,
 // whether every HAProxy pod that may serve traffic runs a committed configuration in which the
 // target is routable (wantRoutable) or excluded. requireDrainedWorkers additionally requires that no
@@ -86,7 +118,19 @@ func (oc *OperatorContext) observeHAProxyTarget(podName string, wantRoutable, re
 		if cluster != nil && reason == "the group is not listed in the cluster specification" {
 			return haproxyDrainObservation{State: marklogicv1.DynamicDrainObservationUnknown}, fmt.Errorf("%s", reason)
 		}
-		return haproxyDrainObservation{State: marklogicv1.DynamicDrainObservationNotApplicable, Message: reason}, nil
+		if cluster == nil {
+			return haproxyDrainObservation{State: marklogicv1.DynamicDrainObservationNotApplicable, Message: reason}, nil
+		}
+		absent, err := oc.absentDynamicHAProxy(cluster)
+		if err != nil {
+			return haproxyDrainObservation{State: marklogicv1.DynamicDrainObservationUnknown}, err
+		}
+		if absent {
+			return haproxyDrainObservation{State: marklogicv1.DynamicDrainObservationNotApplicable,
+				Message: reason + "; live absence of HAProxy pods and active replica controllers verified"}, nil
+		}
+		// Disabled routing does not stop existing proxies. Verify exclusion even during cancellation.
+		wantRoutable = false
 	}
 
 	namespace := oc.MarklogicGroup.Namespace
@@ -99,6 +143,9 @@ func (oc *OperatorContext) observeHAProxyTarget(podName string, wantRoutable, re
 	}
 	if statefulSetOrdinalStart(sts) != 0 {
 		return unknown("HAProxy backend generation does not support nonzero StatefulSet start ordinals")
+	}
+	if cluster.Spec.HAProxy == nil {
+		return unknown("HAProxy configuration was removed but live proxies or active replica controllers remain")
 	}
 	if cluster.Spec.HAProxy.PathBasedRouting == nil {
 		return unknown("HAProxy routing configuration has not been defaulted")

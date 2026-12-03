@@ -143,6 +143,9 @@ func (p *drainPass) freshAction() (bool, *drainFailure) {
 	if !proxy.settled() {
 		return fail(drainReasonHAProxyVerificationFailed, proxy.Message)
 	}
+	if p.deadlinePassed() {
+		return fail(drainReasonTimedOut, "the deadline passed during action verification; retirement is not authorized")
+	}
 	return !present, nil
 }
 

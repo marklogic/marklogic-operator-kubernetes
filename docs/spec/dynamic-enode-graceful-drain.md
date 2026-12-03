@@ -14,9 +14,23 @@ is genuinely no operator-managed route to check; missing reports or
 configuration never mean success. Nonzero StatefulSet start ordinals block
 HAProxy verification because backend generation does not support them.
 
+Disabling HAProxy or a group's routing in the spec is not live proof of
+exclusion. For cluster-owned groups, `NotApplicable` requires observing no
+HAProxy pods (including terminating pods) and no Deployment or ReplicaSet
+with nonzero or unspecified replicas that can recreate them. Otherwise the
+normal current-configuration, reload and worker checks still apply; retirement
+requires verified exclusion and natural completion of old workers. Disabling
+cluster-wide HAProxy currently skips proxy reconciliation rather than deleting
+existing proxies, so drain can remain blocked until live absence is verified
+or the exclusion is activated and verified. Removing the HAProxy configuration
+while proxies remain also blocks verification.
+
 The operator does not kill queries, cancel tasks, shut down sessions, force
 delete pods or impose a worker lifetime. A timeout blocks progress; it never
-authorizes forced retirement. This controls operator-managed HAProxy traffic
+authorizes forced retirement. Action-boundary verification rechecks the live
+clock after network observations; expiry during verification blocks membership
+removal or replica reduction, even if the reconcile pass began before the
+deadline. This controls operator-managed HAProxy traffic
 only. Direct clients, other proxies and new internal tasks can submit work
 after a zero observation. Absolute zero disruption requires additional
 admission controls and is not guaranteed by this workflow.

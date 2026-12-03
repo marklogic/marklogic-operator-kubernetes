@@ -286,7 +286,7 @@ func (p *drainPass) runPhase(phase marklogicv1.DynamicDrainPhase, recovering boo
 }
 
 func (p *drainPass) deadlinePassed() bool {
-	return p.next.Deadline != nil && !p.now.Before(p.next.Deadline.Time)
+	return p.next.Deadline != nil && !time.Now().Before(p.next.Deadline.Time)
 }
 
 // retirementCommitted is true once an irreversible step has been taken for the target: its

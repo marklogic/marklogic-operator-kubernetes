@@ -17,6 +17,61 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+func TestDynamicDrainDeadlineExpiresDuringActionObservation(t *testing.T) {
+	for _, pvc := range []bool{false, true} {
+		name := "membership removal"
+		phase := marklogicv1.DynamicDrainPhaseRetiringHost
+		if pvc {
+			name, phase = "replica reduction", marklogicv1.DynamicDrainPhaseDeletingPod
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newDrainHarness(t, 2, 1, pvc)
+			h.runUntil(phase, 8)
+			if !pvc {
+				h.pass()
+				if !h.drain().Checkpoint.RemovalRequested || len(h.ml.removed) != 0 {
+					t.Fatal("expected persisted removal intent before the membership action")
+				}
+			}
+			deadline := metav1.NewTime(time.Now().Add(2 * time.Second).Truncate(time.Second))
+			h.updateDrain(func(d *marklogicv1.DynamicDrainStatus) { d.Deadline = &deadline })
+			observed := false
+			h.ml.afterObserve = func() {
+				observed = true
+				if !time.Now().Before(deadline.Time) {
+					t.Fatal("observation must start before the deadline")
+				}
+				timer := time.NewTimer(time.Until(deadline.Time))
+				defer timer.Stop()
+				<-timer.C
+			}
+			h.pass()
+			if !observed {
+				t.Fatal("expected fresh workload observation before deadline expiry")
+			}
+			drain := h.drain()
+			if drain.Phase != marklogicv1.DynamicDrainPhaseBlocked || drain.Reason != drainReasonTimedOut || drain.ResumePhase != phase {
+				t.Fatalf("expiry during action verification must latch a timeout: %+v", drain)
+			}
+			if len(h.ml.removed) != 0 || h.replicas() != 2 {
+				t.Fatal("expired verification must not remove membership or reduce replicas")
+			}
+			pod := &corev1.Pod{}
+			if err := h.client.Get(context.Background(), types.NamespacedName{Name: "dynamic-1", Namespace: drainTestNamespace}, pod); err != nil {
+				t.Fatal(err)
+			}
+			if pod.UID != "dynamic-1-uid" || pod.DeletionTimestamp != nil {
+				t.Fatal("expired verification must preserve the original live pod")
+			}
+			h.ml.afterObserve = nil
+			h.pass()
+			if h.drain().Phase != marklogicv1.DynamicDrainPhaseBlocked || len(h.ml.removed) != 0 || h.replicas() != 2 {
+				t.Fatal("timeout must stay blocked without an explicit retry")
+			}
+		})
+	}
+}
+
 func TestDynamicDrainRechecksIdentityAfterWorkObservation(t *testing.T) {
 	h := newDrainHarness(t, 2, 1, false)
 	h.runUntil(marklogicv1.DynamicDrainPhaseRetiringHost, 4)

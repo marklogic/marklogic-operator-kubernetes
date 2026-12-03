@@ -5,6 +5,7 @@ package k8sutil
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func newDynamicHAProxyDrainHarness(t *testing.T) (*OperatorContext, *marklogicv1.MarklogicCluster) {
@@ -291,5 +293,178 @@ func TestUnifiedHAProxyDrainRejectsNonzeroStartOrdinals(t *testing.T) {
 	observation, err := oc.observeHAProxyTarget("enode-5", false, true)
 	if err != nil || observation.settled() {
 		t.Fatalf("unsupported routing must fail closed: observation=%+v error=%v", observation, err)
+	}
+}
+
+func TestUnifiedHAProxyDrainDisabledRoutingRequiresLiveProof(t *testing.T) {
+	for _, mode := range []string{"cluster disabled", "cluster config removed", "group disabled"} {
+		for _, evidence := range []string{"pending reload", "committed still routes", "verified exclusion", "old workers", "stale report", "terminating proxy", "absent", "deployment can recreate pods", "replicaset can recreate pods", "scaled down controllers"} {
+			t.Run(mode+"/"+evidence, func(t *testing.T) {
+				oc, cluster := newDynamicHAProxyDrainHarness(t)
+				var routedConfig map[string]string
+				if evidence == "committed still routes" {
+					*cluster.Spec.MarkLogicGroups[0].Replicas = 2
+					routedConfig = generateHAProxyConfigMapData(oc.Ctx, cluster)
+				}
+				switch mode {
+				case "cluster disabled":
+					cluster.Spec.HAProxy.Enabled = false
+				case "cluster config removed":
+					cluster.Spec.HAProxy = nil
+				case "group disabled":
+					cluster.Spec.MarkLogicGroups[0].HAProxy = &marklogicv1.HAProxyGroup{Enabled: false}
+				}
+				cluster.Generation++
+				if err := oc.Client.Update(oc.Ctx, cluster); err != nil {
+					t.Fatal(err)
+				}
+				want := marklogicv1.DynamicDrainObservationUnknown
+				switch evidence {
+				case "terminating proxy":
+					pod := &corev1.Pod{}
+					if err := oc.Client.Get(oc.Ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: "proxy"}, pod); err != nil {
+						t.Fatal(err)
+					}
+					pod.Finalizers = []string{"test"}
+					if err := oc.Client.Update(oc.Ctx, pod); err != nil {
+						t.Fatal(err)
+					}
+					if err := oc.Client.Delete(oc.Ctx, pod); err != nil {
+						t.Fatal(err)
+					}
+				case "committed still routes", "verified exclusion", "old workers", "stale report":
+					if cluster.Spec.HAProxy == nil {
+						break
+					}
+					config, _, err := generateDynamicDrainHAProxyData(oc.Ctx, oc.drainReader(), cluster)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if routedConfig != nil {
+						config = routedConfig
+					}
+					hash := haproxyreload.Hash([]byte(config["haproxy.cfg"]))
+					for _, name := range []string{"marklogic-haproxy", haproxyCandidateConfigMap} {
+						cm := &corev1.ConfigMap{}
+						if err := oc.Client.Get(oc.Ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: name}, cm); err != nil {
+							t.Fatal(err)
+						}
+
+						if name == "marklogic-haproxy" {
+							cm.Data = config
+						} else {
+							cm.Data["hash"], cm.Data["transaction"] = hash, "disable-routing"
+						}
+						if err := oc.Client.Update(oc.Ctx, cm); err != nil {
+							t.Fatal(err)
+						}
+					}
+					cluster.Status.HAProxyReload.ConfigurationHash = hash
+					cluster.Status.HAProxyReload.ObservedGeneration = cluster.Generation
+					if err := oc.Client.Status().Update(oc.Ctx, cluster); err != nil {
+						t.Fatal(err)
+					}
+					changeDrainReport(t, oc, func(report *haproxyreload.PodStatus) {
+						report.Hash, report.Transaction = hash, "disable-routing"
+						if evidence == "old workers" {
+							report.OldWorkers = 2
+						}
+						if evidence == "stale report" {
+							then := time.Now().Add(-time.Minute)
+							report.ObservedAt = &then
+						}
+					})
+					if evidence == "verified exclusion" {
+						want = marklogicv1.DynamicDrainObservationVerified
+					}
+				case "absent", "deployment can recreate pods", "replicaset can recreate pods", "scaled down controllers":
+					if err := oc.Client.Delete(oc.Ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "proxy", Namespace: cluster.Namespace}}); err != nil {
+						t.Fatal(err)
+					}
+					replicas := int32(1)
+					if evidence == "scaled down controllers" {
+						replicas = 0
+					}
+					if evidence == "deployment can recreate pods" || evidence == "scaled down controllers" {
+						if err := oc.Client.Create(oc.Ctx, &appsv1.Deployment{
+							ObjectMeta: metav1.ObjectMeta{Name: "marklogic-haproxy", Namespace: cluster.Namespace},
+							Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if evidence == "replicaset can recreate pods" || evidence == "scaled down controllers" {
+						if err := oc.Client.Create(oc.Ctx, &appsv1.ReplicaSet{
+							ObjectMeta: metav1.ObjectMeta{Name: "proxy-rs", Namespace: cluster.Namespace, Labels: getHAProxySelectorLabels(cluster.Name)},
+							Spec:       appsv1.ReplicaSetSpec{Replicas: &replicas},
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if evidence == "absent" || evidence == "scaled down controllers" {
+						want = marklogicv1.DynamicDrainObservationNotApplicable
+					}
+				}
+				for _, wantRoutable := range []bool{false, true} {
+					for _, requireDrainedWorkers := range []bool{false, true} {
+						expected := want
+						if evidence == "old workers" && cluster.Spec.HAProxy != nil && !requireDrainedWorkers {
+							expected = marklogicv1.DynamicDrainObservationVerified
+						}
+						observation, err := oc.observeHAProxyTarget("enode-1", wantRoutable, requireDrainedWorkers)
+						if err != nil || observation.State != expected {
+							t.Fatalf("disabled intent must not bypass live routing proof (routable=%t drained=%t): observation=%+v error=%v want=%s",
+								wantRoutable, requireDrainedWorkers, observation, err, expected)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestUnifiedHAProxyDrainDisabledRoutingSurfacesAbsenceReadErrors(t *testing.T) {
+	for _, resource := range []string{"pods", "deployment", "replicasets"} {
+		t.Run(resource, func(t *testing.T) {
+			oc, cluster := newDynamicHAProxyDrainHarness(t)
+			cluster.Spec.HAProxy.Enabled = false
+			if err := oc.Client.Update(oc.Ctx, cluster); err != nil {
+				t.Fatal(err)
+			}
+			if err := oc.Client.Delete(oc.Ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "proxy", Namespace: cluster.Namespace}}); err != nil {
+				t.Fatal(err)
+			}
+			base, ok := oc.Client.(client.WithWatch)
+			if !ok {
+				t.Fatal("expected watch-capable fake client")
+			}
+			readErr := errors.New("live absence read failed")
+			oc.APIReader = interceptor.NewClient(base, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, deployment := obj.(*appsv1.Deployment); deployment && resource == "deployment" {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					switch list.(type) {
+					case *corev1.PodList:
+						if resource == "pods" {
+							return readErr
+						}
+					case *appsv1.ReplicaSetList:
+						if resource == "replicasets" {
+							return readErr
+						}
+					}
+					return c.List(ctx, list, opts...)
+				},
+			})
+			oc.Client = fake.NewClientBuilder().WithScheme(oc.Scheme).Build()
+			observation, err := oc.observeHAProxyTarget("enode-1", false, true)
+			if !errors.Is(err, readErr) || observation.State != marklogicv1.DynamicDrainObservationUnknown {
+				t.Fatalf("failed live absence checks must fail closed: observation=%+v error=%v", observation, err)
+			}
+		})
 	}
 }
