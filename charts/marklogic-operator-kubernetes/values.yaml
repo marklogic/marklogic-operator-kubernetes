@@ -11,8 +11,6 @@ controllerManager:
         - ALL
       readOnlyRootFilesystem: true
       runAsNonRoot: true
-    env:
-      haproxyReloaderImage: ""
     image:
       repository: harbor.ml-kube.com/marklogic/marklogic-operator-kubernetes
       tag: 1.4.0-rc3
