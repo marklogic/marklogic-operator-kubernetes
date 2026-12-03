@@ -43,7 +43,9 @@ func statsPasswordHash(cr *marklogicv1.MarklogicCluster) (string, error) {
 		key = cr.Namespace + "/" + cr.Name
 	}
 	mac := hmac.New(sha256.New, []byte(key))
-	mac.Write([]byte("marklogic-haproxy-stats|" + cr.Spec.HAProxy.Stats.Auth.Username))
+	if _, err := mac.Write([]byte("marklogic-haproxy-stats|" + cr.Spec.HAProxy.Stats.Auth.Username)); err != nil {
+		return "", err
+	}
 	sum := mac.Sum(nil)
 	salt := make([]byte, 16)
 	for i := range salt {
