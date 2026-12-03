@@ -168,13 +168,9 @@ The nine-phase `status.dynamic.drain` operation exposes group conditions
 `DynamicScaleInBlocked` summary. The default 300-second timeout blocks rather than
 forces deletion; polling defaults to five seconds. Explicit retries and verified
 pre-commit cancellation are supported. Committed retirement finishes before normal
-scale-up. Standalone and HAProxy-disabled groups still require MarkLogic checks;
-direct/other-proxy traffic remains outside routing control. Install updated CRDs
+scale-up. Direct/other-proxy traffic remains outside routing control. Install updated CRDs
 before the operator; legacy checkpoints migrate automatically. A live busy-query
-scale-in/out test confirmed PVC reuse. Cluster-scoped automated teardown tests
-cover PVC/emptyDir, busy requests/tasks, timeout/retry and cancellation; they are
-compile-checked but not yet run against a cluster. Broader fault scenarios remain
-deferred.
+scale-in/out test confirmed PVC reuse.
 
 If the active target is externally deleted or evicted before the replica patch,
 including after authorization or during timeout/cancellation, the operator
