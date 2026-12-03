@@ -1,8 +1,13 @@
 package v1
 
 import (
+	"bytes"
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +21,119 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 )
+
+func TestHelmifyPostProcessRestoresDynamicCRDSpecs(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("helmify post-processing requires python3")
+	}
+	script, err := filepath.Abs("../../hack/helmify-post-process.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	const chartPath = "charts/marklogic-operator-kubernetes"
+	chart := filepath.Join(root, chartPath)
+	if err := os.CopyFS(chart, os.DirFS(filepath.Join("../..", chartPath))); err != nil {
+		t.Fatal(err)
+	}
+	baseDir := filepath.Join(root, "config", "crd", "bases")
+	if err := os.CopyFS(baseDir, os.DirFS("../../config/crd/bases")); err != nil {
+		t.Fatal(err)
+	}
+
+	type crdFixture struct {
+		template, base string
+		before         []byte
+		metadata       string
+	}
+	var fixtures []crdFixture
+	for _, kind := range []string{"cluster", "group"} {
+		template := filepath.Join(chart, "templates", "marklogic"+kind+"-crd.yaml")
+		base := filepath.Join(baseDir, "marklogic.progress.com_marklogic"+kind+"s.yaml")
+		contents, err := os.ReadFile(template)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metadata, _, found := strings.Cut(string(contents), "\nspec:\n")
+		if !found {
+			t.Fatalf("missing root spec in %s", template)
+		}
+		// Model an older Helmify output that lacks the new CRD contract.
+		replacements := [][2]string{
+			{"autoscaling:", "staleAutoscaling:"},
+			{"drainTimeoutSeconds:", "staleDrainTimeoutSeconds:"},
+		}
+		if kind == "group" {
+			replacements = append(replacements,
+				[2]string{"\n      scale:\n", "\n      staleScale:\n"},
+				[2]string{"retirementCheckpoint:", "staleRetirementCheckpoint:"},
+			)
+		}
+		seed := string(contents)
+		for _, replacement := range replacements {
+			if !strings.Contains(seed, replacement[0]) {
+				t.Fatalf("cannot find %q to seed stale schema in %s", replacement[0], template)
+			}
+			seed = strings.ReplaceAll(seed, replacement[0], replacement[1])
+		}
+		if err := os.WriteFile(template, []byte(seed), 0600); err != nil {
+			t.Fatal(err)
+		}
+		fixtures = append(fixtures, crdFixture{template: template, base: base, metadata: metadata})
+	}
+
+	for pass := 0; pass < 2; pass++ {
+		command := exec.Command("bash", script)
+		command.Dir = root
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("post-processing pass %d failed: %v\n%s", pass+1, err, output)
+		}
+		for i := range fixtures {
+			fixture := &fixtures[i]
+			actual := readStorageCRD(t, fixture.template)
+			expected := readStorageCRD(t, fixture.base)
+			if !reflect.DeepEqual(actual.Spec, expected.Spec) {
+				t.Fatalf("post-processing pass %d did not restore native CRD spec for %s", pass+1, fixture.template)
+			}
+			contents, err := os.ReadFile(fixture.template)
+			if err != nil {
+				t.Fatal(err)
+			}
+			metadata, _, found := strings.Cut(string(contents), "\nspec:\n")
+			if !found || metadata != fixture.metadata {
+				t.Fatalf("Helm metadata changed in %s", fixture.template)
+			}
+			if pass > 0 && !bytes.Equal(contents, fixture.before) {
+				t.Fatalf("post-processing was not idempotent for %s", fixture.template)
+			}
+			fixture.before = contents
+		}
+	}
+
+	if err := os.Remove(fixtures[1].base); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command("bash", script)
+	command.Dir = root
+	output, err := command.CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "generated native CRD is missing") {
+		t.Fatalf("missing CRD source must fail explicitly: %v\n%s", err, output)
+	}
+	base, err := os.ReadFile("../../config/crd/bases/marklogic.progress.com_marklogicgroups.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base = bytes.Replace(base, []byte("name: marklogicgroups.marklogic.progress.com"), []byte("name: wrong.marklogic.progress.com"), 1)
+	if err := os.WriteFile(fixtures[1].base, base, 0600); err != nil {
+		t.Fatal(err)
+	}
+	command = exec.Command("bash", script)
+	command.Dir = root
+	output, err = command.CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "CRD identity does not match") {
+		t.Fatalf("wrong CRD source must fail explicitly: %v\n%s", err, output)
+	}
+}
 
 func TestDynamicDrainCheckpointSchemas(t *testing.T) {
 	var native apiextensionsv1.JSONSchemaProps

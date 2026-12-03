@@ -11,9 +11,11 @@ controllerManager:
         - ALL
       readOnlyRootFilesystem: true
       runAsNonRoot: true
+    env:
+      haproxyReloaderImage: ""
     image:
-      repository: harbor.ml-kube.com/marklogic/marklogic-operator-kubernetes
-      tag: 1.4.0-rc3
+      repository: progressofficial/marklogic-operator-kubernetes
+      tag: 1.3.1
     resources:
       limits:
         cpu: 500m

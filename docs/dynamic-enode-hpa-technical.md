@@ -67,6 +67,10 @@ kubectl -n ml get marklogicgroup enode -o yaml
 Install the matching operator and CRDs, whether using native manifests or Helm.
 CRDs alone do not implement replica ownership or drain-safe routing.
 
+`make helm` runs the Helmify post-processor, which synchronizes both chart CRD
+specs from the generated native CRDs. This preserves the drain schema,
+autoscaling configuration and group `/scale` subresource during regeneration.
+
 The HPA controller identity needs `get` and `update` on
 `marklogicgroups/scale`; check authorization using the identity appropriate to
 your Kubernetes distribution. Built-in HPA controller roles normally include
