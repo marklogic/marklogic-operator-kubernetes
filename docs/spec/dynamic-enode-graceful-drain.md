@@ -207,6 +207,7 @@ deadline; ordinary retries do not.
 | `lastError` | Sanitized component, reason, message and occurrence time. |
 | `retirementCheckpoint` | Drain observation time, membership policy/intent/outcome and exact authorized replica reduction. |
 | `trafficRestoreAuthorized` | Verified cancellation may restore routing; revoked if target health/identity subsequently fails verification. |
+| `unplannedTermination` | Durable degraded-cleanup marker for an externally terminating bound target; never proves traffic or work drained. |
 | `lastHandledRetryToken`, `completedAt` | Deduplicated explicit retry and terminal time. Only the active or most recent operation is retained. |
 
 Observation states are `Unknown`, `Verified` and `NotApplicable`. Unknown
@@ -258,7 +259,7 @@ Warning reasons and recovery:
 | `DynamicDrainPVCNotRetained` | Wait for Retain policies and safe PVC ownership. |
 | `DynamicDrainTimedOut` | Latch blocked; require explicit retry or cancellation. Never force deletion. |
 | `DynamicDrainCancellationFailed` | Keep/reinstate exclusion until original membership, health and routing are verified. |
-| `DynamicDrainUnplannedTermination` | Report an externally lost/terminating target; do not authorize a new planned membership removal or reduction. |
+| `DynamicDrainUnplannedTermination` | Warn that graceful draining is not guaranteed. For the exact already terminating target, perform storage-specific membership cleanup, one replica reduction and release only the operator's finalizer. |
 
 Status-write/read-back failures return an error before further side effects.
 An event cannot substitute for a durable checkpoint.
@@ -394,6 +395,18 @@ validation, reload-overlap fault scenarios and uncertain live outcomes still
 need exercising before production rollout.
 
 Manual deletion, eviction, rolling updates, group/cluster deletion, node
-failure and force operations remain separate lifecycle paths. An externally
-terminating target is blocked by this planned workflow, not declared drained.
-A finalizer does not prevent containers from stopping once deletion begins.
+failure and force operations are not requests for planned graceful drain.
+If the exact active target is already terminating before its replica patch,
+including during a timeout, cancellation or after authorization, the operator
+persists `status.dynamic.drain.unplannedTermination: true` and emits a Warning.
+Fresh identity and PVC-retention checks still apply; live/replacement pods
+cannot use this exception. EmptyDir membership is removed (or exact absence
+confirmed); PVC-backed ordinary scale-in retains membership and claims.
+The operator finishes the bound single reduction and releases only its own
+finalizer, preserving other finalizers and waiting for pod disappearance.
+No retry token or lowered desired count is required; a later scale-up restores
+requested capacity. This degraded cleanup skips the graceful timeout,
+HAProxy and work gates, marks observations unknown and never declares
+`DynamicDrainReady=True`. Completion does not claim successful routing cleanup
+or a graceful drain. A finalizer cannot prevent containers from stopping once
+deletion begins.

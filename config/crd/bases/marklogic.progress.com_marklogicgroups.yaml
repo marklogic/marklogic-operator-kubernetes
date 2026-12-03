@@ -5685,6 +5685,11 @@ spec:
                         type: integer
                       trafficRestoreAuthorized:
                         type: boolean
+                      unplannedTermination:
+                        description: |-
+                          UnplannedTermination records degraded cleanup of an externally terminating target.
+                          It does not assert that traffic or work drained successfully.
+                        type: boolean
                     required:
                     - phase
                     type: object

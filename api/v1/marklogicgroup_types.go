@@ -382,15 +382,18 @@ type DynamicDrainStatus struct {
 	Checkpoint               *DynamicDrainRetirementRecord `json:"retirementCheckpoint,omitempty"`
 	LastHandledRetryToken    string                        `json:"lastHandledRetryToken,omitempty"`
 	TrafficRestoreAuthorized bool                          `json:"trafficRestoreAuthorized,omitempty"`
-	CompletedAt              *metav1.Time                  `json:"completedAt,omitempty"`
-	PodName                  string                        `json:"podName,omitempty"`
-	PodUID                   types.UID                     `json:"podUID,omitempty"`
-	Hostname                 string                        `json:"hostname,omitempty"`
-	HostID                   string                        `json:"hostId,omitempty"`
-	GroupName                string                        `json:"groupName,omitempty"`
-	StatefulSetUID           types.UID                     `json:"statefulSetUID,omitempty"`
-	ClusterName              string                        `json:"clusterName,omitempty"`
-	ClusterUID               types.UID                     `json:"clusterUID,omitempty"`
+	// UnplannedTermination records degraded cleanup of an externally terminating target.
+	// It does not assert that traffic or work drained successfully.
+	UnplannedTermination bool         `json:"unplannedTermination,omitempty"`
+	CompletedAt          *metav1.Time `json:"completedAt,omitempty"`
+	PodName              string       `json:"podName,omitempty"`
+	PodUID               types.UID    `json:"podUID,omitempty"`
+	Hostname             string       `json:"hostname,omitempty"`
+	HostID               string       `json:"hostId,omitempty"`
+	GroupName            string       `json:"groupName,omitempty"`
+	StatefulSetUID       types.UID    `json:"statefulSetUID,omitempty"`
+	ClusterName          string       `json:"clusterName,omitempty"`
+	ClusterUID           types.UID    `json:"clusterUID,omitempty"`
 	// +kubebuilder:validation:Minimum=1
 	FromReplicas int32       `json:"fromReplicas,omitempty"`
 	PVCBacked    bool        `json:"pvcBacked,omitempty"`

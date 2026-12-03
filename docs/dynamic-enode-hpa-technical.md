@@ -196,6 +196,25 @@ configured drain timeout, without treating that as a substitute for the
 pre-deletion gates. Long-lived connections can prevent natural draining until
 the operation times out.
 
+### External deletion or eviction during a drain
+
+An already terminating target cannot be made gracefully drained by holding a
+finalizer. The operator emits `DynamicDrainUnplannedTermination` and persists
+`status.dynamic.drain.unplannedTermination: true` before degraded cleanup.
+It freshly verifies the original pod, StatefulSet, group/parent and host
+identities, highest ordinal, replica count and PVC-retention safety. EmptyDir
+membership is removed (or exact absence confirmed); PVC-backed ordinary
+scale-in retains membership and claims. It finishes only the bound single
+replica reduction, releases only its own finalizer and waits for disappearance.
+
+This works during `Blocked`/timeout/cancellation and between authorization and
+the replica patch, without a retry token. Raised desired replicas do not
+restore routes to a terminating pod; ordinary scale-up follows cleanup.
+HAProxy/work observations remain unknown, `DynamicDrainReady` remains false
+and no graceful-drain guarantee is claimed. The graceful deadline and proxy/work
+gates do not strand this cleanup, but identity and storage failures still block.
+Other controllers' finalizers remain their responsibility.
+
 ## Operational verification and diagnosis
 
 ```sh
@@ -228,6 +247,7 @@ There are no guaranteed `draining_traffic_started`-style log markers.
 | `DynamicMarkLogicStatusUnavailable` / authentication failure | Check bootstrap Management API port 8002, credentials and privileges. Offline does not mean empty. |
 | `DynamicDrainTimedOut` | Resolve long-running work/proxy connections; explicitly retry or safely cancel. |
 | `DynamicDrainIdentityChanged` | Investigate replacement/ownership/configuration changes before retrying. |
+| `DynamicDrainUnplannedTermination` | Inspect the durable degraded-cleanup marker and membership/reduction checkpoint. Graceful draining is not guaranteed; do not manually remove finalizers. Identity/storage failures still require correction. |
 
 For independent MarkLogic verification, use authenticated, authorized access to
 the bootstrap Management API:

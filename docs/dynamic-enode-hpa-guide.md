@@ -198,6 +198,15 @@ work. Kubernetes termination grace starts later, after deletion is authorized;
 it is not extra time added to the drain attempt. Unplanned pod/node failure is
 not the same as a controlled, zero-disruption scale-down.
 
+If the active target is deleted or evicted externally, the operator warns
+`DynamicDrainUnplannedTermination` and performs identity-verified,
+storage-aware cleanup rather than indefinitely holding its finalizer.
+PVC-backed scale-in still retains membership and claims; EmptyDir removes
+membership. Cleanup completes the single recorded reduction even after a
+drain timeout or raised desired count, then normal scaling restores capacity.
+This does not guarantee graceful draining; identity or storage-safety failures
+can still require administrator intervention. Do not remove finalizers manually.
+
 ## Recovery and returning to manual capacity
 
 Escalate `DynamicDrainTimedOut`, identity/authentication failures, missing

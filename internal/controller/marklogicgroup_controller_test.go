@@ -1174,11 +1174,16 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			}, cleanupTimeout, interval).Should(BeTrue())
 		})
 
-		It("Should drain busy EmptyDir-backed host through the scale endpoint before pod deletion", func() {
+		DescribeTable("Should handle busy EmptyDir-backed scale-in through the scale endpoint", func(externalDeletion bool) {
 			cleanupTimeout := 45 * time.Second
 			dynamicNamespace := "testns-dynamic-scale-down-emptydir"
 			dynamicName := "dynamic-scale-down-emptydir"
 			clusterName := "cluster-scale-down-emptydir"
+			if externalDeletion {
+				dynamicNamespace += "-external"
+				dynamicName += "-external"
+				clusterName += "-external"
+			}
 			adminSecretName := clusterName + "-admin"
 			dynamicNsName := types.NamespacedName{Name: dynamicName, Namespace: dynamicNamespace}
 
@@ -1253,9 +1258,15 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			removeCount := len(removeHostCalls)
 			callsMu.Unlock()
 			Expect(removeCount).Should(BeZero())
-			behavior.mu.Lock()
-			behavior.busyHosts[host1] = false
-			behavior.mu.Unlock()
+			if externalDeletion {
+				Expect(k8sClient.Get(ctx, ctrlclient.ObjectKeyFromObject(livePod), livePod)).Should(Succeed())
+				Expect(livePod.Finalizers).Should(ContainElement("marklogic.progress.com/dynamic-host-cleanup"))
+				Expect(k8sClient.Delete(ctx, livePod)).Should(Succeed())
+			} else {
+				behavior.mu.Lock()
+				behavior.busyHosts[host1] = false
+				behavior.mu.Unlock()
+			}
 
 			Eventually(func() bool {
 				callsMu.Lock()
@@ -1268,7 +1279,27 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				return false
 			}, cleanupTimeout, interval).Should(BeTrue())
 
-			deleteDynamicPodAfterScaleDown(ctx, livePod, 1)
+			if externalDeletion {
+				Eventually(func() bool {
+					err := k8sClient.Get(ctx, dynamicNsName, createdCR)
+					return err == nil && createdCR.Status.Dynamic != nil && createdCR.Status.Dynamic.Drain != nil &&
+						createdCR.Status.Dynamic.Drain.Phase == marklogicv1.DynamicDrainPhaseCompleted
+				}, cleanupTimeout, interval).Should(BeTrue())
+				drain := createdCR.Status.Dynamic.Drain
+				Expect(drain.UnplannedTermination).Should(BeTrue())
+				Expect(drain.Reason).Should(Equal("DynamicDrainUnplannedTermination"))
+				Expect(drain.Checkpoint.DrainVerifiedAt).Should(BeNil())
+				Expect(findCondition(createdCR.Status.Conditions, "DynamicDrainReady").Status).Should(Equal(metav1.ConditionFalse))
+				Expect(k8sClient.Get(ctx, dynamicNsName, sts)).Should(Succeed())
+				Expect(*sts.Spec.Replicas).Should(Equal(int32(1)))
+				Expect(apierrors.IsNotFound(k8sClient.Get(ctx, ctrlclient.ObjectKeyFromObject(livePod), &corev1.Pod{}))).Should(BeTrue())
+				callsMu.Lock()
+				removeCount = len(removeHostCalls)
+				callsMu.Unlock()
+				Expect(removeCount).Should(Equal(1))
+			} else {
+				deleteDynamicPodAfterScaleDown(ctx, livePod, 1)
+			}
 
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, dynamicNsName, createdCR)
@@ -1282,7 +1313,10 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				}
 				return true
 			}, cleanupTimeout, interval).Should(BeTrue())
-		})
+		},
+			Entry("with planned deletion after work completes", false),
+			Entry("with external deletion while work is busy", true),
+		)
 
 		It("Should retain PVC-backed host on ordinary scale-down without remove API", func() {
 			cleanupTimeout := 45 * time.Second

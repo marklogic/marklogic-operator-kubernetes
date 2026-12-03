@@ -241,6 +241,9 @@ func (p *drainPass) start() result.ReconcileResult {
 
 // advance processes one step of an active operation.
 func (p *drainPass) advance() result.ReconcileResult {
+	if step, handled := p.checkUnplannedTermination(); handled {
+		return step
+	}
 	if step, handled := p.consumeRetryToken(); handled {
 		return step
 	}
@@ -254,9 +257,6 @@ func (p *drainPass) advance() result.ReconcileResult {
 func (p *drainPass) runPhase(phase marklogicv1.DynamicDrainPhase, recovering bool) result.ReconcileResult {
 	if phase == marklogicv1.DynamicDrainPhaseCancelling {
 		return p.cancelling(recovering)
-	}
-	if step, handled := p.checkUnplannedTermination(); handled {
-		return step
 	}
 	if step, handled := p.checkCancellation(); handled {
 		return step
@@ -290,10 +290,10 @@ func (p *drainPass) deadlinePassed() bool {
 }
 
 // retirementCommitted is true once an irreversible step has been taken for the target: its
-// membership was removed, or the replica reduction was applied. Retaining membership changes
-// nothing in MarkLogic, so a retained host is committed only by the applied reduction.
+// membership removal was requested, the replica reduction was applied, or an external
+// deletion committed the operation to identity-bound cleanup rather than compensation.
 func (p *drainPass) retirementCommitted() bool {
-	return (p.next.Checkpoint != nil && p.next.Checkpoint.RemovalRequested) || p.membershipRemoved() || p.reductionApplied()
+	return p.next.UnplannedTermination || (p.next.Checkpoint != nil && p.next.Checkpoint.RemovalRequested) || p.membershipRemoved() || p.reductionApplied()
 }
 
 // membershipRemoved is true once the target's host was confirmed removed from the cluster, after
@@ -385,24 +385,73 @@ func (p *drainPass) checkCancellation() (result.ReconcileResult, bool) {
 	return p.persist(time.Second), true
 }
 
-// External deletion cannot substitute for a successful planned drain.
+// External deletion forfeits graceful-drain guarantees, but must not strand the
+// bound pod's cleanup finalizer while the StatefulSet waits to replace its ordinal.
 func (p *drainPass) checkUnplannedTermination() (result.ReconcileResult, bool) {
-	if checkpoint := p.next.Checkpoint; checkpoint != nil && checkpoint.AuthorizedAt != nil {
-		// The pod is being deleted because this operation authorized it.
+	if p.reductionApplied() {
 		return result.Continue(), false
 	}
 	pod := p.findPod(p.next.Target.PodName)
 	if pod == nil || pod.DeletionTimestamp == nil {
 		return result.Continue(), false
 	}
-	if p.next.Target.PodUID != "" && string(pod.UID) != p.next.Target.PodUID {
+	if p.next.Target.PodUID == "" || string(pod.UID) != p.next.Target.PodUID {
 		return result.Continue(), false
 	}
 	if p.sts == nil || p.next.Target.StatefulSetUID != string(p.sts.UID) {
 		return result.Continue(), false
 	}
-	return p.block(drainFailure{component: drainComponentKubernetes, reason: drainReasonUnplannedTermination,
-		message: "the target is being deleted outside the planned drain; no new membership removal or replica reduction is authorized"}, p.next.Phase), true
+	if p.next.UnplannedTermination && p.next.Phase == marklogicv1.DynamicDrainPhaseBlocked &&
+		p.next.NextRetryAt != nil && p.now.Before(p.next.NextRetryAt.Time) {
+		return p.persist(p.next.NextRetryAt.Sub(p.now)), true
+	}
+	resume := marklogicv1.DynamicDrainPhaseRetiringHost
+	if p.next.Checkpoint != nil && p.next.Checkpoint.AuthorizedAt != nil {
+		resume = marklogicv1.DynamicDrainPhaseDeletingPod
+	}
+	removed, failure := p.freshActionWithMode(true)
+	if failure != nil {
+		return p.block(*failure, resume), true
+	}
+	if !p.next.UnplannedTermination {
+		p.next.UnplannedTermination = true
+		p.next.TrafficRestoreAuthorized = false
+		p.next.HAProxy = &marklogicv1.DynamicDrainHAProxyStatus{State: marklogicv1.DynamicDrainObservationUnknown,
+			Message: "external termination; graceful traffic drain is not guaranteed"}
+		p.next.MarkLogic = &marklogicv1.DynamicDrainMarkLogicStatus{State: marklogicv1.DynamicDrainObservationUnknown, HostID: p.next.Target.HostID,
+			Message: "external termination; completion of work is not guaranteed"}
+		if p.next.Checkpoint == nil {
+			p.next.Checkpoint = &marklogicv1.DynamicDrainRetirementRecord{}
+		}
+		p.next.Checkpoint.DrainVerifiedAt = nil
+		p.next.ResumePhase, p.next.NextRetryAt, p.next.LastError = "", nil, nil
+		p.transition(resume, drainReasonUnplannedTermination, "external termination detected; performing identity-bound cleanup without a graceful-drain guarantee")
+		p.event(corev1.EventTypeWarning, drainReasonUnplannedTermination, p.next.Message)
+		return p.persist(time.Second), true
+	}
+	checkpoint := p.next.Checkpoint
+	if checkpoint == nil {
+		return p.block(drainFailure{component: drainComponentKubernetes, reason: drainReasonStatusIncomplete,
+			message: "termination cleanup checkpoint is missing"}, resume), true
+	}
+	if checkpoint.MembershipAction == "" {
+		checkpoint.MembershipAction = membershipActionRetain
+		if p.mustRemoveMembership() {
+			checkpoint.MembershipAction = membershipActionRemove
+		}
+	}
+	if checkpoint.AuthorizedAt != nil {
+		return p.deletingPod(false), true
+	}
+	if checkpoint.MembershipAction == membershipActionRemove && !checkpoint.RemovalRequested {
+		checkpoint.RemovalRequested = true
+		return p.persist(time.Second), true
+	}
+	if removed {
+		confirmed := metav1.NewTime(p.now)
+		checkpoint.MembershipConfirmedAt = &confirmed
+	}
+	return p.retire(), true
 }
 
 func (p *drainPass) pending(recovering bool) result.ReconcileResult {
@@ -673,7 +722,7 @@ func (p *drainPass) retire() result.ReconcileResult {
 			if failure := p.removeMembership(); failure != nil {
 				return p.block(*failure, marklogicv1.DynamicDrainPhaseRetiringHost)
 			}
-			p.hosts = setDynamicHostStatus(p.hosts, target.PodName, target.Hostname, dynamicHostStateRemoved, "host removed from MarkLogic after drain; waiting for pod deletion", target.HostID, 0)
+			p.hosts = setDynamicHostStatus(p.hosts, target.PodName, target.Hostname, dynamicHostStateRemoved, "host removed from MarkLogic; waiting for pod deletion", target.HostID, 0)
 		} else {
 			p.hosts = setDynamicHostStatus(p.hosts, target.PodName, target.Hostname, dynamicHostStateRetained, "retaining host membership for pvc-backed scale-in", target.HostID, 0)
 		}
@@ -690,10 +739,13 @@ func (p *drainPass) retire() result.ReconcileResult {
 		return p.block(drainFailure{component: drainComponentKubernetes, reason: drainReasonIdentityChanged,
 			message: fmt.Sprintf("the StatefulSet has %d replicas, so reducing it would not delete %s", current, target.PodName)}, marklogicv1.DynamicDrainPhaseRetiringHost)
 	}
+	if p.next.UnplannedTermination {
+		p.recovered(p.next.Phase == marklogicv1.DynamicDrainPhaseBlocked)
+	}
 	authorized := metav1.NewTime(p.now)
 	checkpoint.ReplicasFrom, checkpoint.ReplicasTo, checkpoint.AuthorizedAt = current, current-1, &authorized
 	reason := ""
-	if p.next.Reason == drainReasonUnplannedTermination {
+	if p.next.UnplannedTermination {
 		reason = drainReasonUnplannedTermination
 	}
 	p.transition(marklogicv1.DynamicDrainPhaseDeletingPod, reason, fmt.Sprintf("replica reduction from %d to %d authorized for %s", current, current-1, target.PodName))
@@ -734,7 +786,7 @@ func (p *drainPass) deletingPod(recovering bool) result.ReconcileResult {
 	current := statefulSetReplicas(p.sts)
 	switch {
 	case current == checkpoint.ReplicasFrom:
-		if _, failure := p.freshAction(); failure != nil {
+		if _, failure := p.freshActionWithMode(p.next.UnplannedTermination); failure != nil {
 			return p.actionFailure(failure, marklogicv1.DynamicDrainPhaseDeletingPod)
 		}
 		original := p.sts.DeepCopy()
@@ -793,15 +845,22 @@ func (p *drainPass) deletingPod(recovering bool) result.ReconcileResult {
 		}
 	}
 	// After deletion only stale routes matter; earlier workers can no longer reach the pod.
-	if observation, failure := p.observeHAProxyExclusion(false); failure != nil || !observation.settled() {
-		p.next.Message = "waiting for HAProxy to confirm no route to the deleted pod"
-		return p.persist(p.poll)
+	if !p.next.UnplannedTermination {
+		if observation, failure := p.observeHAProxyExclusion(false); failure != nil || !observation.settled() {
+			p.next.Message = "waiting for HAProxy to confirm no route to the deleted pod"
+			return p.persist(p.poll)
+		}
 	}
 	completed := metav1.NewTime(p.now)
 	p.next.CompletedAt = &completed
 	p.next.ResumePhase = ""
-	p.transition(marklogicv1.DynamicDrainPhaseCompleted, p.next.Reason, fmt.Sprintf("%s was deleted and its routes are removed", p.next.Target.PodName))
-	p.event(corev1.EventTypeNormal, drainReasonCompleted, "pod deletion and route cleanup confirmed")
+	message := "pod deletion and route cleanup confirmed"
+	reason := p.next.Reason
+	if p.next.UnplannedTermination {
+		message, reason = "external termination cleanup completed; graceful draining was not guaranteed", drainReasonUnplannedTermination
+	}
+	p.transition(marklogicv1.DynamicDrainPhaseCompleted, reason, message)
+	p.event(corev1.EventTypeNormal, drainReasonCompleted, message)
 	return p.persist(time.Second)
 }
 
@@ -851,9 +910,6 @@ func (p *drainPass) advanceBlocked() result.ReconcileResult {
 		resume = marklogicv1.DynamicDrainPhasePending
 	}
 	if resume != marklogicv1.DynamicDrainPhaseCancelling {
-		if step, handled := p.checkUnplannedTermination(); handled {
-			return step
-		}
 		if step, handled := p.checkCancellation(); handled {
 			return step
 		}
@@ -1100,6 +1156,8 @@ func drainReadyCondition(drain *marklogicv1.DynamicDrainStatus) metav1.Condition
 	condition := metav1.Condition{Type: DynamicDrainReadyCondition, Status: metav1.ConditionFalse}
 	checkpoint := drain.Checkpoint
 	switch {
+	case drain.UnplannedTermination:
+		condition.Reason, condition.Message = drainReasonUnplannedTermination, "external termination cleanup does not establish a successful graceful drain"
 	case checkpoint != nil && (checkpoint.RemovalRequested || checkpoint.MembershipConfirmedAt != nil):
 		condition.Reason, condition.Message = "RetirementCommitted", "the drain checkpoint was consumed for retirement"
 	case drain.Phase == marklogicv1.DynamicDrainPhaseRetiringHost && checkpoint != nil && checkpoint.DrainVerifiedAt != nil:

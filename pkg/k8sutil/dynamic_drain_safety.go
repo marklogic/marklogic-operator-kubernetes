@@ -45,6 +45,12 @@ func (p *drainPass) retirementAPI() (mlmanage.HostRetirementClient, error) {
 // freshAction reobserves work and identities at the action boundary. Persisted
 // counters and timestamps are diagnostic evidence, never deletion permission.
 func (p *drainPass) freshAction() (bool, *drainFailure) {
+	return p.freshActionWithMode(false)
+}
+
+// Termination cleanup verifies the same identities and storage protection, but
+// cannot promise graceful draining of a pod whose deletion has already begun.
+func (p *drainPass) freshActionWithMode(terminating bool) (bool, *drainFailure) {
 	fail := func(reason, message string) (bool, *drainFailure) {
 		return false, &drainFailure{component: drainComponentKubernetes, reason: reason, message: message}
 	}
@@ -59,24 +65,24 @@ func (p *drainPass) freshAction() (bool, *drainFailure) {
 	if err != nil {
 		return false, classifyMarkLogicFailure(err)
 	}
-	if !present && target.HostID != "" && (p.next.Checkpoint == nil || !p.next.Checkpoint.RemovalRequested || !p.mustRemoveMembership()) {
+	if present && p.membershipRemoved() {
+		return fail(drainReasonIdentityChanged, "removed host reappeared before replica reduction")
+	}
+	if !terminating && !present && target.HostID != "" && (p.next.Checkpoint == nil || !p.next.Checkpoint.RemovalRequested || !p.mustRemoveMembership()) {
 		return fail(drainReasonIdentityChanged, "host disappeared without recorded removal intent")
 	}
-	if !present && target.HostID == "" {
+	if !terminating && !present && target.HostID == "" {
 		if _, failure := p.observeWork(); failure != nil {
 			return false, failure
 		}
 	}
-	if present {
+	if !terminating && present {
 		work, failure := p.observeWork()
 		if failure != nil {
 			return false, failure
 		}
 		if !workIsZero(work) {
 			return fail(drainReasonWaitingForWork, "waiting for target work: "+describeWork(work))
-		}
-		if p.membershipRemoved() {
-			return fail(drainReasonIdentityChanged, "removed host reappeared before replica reduction")
 		}
 	}
 	group := &marklogicv1.MarklogicGroup{}
@@ -88,6 +94,15 @@ func (p *drainPass) freshAction() (bool, *drainFailure) {
 		target.GroupUID != string(group.UID) || target.GroupName != resolvedMarkLogicGroupName(group) ||
 		target.PVCBacked != isDynamicPVCBacked(group) {
 		return fail(drainReasonIdentityChanged, "group configuration or retirement checkpoint changed")
+	}
+	if checkpoint := p.next.Checkpoint; checkpoint != nil && checkpoint.MembershipAction != "" {
+		expected := membershipActionRetain
+		if p.mustRemoveMembership() {
+			expected = membershipActionRemove
+		}
+		if checkpoint.MembershipAction != expected {
+			return fail(drainReasonIdentityChanged, "recorded membership action does not match the target storage mode")
+		}
 	}
 	sts := &appsv1.StatefulSet{}
 	if err := p.oc.drainReader().Get(ctx, client.ObjectKeyFromObject(p.sts), sts); err != nil {
@@ -103,8 +118,9 @@ func (p *drainPass) freshAction() (bool, *drainFailure) {
 	if err := p.oc.drainReader().Get(ctx, client.ObjectKey{Namespace: group.Namespace, Name: target.PodName}, pod); err != nil {
 		return fail(drainReasonIdentityChanged, "reading target before retirement: "+sanitizeDrainError(err))
 	}
-	if string(pod.UID) != target.PodUID || !metav1.IsControlledBy(pod, sts) ||
-		pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
+	if target.PodUID == "" || string(pod.UID) != target.PodUID || !metav1.IsControlledBy(pod, sts) ||
+		(terminating && pod.DeletionTimestamp == nil) ||
+		(!terminating && (pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning)) {
 		return fail(drainReasonIdentityChanged, "target pod identity, ownership or running state changed")
 	}
 	parent, err := p.oc.owningCluster()
@@ -137,6 +153,9 @@ func (p *drainPass) freshAction() (bool, *drainFailure) {
 	}
 	if !retained {
 		return fail(drainReasonPVCNotRetained, "waiting for Retain policies and removal of unsafe PVC owner references")
+	}
+	if terminating {
+		return !present, nil
 	}
 	proxy, failure := p.observeHAProxyExclusion(true)
 	if failure != nil {

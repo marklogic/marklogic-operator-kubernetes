@@ -170,7 +170,8 @@ func TestDynamicDrainCheckpointSchemas(t *testing.T) {
 		prepared.Phase, removing.Phase = "Prepared", "RemovingHost"
 		now := metav1.Now()
 		canonical := &DynamicDrainStatus{
-			OperationID: "enode-1-operation", Attempt: 1, Phase: DynamicDrainPhaseBlocked, ResumePhase: DynamicDrainPhaseRetiringHost,
+			UnplannedTermination: true,
+			OperationID:          "enode-1-operation", Attempt: 1, Phase: DynamicDrainPhaseBlocked, ResumePhase: DynamicDrainPhaseRetiringHost,
 			Target: DynamicDrainTarget{PodName: "enode-1", PodUID: "pod-uid", HostID: legacy.HostID, Ordinal: 1,
 				Hostname: legacy.Hostname, StatefulSetUID: "sts-uid", GroupUID: "group-uid", GroupName: "enode",
 				ClusterName: "cluster", ClusterUID: "cluster-uid", PVCBacked: true},

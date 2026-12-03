@@ -701,7 +701,7 @@ func TestDynamicDrainStaleEvidenceIsRefreshed(t *testing.T) {
 	}
 }
 
-func TestDynamicDrainUnplannedTerminationDoesNotAuthorizeRetirement(t *testing.T) {
+func TestDynamicDrainUnplannedTerminationRecoversAfterTimeout(t *testing.T) {
 	h := newDrainHarness(t, 2, 1, false)
 	h.ml.requests = 1
 	h.runUntil(marklogicv1.DynamicDrainPhaseWaitingForWork, 4)
@@ -714,12 +714,17 @@ func TestDynamicDrainUnplannedTerminationDoesNotAuthorizeRetirement(t *testing.T
 	}
 	h.pass()
 	drain := h.drain()
-	if drain.Phase != marklogicv1.DynamicDrainPhaseBlocked || drain.Reason != drainReasonUnplannedTermination || len(h.ml.removed) != 0 {
+	if drain.Phase != marklogicv1.DynamicDrainPhaseRetiringHost || !drain.UnplannedTermination ||
+		drain.Reason != drainReasonUnplannedTermination || len(h.ml.removed) != 0 {
 		t.Fatalf("unexpected record: %+v", drain)
 	}
-	h.pass()
-	if h.replicas() != 2 {
-		t.Fatal("unplanned deletion must not authorize a new replica reduction")
+	h.runUntil(marklogicv1.DynamicDrainPhaseCompleted, 8)
+	if h.replicas() != 1 || len(h.ml.removed) != 1 || h.ml.removed[0] != "1001" {
+		t.Fatal("external deletion must complete the single storage-aware reduction")
+	}
+	if drain := h.drain(); !drain.UnplannedTermination || drain.Reason != drainReasonUnplannedTermination ||
+		drain.Checkpoint.DrainVerifiedAt != nil || drainReadyCondition(drain).Status == metav1.ConditionTrue {
+		t.Fatalf("cleanup must not assert graceful drain success: %+v", drain)
 	}
 	if countEvents(h.events(), drainReasonUnplannedTermination) != 1 {
 		t.Fatal("expected one unplanned termination warning")

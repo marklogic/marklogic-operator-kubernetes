@@ -29,6 +29,8 @@ Related work:
 - Sequential multi-replica reductions, including manual scale-to-zero.
 - EmptyDir-backed and PVC-backed dynamic hosts.
 - Retry, cancellation and recovery of an interrupted planned retirement.
+- Identity-bound degraded cleanup when the active target is externally
+  deleted or evicted, without extending graceful-drain guarantees to that event.
 - Groups with operator-managed HAProxy, and groups without an applicable
   operator-managed route.
 
@@ -206,7 +208,9 @@ The operator waits for the StatefulSet controller rather than manually stripping
 those owner references.
 
 A known host disappearing before recorded removal intent is an identity or
-unplanned-lifecycle failure, not successful retirement. After recorded removal
+unplanned-lifecycle failure, not successful retirement. For an already
+terminating, identity-verified target, fresh exact absence can satisfy degraded
+membership cleanup without claiming a graceful drain. After recorded removal
 has taken effect, fresh absence replaces workload checks on the removed host.
 
 Whole-cluster restart, lost membership and group-deletion cleanup remain
@@ -217,13 +221,13 @@ restart will reuse the original identity.
 
 | ID | Requirement |
 | --- | --- |
-| DT-027 | Reobserve Kubernetes identities, authoritative intent, HAProxy coverage and MarkLogic workload/membership at destructive boundaries. |
-| DT-028 | Recheck the live clock after network observations; expiration during verification must prevent new membership removal or replica reduction. |
+| DT-027 | Reobserve Kubernetes identities, authoritative intent, HAProxy coverage and MarkLogic workload/membership at planned destructive boundaries. Already terminating targets use the identity-bound degraded cleanup exception in DT-033. |
+| DT-028 | Recheck the live clock after network observations; expiration during verification must prevent new planned membership removal or replica reduction. It must not strand cleanup of an already terminating target under DT-033. |
 | DT-029 | Persist exact `replicasFrom`, `replicasTo` and authorization time before the replica patch. |
 | DT-030 | Recover an already-applied but uncertain replica patch without decrementing replicas again. |
 | DT-031 | Release only the operator's pod finalizer, preserving unrelated finalizers and verifying the target UID. |
-| DT-032 | Wait for actual target pod disappearance and verified routing cleanup before reporting completion or selecting another target. |
-| DT-033 | Report external target deletion/termination as unplanned; do not grant new planned-retirement permission for it. |
+| DT-032 | Wait for actual target pod disappearance and verified routing cleanup before reporting planned completion or selecting another target. Degraded completion under DT-033 must not claim routing verification or graceful draining. |
+| DT-033 | For the exact bound target already terminating outside the operator's reduction, emit `DynamicDrainUnplannedTermination`, persist degraded cleanup, perform the storage-specific membership action, apply only the recorded single replica reduction and release only the operator's finalizer. Do not claim a successful graceful drain. |
 
 Persisted observations and success timestamps are diagnostic evidence, never
 reusable deletion permission. Status-write or read-back failure must stop
@@ -233,6 +237,31 @@ Post-deletion routing cleanup still requires fresh configuration, identity and
 process evidence, but does not require unrelated old workers to finish.
 A finalizer does not prevent containers from stopping after Kubernetes deletion
 has begun; direct pod deletion is not a supported request for planned drain.
+
+### Externally initiated termination
+
+Deletion or eviction of an active target before the replica patch, including
+after authorization, must not permanently hold the ordinal in `Terminating`.
+This also applies while the operation is timed out, blocked or cancelling.
+Fresh reads must verify the original pod UID and deletion timestamp, pod and
+StatefulSet ownership, StatefulSet UID/count, highest ordinal, group/parent
+identities and storage policy. Host ID/hostname verification and PVC retention
+remain mandatory; replacement identities or unsafe claims still block cleanup.
+
+Persist `unplannedTermination: true` before cleanup side effects. Keep routing
+exclusion requested, revoke restoration authorization and report unknown
+traffic/work observations rather than zero counters or `DynamicDrainReady=True`.
+The graceful-drain deadline and HAProxy/work gates do not apply to this degraded
+cleanup: deletion is already underway, so those gates cannot restore the lost
+guarantee. EmptyDir removes the bound membership (or confirms exact absence);
+PVC-backed ordinary scale-in retains membership and claims. Reuse an existing
+authorization and recover an uncertain patch without another decrement.
+
+A raised desired count does not cancel cleanup of a terminating pod. Finish
+the bound single reduction first, then let ordinary reconciliation restore
+capacity. Preserve unrelated finalizers and wait for actual pod disappearance.
+Degraded completion does not require successful HAProxy verification and
+explicitly states that graceful draining was not guaranteed.
 
 ## 5. State machine
 
@@ -294,7 +323,9 @@ it begins at actual pod termination, not at the start of the drain.
 Healthy busy work uses the configured poll interval. Transient failures use
 jittered exponential backoff capped at 30 seconds and the remaining deadline.
 Timeout and identity-change failures latch `Blocked`; other recoverable
-failures can resume within the active deadline.
+failures can resume within the active deadline. An exact, already terminating
+target can enter the degraded cleanup exception above without a retry token;
+the original identity and storage protections are not waived.
 
 An explicit retry is requested on the child or standalone group through:
 
@@ -335,7 +366,7 @@ The durable record is `MarklogicGroup.status.dynamic.drain`.
 | HAProxy | Observation state, configuration hash, serving/confirmed counts and optional old-worker count. |
 | MarkLogic | Observation state, host ID and optional active/queued/executing counters. |
 | Checkpoint | Membership policy, removal intent, drain/membership confirmation times and exact authorized from/to reduction. |
-| Recovery | Last sanitized error, route-restoration authorization and consumed retry token. |
+| Recovery | Last sanitized error, route-restoration authorization, consumed retry token and durable `unplannedTermination` marker. |
 | Terminal | Completion time; retain the active or most recent operation, not an unlimited history. |
 
 Observation states are `Unknown`, `Verified` and `NotApplicable`. Unknown
@@ -406,7 +437,8 @@ reason strings and recovery actions.
 | Pre-commit scale-up | Verify original host health and restored routing, then cancel. |
 | Post-commit scale-up | Complete the bound retirement before capacity recovery. |
 | Operator restart or explicit retry | Preserve identity and intent; obtain fresh evidence before proceeding. |
-| External pod deletion or replacement | Surface unplanned termination/identity failure; do not declare a successful planned drain. |
+| External pod deletion during active drain, timeout, cancellation or between authorization and patch | Emit Warning, persist degraded cleanup, perform the storage-specific action, apply one reduction and release only the operator finalizer; do not claim a graceful drain. |
+| Replacement target, changed ownership or unsafe PVC retention | Block side effects; never apply degraded cleanup to a live or replacement identity. |
 | HPA scale-down during busy work | `/scale` may show requested one and observed two until safe retirement completes. |
 | Non-retiring pods/proxy during ordinary drain | No workflow-induced restart or replacement; preserve unrelated identities. |
 
