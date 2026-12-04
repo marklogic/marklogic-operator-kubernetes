@@ -996,7 +996,7 @@ func parseDigestChallenge(header string) map[string]string {
 			if len(value) < 2 || value[len(value)-1] != '"' {
 				return nil
 			}
-			var decoded strings.Builder
+			decoded := make([]byte, 0, len(value)-2)
 			for i := 1; i < len(value)-1; i++ {
 				if value[i] == '\\' {
 					i++
@@ -1006,9 +1006,9 @@ func parseDigestChallenge(header string) map[string]string {
 				} else if value[i] == '"' {
 					return nil
 				}
-				decoded.WriteByte(value[i])
+				decoded = append(decoded, value[i])
 			}
-			value = decoded.String()
+			value = string(decoded)
 		}
 		if _, exists := params[key]; exists {
 			return nil

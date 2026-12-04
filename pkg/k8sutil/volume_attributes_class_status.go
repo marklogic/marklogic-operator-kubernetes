@@ -209,8 +209,9 @@ func (oc *OperatorContext) observeUnusedPrecreatedPVCs() (reconcile.Result, erro
 		if before != nil {
 			before = before.DeepCopy()
 		}
+		var conditionChanged bool
 		if observationErr != nil {
-			meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{Type: StorageClaimsInUseCondition,
+			conditionChanged = meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{Type: StorageClaimsInUseCondition,
 				Status: metav1.ConditionUnknown, ObservedGeneration: latest.Generation, Reason: "PrecreatedPVCObservationFailed", Message: observationErr.Error()})
 		} else {
 			if len(unused) > 0 && latest.Status.Storage == nil {
@@ -223,14 +224,14 @@ func (oc *OperatorContext) observeUnusedPrecreatedPVCs() (reconcile.Result, erro
 				}
 			}
 			if len(unused) > 0 {
-				meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{Type: StorageClaimsInUseCondition,
+				conditionChanged = meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{Type: StorageClaimsInUseCondition,
 					Status: metav1.ConditionFalse, ObservedGeneration: latest.Generation, Reason: "UnusedPrecreatedPVCs",
 					Message: fmt.Sprintf("%d precreated PVCs have no observed Pod references and are outside the live replica range; retained without automatic deletion. See status.storage.unusedPVCs", len(unused))})
 			} else {
-				meta.RemoveStatusCondition(&latest.Status.Conditions, StorageClaimsInUseCondition)
+				conditionChanged = meta.RemoveStatusCondition(&latest.Status.Conditions, StorageClaimsInUseCondition)
 			}
 		}
-		if reflect.DeepEqual(original, latest) {
+		if !conditionChanged && reflect.DeepEqual(original.Status.Storage, latest.Status.Storage) {
 			return nil
 		}
 		if err := oc.Client.Status().Patch(oc.Ctx, latest, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {

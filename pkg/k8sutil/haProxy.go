@@ -16,7 +16,7 @@ import (
 
 // generateHAProxyData generates the HAProxy Config Data
 func generateHAProxyConfigMapData(ctx context.Context, cr *marklogicv1.MarklogicCluster) map[string]string {
-	return generateHAProxyConfigMapDataExcluding(ctx, cr, nil)
+	return generateHAProxyConfigMapDataExcluding(ctx, cr, map[string]map[int]bool{})
 }
 
 func generateHAProxyConfigMapDataExcluding(ctx context.Context, cr *marklogicv1.MarklogicCluster, excluded map[string]map[int]bool) map[string]string {
