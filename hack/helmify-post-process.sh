@@ -370,9 +370,17 @@ if not re.search(r'^    haproxyReloaderImage:', values, re.MULTILINE):
     values, count = re.subn(
         r'(?m)^  manager:\n',
         '  manager:\n'
-        '    # Optional operator image mirror for HAProxy reloader installation.\n'
-        '    # Empty uses this chart\'s operator image (repository:tag), so the operator\n'
-        '    # needs no API lookup; HAProxy pods need their own pull secrets for it.\n'
+        '    # Image that provides the HAProxy reloader binary (the init container of every\n'
+        '    # HAProxy pod runs it). Empty uses this chart\'s operator image (repository:tag).\n'
+        '    # Set it when the operator image is mirrored to a private registry, or to pin the\n'
+        '    # reloader so that upgrading the operator does not roll the HAProxy pods: the\n'
+        '    # init container image is part of the pod template, so any change to this value\n'
+        '    # (including the default, which follows the operator tag) rolls them.\n'
+        '    # - The HAProxy pods pull this image, so spec.haproxy.imagePullSecrets must allow it.\n'
+        '    # - Use the same version as the operator unless the release notes say the reload\n'
+        '    #   protocol is unchanged for that release.\n'
+        '    # - Other pod-template changes (HAProxy image, security context, affinity)\n'
+        '    #   still roll the pods.\n'
         '    haproxyReloaderImage: ""\n',
         values, count=1,
     )
