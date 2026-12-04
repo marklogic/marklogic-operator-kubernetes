@@ -50,7 +50,7 @@
  http://iue.progress.com/3dpartysoftwares/Pages/default.aspx by following the instructions set forth therein.
 
   HAProxy | 3.4.3
-  Red Hat Universal Base Image 9 (UBI9) | 9.8
+  Red Hat Universal Base Image 9 (UBI9) | 9.9
 
  ----------------------------------------------------------------------------------------------------------------------------
 
@@ -865,7 +865,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ---
 
 Red Hat Universal Base Image End User License Agreement
-(Red Hat Universal Base Image 9 (UBI9) 9.8)
+(Red Hat Universal Base Image 9 (UBI9) 9.9)
 
 END USER LICENSE AGREEMENT
 RED HAT UNIVERSAL BASE IMAGE
