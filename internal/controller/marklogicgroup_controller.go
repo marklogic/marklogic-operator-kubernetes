@@ -250,11 +250,12 @@ func (r *MarklogicGroupReconciler) podToMarklogicGroup(ctx context.Context, obj 
 	}
 	requests := []reconcile.Request{}
 	seen := map[client.ObjectKey]bool{}
-	appendRequest := func(key client.ObjectKey) {
-		if !seen[key] {
-			seen[key] = true
-			requests = append(requests, reconcile.Request{NamespacedName: key})
+	appendRequest := func(requests []reconcile.Request, key client.ObjectKey) []reconcile.Request {
+		if seen[key] {
+			return requests
 		}
+		seen[key] = true
+		return append(requests, reconcile.Request{NamespacedName: key})
 	}
 
 	// Find the StatefulSet that owns this pod
@@ -272,7 +273,7 @@ func (r *MarklogicGroupReconciler) podToMarklogicGroup(ctx context.Context, obj 
 		// Find the MarklogicGroup that owns the StatefulSet
 		for _, stsOwnerRef := range sts.GetOwnerReferences() {
 			if stsOwnerRef.Kind == "MarklogicGroup" {
-				appendRequest(client.ObjectKey{Name: stsOwnerRef.Name, Namespace: pod.Namespace})
+				requests = appendRequest(requests, client.ObjectKey{Name: stsOwnerRef.Name, Namespace: pod.Namespace})
 			}
 		}
 	}
@@ -285,7 +286,7 @@ func (r *MarklogicGroupReconciler) podToMarklogicGroup(ctx context.Context, obj 
 			continue
 		}
 		for _, request := range r.pvcToMarklogicGroup(ctx, claim) {
-			appendRequest(request.NamespacedName)
+			requests = appendRequest(requests, request.NamespacedName)
 		}
 	}
 	return requests

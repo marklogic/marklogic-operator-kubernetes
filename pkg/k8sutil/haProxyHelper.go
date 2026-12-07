@@ -47,6 +47,13 @@ type HAProxyConfig struct {
 	FrontEndConfigMap map[string]FrontEndConfig
 	BackendConfigMap  map[string][]BackendConfig
 	TCPConfigMap      map[string][]TCPConfig
+	// Excluded lists, per group, pod ordinals that must not receive traffic even though they
+	// are within the group's replica count, such as a dynamic host whose retirement is underway.
+	Excluded map[string]map[int]bool
+}
+
+func (c *HAProxyConfig) excluded(group string, ordinal int) bool {
+	return c != nil && c.Excluded[group][ordinal]
 }
 
 type FrontEndConfig struct {
@@ -314,6 +321,9 @@ backend {{ .BackendName }}
 			groupReplicas := backend.Replicas
 
 			for i := 0; i < groupReplicas; i++ {
+				if config.excluded(name, i) {
+					continue
+				}
 				data := &HAProxyTemplate{
 					PortNumber:       backend.TargetPort,
 					PodName:          name,
@@ -414,6 +424,9 @@ listen marklogic-TCP-{{.TcpName}}
 		name := tcpConfigSlice[0].GroupName
 		for _, tcpConfig := range tcpConfigSlice {
 			for i := 0; i < tcpConfig.Replicas; i++ {
+				if config.excluded(tcpConfig.GroupName, i) {
+					continue
+				}
 				data := &HAProxyTemplate{
 					PortNumber:  tcpConfig.TargetPort,
 					PodName:     tcpConfig.PodName,

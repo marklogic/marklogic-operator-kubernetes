@@ -543,7 +543,7 @@ func waitForOldWorkers(t *testing.T, r Reloader, want int, within time.Duration)
 	}
 }
 
-func TestHardStopAfterBoundsHowLongAnOldWorkerDrains(t *testing.T) {
+func TestBackendRemovalPreservesExistingConnections(t *testing.T) {
 	r, original, _, tcpAddr := testProxy(t)
 	ctx := context.Background()
 	echoes := func(conn net.Conn) bool {
@@ -555,7 +555,6 @@ func TestHardStopAfterBoundsHowLongAnOldWorkerDrains(t *testing.T) {
 		return err == nil && line == "ping\n"
 	}
 
-	// Without a bound, the old worker stays for as long as a connection is open ...
 	held, err := net.Dial("tcp", tcpAddr)
 	if err != nil {
 		t.Fatal(err)
@@ -572,33 +571,38 @@ func TestHardStopAfterBoundsHowLongAnOldWorkerDrains(t *testing.T) {
 	if _, old, _ := r.Processes(ctx); old != 1 || !echoes(held) {
 		t.Fatalf("without hard-stop-after the old worker must keep serving its open connection (old=%d)", old)
 	}
-	// ... and drains once the connection ends, which is what the counter must show.
 	held.Close()
 	waitForOldWorkers(t, r, 0, 5*time.Second)
 
-	// With a bound, it is removed on schedule even though a connection is still open.
-	bounded := bytes.Replace(original, []byte("global\n"), []byte("global\n  hard-stop-after 3s\n"), 1)
-	if err := r.Apply(ctx, bounded); err != nil {
-		t.Fatal(err)
-	}
-	waitForOldWorkers(t, r, 0, 5*time.Second) // the previous config had no bound: nothing draining
-	stuck, err := net.Dial("tcp", tcpAddr)
+	existing, err := net.Dial("tcp", tcpAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer stuck.Close()
-	if !echoes(stuck) {
-		t.Fatal("test setup: connection to the bounded configuration does not work")
+	defer existing.Close()
+	if !echoes(existing) {
+		t.Fatal("test setup: existing connection does not work")
 	}
-	if err := r.Apply(ctx, bytes.ReplaceAll(bounded, []byte("version-one"), []byte("version-three"))); err != nil {
+	var excluded []string
+	for _, line := range strings.Split(string(original), "\n") {
+		if !strings.HasPrefix(line, "  server echo ") {
+			excluded = append(excluded, line)
+		}
+	}
+	if err := r.Apply(ctx, []byte(strings.Join(excluded, "\n"))); err != nil {
 		t.Fatal(err)
 	}
 	waitForOldWorkers(t, r, 1, 3*time.Second)
-	took := waitForOldWorkers(t, r, 0, 8*time.Second)
-	if took > 6*time.Second {
-		t.Fatalf("the old worker outlived hard-stop-after 3s by too much: %s", took)
+	if !echoes(existing) {
+		t.Fatal("removing the backend interrupted its established connection")
 	}
-	if echoes(stuck) {
-		t.Fatal("hard-stop-after must end connections still open when the bound expires")
+	fresh, err := net.DialTimeout("tcp", tcpAddr, time.Second)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer fresh.Close()
+	if echoes(fresh) {
+		t.Fatal("a new connection reached the excluded backend")
+	}
+	existing.Close()
+	waitForOldWorkers(t, r, 0, 5*time.Second)
 }

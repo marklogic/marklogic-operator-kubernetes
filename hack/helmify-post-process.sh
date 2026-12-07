@@ -245,6 +245,48 @@ else
     echo "  WARNING: ${MARKLOGICGROUP_CRD_FILE} not found – skipping MarklogicGroup CRD fix."
 fi
 
+# Keep chart CRD schemas and subresources aligned with controller-gen, including
+# dynamic drain checkpoints, autoscaling configuration, and the group /scale API.
+python3 - "${MARKLOGICCLUSTER_CRD_FILE}" "${MARKLOGICGROUP_CRD_FILE}" << 'PYEOF'
+from pathlib import Path
+import sys
+
+for chart_name, resource in zip(sys.argv[1:], ("marklogicclusters", "marklogicgroups")):
+    chart = Path(chart_name)
+    if not chart.is_file():
+        raise SystemExit(f"ERROR: chart CRD is missing: {chart}")
+    base = Path("config/crd/bases") / f"marklogic.progress.com_{resource}.yaml"
+    if not base.is_file():
+        raise SystemExit(f"ERROR: generated native CRD is missing: {base}")
+    expected_name = f"  name: {resource}.marklogic.progress.com\n"
+    template = chart.read_text()
+    native = base.read_text()
+    if template.splitlines(keepends=True).count(expected_name) != 1 or \
+       native.splitlines(keepends=True).count(expected_name) != 1:
+        raise SystemExit(f"ERROR: CRD identity does not match {resource}")
+
+    def spec_bounds(text, path):
+        lines = text.splitlines(keepends=True)
+        starts = [i for i, line in enumerate(lines) if line == "spec:\n"]
+        if len(starts) != 1:
+            raise SystemExit(f"ERROR: expected exactly one root spec in {path}")
+        start = starts[0]
+        end = next((i for i in range(start + 1, len(lines))
+                    if lines[i].strip() and not lines[i][0].isspace()), len(lines))
+        if end == start + 1:
+            raise SystemExit(f"ERROR: empty CRD spec in {path}")
+        return lines, start, end
+
+    template_lines, chart_start, chart_end = spec_bounds(template, chart)
+    native_lines, base_start, base_end = spec_bounds(native, base)
+    result = "".join(template_lines[:chart_start] + native_lines[base_start:base_end] + template_lines[chart_end:])
+    if result != template:
+        chart.write_text(result)
+        print(f"  [{chart.name}] Synchronized CRD spec from {base}.")
+    else:
+        print(f"  [{chart.name}] CRD spec already matches {base}.")
+PYEOF
+
 # ──────────────────────────────────────────────────────────────────────────────
 # 1. values.yaml – add scope + metrics sections if helmify removed them
 #               – strip manager.args and metricsService.ports (now in templates)

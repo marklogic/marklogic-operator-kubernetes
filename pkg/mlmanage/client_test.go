@@ -7,6 +7,7 @@ import (
 	"crypto"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -441,6 +442,132 @@ func TestEnsureOAuthAppServerUpdatesExistingConfiguration(t *testing.T) {
 	}
 }
 
+func TestDoJSONAuthenticationChallenges(t *testing.T) {
+	t.Parallel()
+
+	digestChallenge := `Digest realm="manage", nonce="nonce123", qop="auth", algorithm=MD5`
+	for _, tt := range []struct {
+		name       string
+		challenges []string
+		scheme     string
+		reject     bool
+		wantCalls  int
+	}{
+		{name: "basic", challenges: []string{`Basic realm="public"`}, scheme: "Basic", wantCalls: 2},
+		{name: "case insensitive basic", challenges: []string{`bAsIc realm="public"`}, scheme: "Basic", wantCalls: 2},
+		{name: "prefer digest", challenges: []string{`Basic realm="public"`, digestChallenge}, scheme: "Digest", wantCalls: 2},
+		{name: "combined basic then digest", challenges: []string{`Basic realm="public", ` + digestChallenge}, scheme: "Digest", wantCalls: 2},
+		{name: "combined digest then basic", challenges: []string{digestChallenge + `, Basic realm="public"`}, scheme: "Digest", wantCalls: 2},
+		{name: "unsupported before basic", challenges: []string{`Bearer realm="public", Basic realm="public"`}, scheme: "Basic", wantCalls: 2},
+		{name: "unsupported token68 before basic", challenges: []string{`Negotiate YWJj==, Basic realm="public"`}, scheme: "Basic", wantCalls: 2},
+		{name: "comma in unsupported quoted value", challenges: []string{`Bearer realm="public, Basic realm=fake", Basic realm="real"`}, scheme: "Basic", wantCalls: 2},
+		{name: "no scheme within quoted value", challenges: []string{`Bearer realm="public, Basic realm=fake"`}, reject: true, wantCalls: 1},
+		{name: "quoted escape before basic", challenges: []string{`Bearer realm="public\" , Basic realm=fake", Basic realm="real"`}, scheme: "Basic", wantCalls: 2},
+		{name: "case and tab before digest", challenges: []string{"Basic realm=\"public\", dIgEsT\trealm=\"manage\", nonce=\"nonce123\", qop=\"auth\""}, scheme: "Digest", wantCalls: 2},
+		{name: "digest unsupported qop then basic", challenges: []string{`Digest realm="manage", nonce="nonce123", qop="auth-int", Basic realm="public"`}, scheme: "Basic", wantCalls: 2},
+		{name: "digest empty qop then basic", challenges: []string{`Digest realm="manage", nonce="nonce123", qop="", Basic realm="public"`}, scheme: "Basic", wantCalls: 2},
+		{name: "digest quoted qop list and realm", challenges: []string{`Basic realm="public", Digest realm="manage,service", nonce="nonce123", qop="auth-int,auth"`}, scheme: "Digest", wantCalls: 2},
+		{name: "unsupported quoted digest is not a challenge", challenges: []string{`Bearer realm="public, Digest realm=fake"`}, reject: true, wantCalls: 1},
+		{name: "unterminated quoted value", challenges: []string{`Bearer realm="public, Basic realm=ignored`}, reject: true, wantCalls: 1},
+		{name: "digest unsupported algorithm then digest", challenges: []string{`Digest realm="manage", nonce="nonce123", algorithm=SHA-512, ` + digestChallenge}, scheme: "Digest", wantCalls: 2},
+		{name: "multiple fields with combined challenges", challenges: []string{`Bearer realm="x", Basic realm="public"`, `Negotiate, ` + digestChallenge}, scheme: "Digest", wantCalls: 2},
+		{name: "rejected basic credentials", challenges: []string{`Basic realm="public"`}, scheme: "Basic", reject: true, wantCalls: 2},
+		{name: "unsupported challenge", challenges: []string{`Bearer realm="public"`}, reject: true, wantCalls: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if r.Method != http.MethodPost || r.URL.Path != "/manage/v2/groups" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				var payload map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Errorf("decode request body: %v", err)
+				}
+				if payload["group-name"] != "DynamicEval" || r.Header.Get("Content-Type") != "application/json" {
+					t.Error("authentication retry must preserve the request body and content type")
+				}
+				if calls == 1 {
+					if r.Header.Get("Authorization") != "" {
+						t.Error("initial request must not send credentials before a challenge")
+					}
+				} else if tt.scheme == "Basic" {
+					user, password, ok := r.BasicAuth()
+					if !ok || user != "user" || password != "password" {
+						t.Error("retry must use the configured Basic credentials")
+					}
+				} else if !strings.HasPrefix(r.Header.Get("Authorization"), tt.scheme+" ") {
+					t.Errorf("retry must use %s authentication", tt.scheme)
+				}
+
+				if calls == 1 || tt.reject {
+					for _, challenge := range tt.challenges {
+						w.Header().Add("WWW-Authenticate", challenge)
+					}
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+			}))
+			defer server.Close()
+
+			client := &managementClient{baseURL: server.URL, username: "user", password: "password", httpClient: server.Client()}
+			_, _, err := client.doJSON(context.Background(), http.MethodPost, "/manage/v2/groups", nil, map[string]string{"group-name": "DynamicEval"}, http.StatusCreated)
+			if tt.reject {
+				if err == nil || !strings.Contains(err.Error(), "status 401") {
+					t.Errorf("expected explicit unauthorized error, got %v", err)
+				}
+			} else if err != nil {
+				t.Errorf("authenticated request failed: %v", err)
+			}
+			if calls != tt.wantCalls {
+				t.Errorf("expected %d requests, got %d", tt.wantCalls, calls)
+			}
+		})
+	}
+}
+
+func TestDigestChallengeQuotedValues(t *testing.T) {
+	t.Parallel()
+
+	challenge := `Digest realm="manage,service", nonce="n,123", qop="auth-int,auth", algorithm=SHA-256`
+	header := buildDigestAuthorizationHeader(challenge, http.MethodGet, "/manage/v2", "user", "password")
+	if !strings.HasPrefix(header, "Digest ") || !strings.Contains(header, `realm="manage,service"`) ||
+		!strings.Contains(header, `nonce="n,123"`) || !strings.Contains(header, "qop=auth") {
+		t.Fatalf("quoted comma values were not preserved: %q", header)
+	}
+	parts := parseDigestChallenge(header)
+	if parts["realm"] != "manage,service" || parts["nonce"] != "n,123" {
+		t.Fatalf("authorization values were not preserved: %#v", parts)
+	}
+	ha1 := digestHex("user:manage,service:password", crypto.SHA256)
+	ha2 := digestHex("GET:/manage/v2", crypto.SHA256)
+	expected := digestHex(ha1+":n,123:00000001:"+parts["cnonce"]+":auth:"+ha2, crypto.SHA256)
+	if parts["response"] != expected {
+		t.Fatalf("digest was computed with incorrect quoted values")
+	}
+}
+
+func TestDigestChallengeEscapedQuotedValues(t *testing.T) {
+	t.Parallel()
+
+	challenge := `Digest realm="quoted\"realm", nonce="n\\123", opaque="a\"b", qop="auth"`
+	header := buildDigestAuthorizationHeader(challenge, http.MethodGet, "/manage/v2", "user", "password")
+	values := parseDigestChallenge(header)
+	if values["realm"] != `quoted"realm` || values["nonce"] != `n\123` || values["opaque"] != `a"b` {
+		t.Fatalf("escaped values were not preserved: %#v", values)
+	}
+	ha1 := digestHex(`user:quoted"realm:password`, crypto.MD5)
+	ha2 := digestHex("GET:/manage/v2", crypto.MD5)
+	expected := digestHex(ha1+`:`+`n\123`+`:00000001:`+values["cnonce"]+`:auth:`+ha2, crypto.MD5)
+	if values["response"] != expected {
+		t.Fatal("digest was computed with incorrect escaped values")
+	}
+}
+
 func TestDoJSONRetriesWithDigestAuthChallenge(t *testing.T) {
 	t.Parallel()
 
@@ -811,6 +938,50 @@ func TestResolveClusterNameCandidatesVersionEnvelopePreservesInnerNameOrder(t *t
 	if innerIdx >= envelopeIdx {
 		t.Fatalf("expected inner name %q (idx %d) to appear before envelope key %q (idx %d) in %v",
 			innerName, innerIdx, envelopeKey, envelopeIdx, candidates)
+	}
+}
+
+func TestListGroupHostsPreservesHostIDs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		rawID  string
+		hostID string
+	}{
+		{name: "string ID", rawID: `"11167043736970146857"`, hostID: "11167043736970146857"},
+		{name: "numeric ID beyond float precision", rawID: `11167043736970146857`, hostID: "11167043736970146857"},
+		{name: "maximum unsigned numeric ID", rawID: `18446744073709551615`, hostID: "18446744073709551615"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/manage/v2/hosts" ||
+					r.URL.Query().Get("group-id") != "dynamic" ||
+					r.URL.Query().Get("view") != "status" || r.URL.Query().Get("format") != "json" {
+					t.Errorf("unexpected group-list request: %s %s", r.Method, r.URL)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"host-status-list":{"status-list-items":{"status-list-item":[{"nameref":"dynamic-1.example.test","idref":%s,"status":"online"}]}}}`, test.rawID)
+			}))
+			defer server.Close()
+
+			client := &managementClient{baseURL: server.URL, httpClient: server.Client()}
+			hosts, err := client.ListGroupHosts(context.Background(), "dynamic")
+			if err != nil {
+				t.Fatalf("ListGroupHosts returned error: %v", err)
+			}
+			if len(hosts) != 1 {
+				t.Fatalf("expected one group host, got %d", len(hosts))
+			}
+			want := GroupHost{Name: "dynamic-1.example.test", HostID: test.hostID, Online: true}
+			if hosts[0] != want {
+				t.Fatalf("group host = %+v, want %+v", hosts[0], want)
+			}
+		})
 	}
 }
 

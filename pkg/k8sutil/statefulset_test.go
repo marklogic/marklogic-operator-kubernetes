@@ -50,6 +50,22 @@ func TestEnvironmentVariablesXdqpSSLDefault(t *testing.T) {
 	}
 }
 
+func TestGenerateStatefulSetsDefUsesPinnedCopyCertsImage(t *testing.T) {
+	statefulSet := generateStatefulSetsDef(
+		metav1.ObjectMeta{},
+		statefulSetParameters{},
+		metav1.OwnerReference{},
+		containerParameters{Tls: &marklogicv1.Tls{EnableOnDefaultAppServers: true}},
+	)
+
+	if len(statefulSet.Spec.Template.Spec.InitContainers) != 1 {
+		t.Fatalf("init containers = %d, want 1", len(statefulSet.Spec.Template.Spec.InitContainers))
+	}
+	if got, want := statefulSet.Spec.Template.Spec.InitContainers[0].Image, "redhat/ubi9:9.9"; got != want {
+		t.Fatalf("copy-certs image = %q, want %q", got, want)
+	}
+}
+
 func TestStatefulSetPodTemplateIgnoresVACAdmissionRetryToken(t *testing.T) {
 	reconcile := func(token string) (*appsv1.StatefulSet, *marklogicv1.MarklogicGroup) {
 		t.Helper()

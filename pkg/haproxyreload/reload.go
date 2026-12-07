@@ -20,8 +20,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -109,10 +110,9 @@ func (r Reloader) Validate(ctx context.Context, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	defer removeLogged(file.Name())
 	if _, err := file.Write(data); err != nil {
-		file.Close()
-		return err
+		return errors.Join(err, file.Close())
 	}
 	if err := file.Close(); err != nil {
 		return err
@@ -145,18 +145,15 @@ func (r Reloader) write(name string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	defer removeLogged(file.Name())
 	if _, err = file.Write(data); err != nil {
-		file.Close()
-		return err
+		return errors.Join(err, file.Close())
 	}
 	if err = file.Chmod(0660); err != nil {
-		file.Close()
-		return err
+		return errors.Join(err, file.Close())
 	}
 	if err = file.Sync(); err != nil {
-		file.Close()
-		return err
+		return errors.Join(err, file.Close())
 	}
 	if err = file.Close(); err != nil {
 		return err
@@ -169,7 +166,7 @@ func (r Reloader) cli(ctx context.Context, command string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer conn.Close()
+	defer closeLogged(conn, "HAProxy master CLI connection")
 	deadline := time.Now().Add(Timeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
@@ -262,16 +259,16 @@ func (r Reloader) WithLock(ctx context.Context, fn func() error) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer closeLogged(file, "reload lock")
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err = unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) {
+		if !errors.Is(err, unix.EWOULDBLOCK) {
 			return err
 		}
 		select {
@@ -280,7 +277,7 @@ func (r Reloader) WithLock(ctx context.Context, fn func() error) error {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	defer syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	defer unlockLogged(file)
 	return fn()
 }
 
@@ -348,19 +345,24 @@ func (r Reloader) Apply(ctx context.Context, data []byte) error {
 	if err := r.write("active.cfg", data); err != nil {
 		return err
 	}
-	err = r.reload(ctx)
-	if err == nil {
-		err = r.write("committed.cfg", data)
-	}
-	if err == nil {
+	activateErr := r.activate(ctx, data)
+	if activateErr == nil {
 		return nil
 	}
 	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), Timeout)
 	defer cancel()
 	if restoreErr := r.restore(rollbackCtx, previous); restoreErr != nil {
-		return errors.Join(err, fmt.Errorf("rollback failed: %w", restoreErr))
+		return errors.Join(activateErr, fmt.Errorf("rollback failed: %w", restoreErr))
 	}
-	return err
+	return activateErr
+}
+
+// activate reloads HAProxy with the already written active.cfg and records it as committed.
+func (r Reloader) activate(ctx context.Context, data []byte) error {
+	if err := r.reload(ctx); err != nil {
+		return err
+	}
+	return r.write("committed.cfg", data)
 }
 
 func (r Reloader) Status(ctx context.Context) (Status, error) {

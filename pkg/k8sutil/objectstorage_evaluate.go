@@ -130,20 +130,28 @@ func resolveObjectStorageCredentials(provider objectStorageProvider, data map[st
 	}
 }
 
-func writeFingerprintFrame(w io.Writer, value string) {
+func writeFingerprintFrame(w io.Writer, value string) error {
 	var length [8]byte
 	binary.BigEndian.PutUint64(length[:], uint64(len(value)))
-	_, _ = w.Write(length[:])
-	_, _ = io.WriteString(w, value)
+	if _, err := w.Write(length[:]); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, value)
+	return err
 }
 
 // objectStorageFingerprint is an opaque HMAC-SHA256 keyed by the cluster UID over a length-framed encoding.
 func objectStorageFingerprint(clusterUID types.UID, provider objectStorageProvider, fields [][2]string) string {
 	mac := hmac.New(sha256.New, []byte(clusterUID))
-	writeFingerprintFrame(mac, string(provider))
+	frames := []string{string(provider)}
 	for _, field := range fields {
-		writeFingerprintFrame(mac, field[0])
-		writeFingerprintFrame(mac, field[1])
+		frames = append(frames, field[0], field[1])
+	}
+	for _, frame := range frames {
+		// hash.Hash.Write never returns an error; a failure here means the invariant broke.
+		if err := writeFingerprintFrame(mac, frame); err != nil {
+			panic(fmt.Sprintf("writing to HMAC: %v", err))
+		}
 	}
 	return hex.EncodeToString(mac.Sum(nil))
 }

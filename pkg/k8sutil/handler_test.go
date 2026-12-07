@@ -212,6 +212,9 @@ func TestReconsileMarklogicGroupHandlerSkipsServiceCreateWhenDynamicGroupDeletin
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("failed to add core scheme: %v", err)
 	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add apps scheme: %v", err)
+	}
 
 	now := metav1.Now()
 	group := &marklogicv1.MarklogicGroup{

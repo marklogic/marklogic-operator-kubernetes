@@ -70,6 +70,19 @@ kubectl get pods -n marklogic-operator-system
 kubectl get crd -n marklogic-operator-system | grep 'marklogic'
 ```
 
+### Dynamic E-node autoscaling and teardown
+
+Dynamic E-nodes require MarkLogic 12 or later. Opted-in HPAs target the
+`MarklogicGroup` through its `/scale` endpoint; the operator safely realizes
+the requested capacity.
+
+For autoscaling configuration and an `autoscaling/v2` HPA example, see the
+[administrator/engineering guide](./docs/dynamic-enode-hpa-technical.md) and
+[application developer guide](./docs/dynamic-enode-hpa-guide.md). The consolidated
+[teardown specification and operational reference](./docs/spec/dynamic-enode-teardown-functional-spec.md)
+covers requirements, state transitions, checkpoints, recovery, diagnostics and
+validation boundaries.
+
 ### HAProxy configuration hot reload
 
 HAProxy uses a pod-local sidecar for validated master-worker reloads by default;
@@ -185,13 +198,51 @@ by this authentication. Changing the password is applied as a normal hot reload;
 same password again changes nothing.
 
 **Draining workers.** After a reload, a worker of the previous configuration keeps serving its open
-connections. `hard-stop-after` ends it eventually: one hour, or twice the longest of
-`timeout.client` and `timeout.server` if that is larger, so a long request that was in flight
-during a reload is not cut short. Each pod's entry in the `marklogic-haproxy-reload-status`
-ConfigMap shows how many old workers are still draining (`oldWorkers`).
+connections until they finish naturally. Generated configuration deliberately has no
+`hard-stop-after`: a long-running query or load must not be terminated merely because
+a reload happened. Existing client/server idle timeouts still apply. Old workers can
+therefore remain indefinitely and consume resources; monitor `oldWorkers` in each
+pod's entry in the `marklogic-haproxy-reload-status` ConfigMap. Reports include pod
+identity and fresh, verified process observations; a missing or stale report is not
+proof that connections have finished.
 
-On upgrade, the first reconcile changes the generated configuration (the hashed credential and
-`hard-stop-after`); it is applied as a normal hot reload.
+**Dynamic scale-in.** A durable operation drains one highest-ordinal pod at a time,
+independently of busy lower ordinals. It verifies HAProxy exclusion and natural
+old-worker completion, then checks host-specific requests and queued/executing
+Task Server work through the bootstrap Management API on port 8002 using Basic
+or Digest authentication.
+Fresh identity, workload and routing checks precede irreversible actions; unavailable
+evidence never means idle. EmptyDir membership is removed and absence confirmed;
+PVC-backed membership and PVC contents are retained, with `Retain` policies and
+safe owner references required. The StatefulSet is reduced by exactly one and only
+the operator's matching cleanup finalizer is released.
+
+The nine-phase `status.dynamic.drain` operation exposes group conditions
+`DynamicDrainInProgress`, `DynamicDrainBlocked` and `DynamicDrainReady`, plus a parent
+`DynamicScaleInBlocked` summary. The default 300-second timeout blocks rather than
+forces deletion; polling defaults to five seconds. Explicit retries and verified
+pre-commit cancellation are supported. Committed retirement finishes before normal
+scale-up. Direct/other-proxy traffic remains outside routing control. Install updated CRDs
+before the operator; legacy checkpoints migrate automatically. A live busy-query
+scale-in/out test confirmed PVC reuse.
+
+If the active target is externally deleted or evicted before the replica patch,
+including after authorization or during timeout/cancellation, the operator
+emits `DynamicDrainUnplannedTermination` and persists
+`status.dynamic.drain.unplannedTermination: true`. It performs identity-bound,
+storage-aware cleanup, completes the single recorded reduction and releases
+only its own finalizer. Identity and PVC-retention protections still apply,
+but the graceful deadline and HAProxy/work gates do not strand an already
+terminating target. This is degraded cleanup, not a successful graceful drain;
+raised desired capacity is restored through normal scaling afterward.
+Focused envtest coverage verifies externally initiated deletion of a busy
+target using a fake MarkLogic client; it is not a live eviction test.
+
+Removing a previously generated `hard-stop-after` is itself a hot reload. Workers
+already started with that directive retain their original policy; it cannot be
+revoked retroactively by a new configuration. The one-time migration to sidecar-based
+reloads and other pod-template changes still require a rollout. Neither an upgrade
+nor infrastructure failure can be described as guaranteed connection-preserving.
 
 ### Install MarkLogic Cluster
 Once MarkLogic Operator Pod is running, use your custom manifests or choose from sample manifests from this repository located in the `./config/samples` directory.
