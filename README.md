@@ -85,53 +85,86 @@ the operator abandons or rolls back the change after 10 minutes and reports the 
 involved in the `HAProxyReloadReady` condition and Events; a liveness probe restarts
 a sidecar that stops making progress. An activation that passes validation but fails
 when HAProxy starts (for example, a port that is already in use) is rolled back on every
-replica and is not retried until the spec changes (see "Retrying a rejected configuration"
+replica and is not retried until the spec changes (see "Retrying a failed configuration"
 below); HAProxy itself pauses the listeners of the affected pod for a couple of seconds
 while it tries and restores the previous configuration.
 Subsequent configuration-only changes preserve HAProxy pods, containers, and active connections.
 Image, security context, certificate volume, and other pod-template changes still
 require a rollout.
 
-**Upgrading to 1.4.0 drops existing HAProxy connections.** Existing HAProxy Deployments change their pod
-template (reloader sidecar, init container, volumes), so Kubernetes rolls every HAProxy pod once.
-The Deployment uses the default rolling update (one extra pod, none unavailable), so an old pod keeps
-serving new connections until its replacement is Ready, and a failed image pull stalls the rollout
-instead of taking HAProxy down. What is interrupted is the **existing connections** of each pod that
-is replaced: they are dropped when that pod terminates, so long-lived connections (for example the
-TCP ports) must reconnect. Running at least two HAProxy replicas (`spec.haproxy.replicas`) and
-scheduling the upgrade in a maintenance window limits the impact. This applies to the upgrade only;
-after it, configuration changes are hot reloads.
+**Upgrading to 1.4.0 interrupts HAProxy connections (plan for downtime).** Existing HAProxy
+Deployments change their pod template in 1.4.0 (reloader sidecar, init container, volumes), so
+Kubernetes rolls every HAProxy pod once when the operator is upgraded. What to expect:
+
+* **Timing.** The roll starts after the upgraded operator has restarted and reconciled the
+  cluster, not at the moment you run the upgrade. How long it takes depends on your environment
+  (the number of replicas, image pull times, and how quickly the pods become Ready).
+* **Existing connections are dropped.** The Deployment uses the default rolling update, so an old
+  pod keeps accepting new connections until its replacement is Ready. When an old pod stops, every
+  connection still open on it is closed, after the 30-second termination grace period. Long-lived
+  connections (for example the TCP ports) and requests that run longer than the grace period are
+  cut and must be retried by the client. A request that the client retries may run twice on
+  MarkLogic, because MarkLogic keeps processing the original request after the connection is
+  cut; make such requests safe to repeat or avoid running them during the upgrade.
+* **A few new requests can fail.** While the new pods take over, a small number of new requests can
+  fail with a connection error, usually only around the moment each pod is replaced. The number
+  depends on your traffic and environment, so clients should retry idempotent requests.
+* **Single replica.** With one HAProxy replica, all client connections go through the one pod, so
+  all of them are dropped at the same moment when it is replaced, and no other replica can take
+  over if the new pod is slow to become Ready. Use at least two replicas
+  (`spec.haproxy.replicas`) and run the upgrade in a maintenance window.
+* **Pull failures stall, not break.** If the new pods cannot pull the reloader image, the rollout
+  stalls and the old pods keep serving until you fix the image or the pull secret.
+* **One time.** After the upgrade to 1.4.0, configuration changes are hot reloads, and operator
+  upgrades no longer roll HAProxy unless a release changes the reloader (see "Operator upgrades
+  and the reloader image").
 
 **Operational requirements.**
 
-* **HAProxy 2.7 or later.** The reloader treats a reload as successful only when the master CLI
-  `reload` command answers `Success=1`. HAProxy 2.6 and earlier close the connection without a
-  status, so every reload would look failed, be rolled back, and leave another old worker draining
-  until `hard-stop-after`. Every default image is far newer, but `spec.haproxy.image` lets you pin
-  an older one: do not.
-* **Retrying a rejected configuration.** A configuration whose activation failed is not applied
-  again until the spec changes. This also applies when the configuration is valid but one replica
-  hit a transient error (for example a master CLI timeout). To retry the same configuration without
-  editing the spec, delete the `marklogic-haproxy-candidate` ConfigMap; the operator recreates it
-  and applies the configuration again.
-* **Image pull access.** The init container that installs the reloader uses the **operator**
-  image (`HAPROXY_RELOADER_IMAGE`, which the chart defaults to the operator image). With a private
-  or air-gapped registry, the pull secrets in `spec.haproxy.imagePullSecrets` must be able to pull
-  that image too; otherwise a HAProxy rollout, including the 1.4.0 upgrade rollout described above,
-  stalls in `ImagePullBackOff` and every later HAProxy change waits for it. If you override
-  `HAPROXY_RELOADER_IMAGE`, the same applies to the image you choose.
-* **Operator upgrades and the reloader image.** The init container image is part of the HAProxy pod
-  template and follows the operator image tag by default, so changing the operator image tag also
-  rolls the HAProxy pods. To avoid that, pin the reloader image:
-  * Helm: set `controllerManager.manager.haproxyReloaderImage` (also the way to point at a
-    private-registry mirror).
-  * kustomize or other manifests: set the `HAPROXY_RELOADER_IMAGE` environment variable of the
-    operator. If it is empty, the operator reads its own Pod's image, which still follows the
-    operator tag.
+* **HAProxy 2.7 or later is required.** Hot reload does not work with HAProxy 2.6 or earlier:
+  every reload would be reported as failed and rolled back. The default HAProxy image meets this
+  requirement. If you set `spec.haproxy.image`, use version 2.7 or later.
+* **Retrying a failed configuration.** If a configuration passes validation but HAProxy cannot
+  start it on a pod (for example, a port is in use), the operator restores the previous
+  configuration and reports `Failed`. It does not apply the same configuration again until you
+  change the spec, because every attempt briefly interrupts the affected pod. The same applies if
+  a pod hit a temporary error. After you fix the cause, you can retry without editing the spec by
+  deleting the `marklogic-haproxy-candidate` ConfigMap; the operator recreates it and applies the
+  configuration again. A configuration that fails validation is never applied; correct the spec.
+* **Image pull access.** The init container that installs the reloader pulls the reloader image,
+  which is an operator image (see below). `spec.haproxy.imagePullSecrets` is applied to the HAProxy
+  pods and is used for **all** their containers, including that init container, so if the image is
+  in a private or air-gapped registry, its credentials must be in that one list (there is no
+  separate secret for the reloader image). If the HAProxy image and the reloader image are in
+  different private registries, the list must contain credentials for both. The chart's top-level
+  `imagePullSecrets` applies only to the operator's own pod. Without access, new pods stay in
+  `Init:ImagePullBackOff` and a rollout, including the 1.4.0 upgrade rollout, stalls while the old
+  pods keep serving. A node that already holds the image can start pods without the secret, so
+  verify the secret rather than relying on a node cache.
+* **Operator upgrades and the reloader image.** Each HAProxy pod runs an init container that
+  installs the reloader from the *reloader image*, which is an operator image. Because this image
+  is part of the pod definition, changing it restarts the HAProxy pods. So that routine operator
+  upgrades do not restart HAProxy, the chart uses a fixed reloader image version (`1.4.0` in this
+  release) instead of the version of the running operator. The version changes only in a release
+  that changes the reloader, and the release notes of that release say so.
+  * **Operator upgrade without a reloader change:** the HAProxy pods are not restarted.
+  * **Operator upgrade with a reloader change:** the HAProxy pods are restarted once, with the same
+    impact as the 1.4.0 upgrade described above.
+  * **Keep the image available.** The fixed reloader image must stay in your registry for as long
+    as HAProxy pods use it. If it is deleted, new HAProxy pods (for example after scaling up or a
+    node replacement) fail with `ImagePullBackOff`.
+  * **Image scanners.** A scanner reports the age and dependencies of the fixed image until the
+    version moves forward.
+  * **Using a different image.** If you mirror the operator image, set
+    `controllerManager.manager.haproxyReloaderImage` (Helm) to the mirrored image, including its
+    fixed version. With other manifests, set the `HAPROXY_RELOADER_IMAGE` environment variable of
+    the operator. If the value is empty, the operator uses its own image, so every operator image
+    change restarts the HAProxy pods; the kustomize manifests in `config/` leave it empty, so set
+    it there to a fixed image to get the behavior of the Helm chart. Changing the value restarts
+    the HAProxy pods once.
 
-  Use the same version as the operator unless the release notes say the reload protocol is
-  unchanged for that release. Other pod-template changes still roll the pods, and restarting the
-  operator alone, without a pod-template change, does not restart HAProxy.
+  Other changes to the pod definition (HAProxy image, security contexts, affinity, node selector,
+  tolerations, TLS Secret) also restart the pods.
 
 **Unreachable replicas.** Pods that are being deleted (for example on a node that became
 unreachable) do not take part in a reload and never block it. If a replica stops acknowledging, a

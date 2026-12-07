@@ -293,6 +293,8 @@ func TestMain(m *testing.M) {
 					args = append(args, "--set", "controllerManager.manager.image.tag="+tag)
 				}
 				args = append(args, "--set", "controllerManager.manager.image.pullPolicy=Never")
+				// The chart's fixed reloader tag does not exist for a locally built image.
+				args = append(args, "--set", "controllerManager.manager.haproxyReloaderImage="+dockerImage)
 			}
 
 			// #nosec G204 — fixed args are package constants; E2E_DOCKER_IMAGE is validated above

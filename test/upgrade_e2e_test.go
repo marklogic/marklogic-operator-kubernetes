@@ -755,6 +755,8 @@ func (r *upgradeRunner) buildTargetUpgradeArgs(release, operatorNamespace, scope
 		args = append(args,
 			"--set", "controllerManager.manager.image.repository="+r.targetImageRepository,
 			"--set", "controllerManager.manager.image.tag="+r.targetImageTag,
+			// The chart's fixed reloader tag does not exist for a candidate build.
+			"--set", "controllerManager.manager.haproxyReloaderImage="+r.targetImageRepository+":"+r.targetImageTag,
 		)
 	}
 
