@@ -293,8 +293,9 @@ func TestMain(m *testing.M) {
 					args = append(args, "--set", "controllerManager.manager.image.tag="+tag)
 				}
 				args = append(args, "--set", "controllerManager.manager.image.pullPolicy=Never")
-				// The chart's fixed reloader tag does not exist for a locally built image.
-				args = append(args, "--set", "controllerManager.manager.haproxyReloaderImage="+dockerImage)
+				// The chart's fixed reloader image does not exist for a locally built operator image.
+				// An empty value makes the chart use the operator's own repository and tag.
+				args = append(args, "--set", "controllerManager.manager.haproxyReloaderImage=")
 			}
 
 			// #nosec G204 — fixed args are package constants; E2E_DOCKER_IMAGE is validated above

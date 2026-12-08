@@ -112,9 +112,13 @@ Kubernetes rolls every HAProxy pod once when the operator is upgraded. What to e
 * **Timing.** The roll starts after the upgraded operator has restarted and reconciled the
   cluster, not at the moment you run the upgrade. How long it takes depends on your environment
   (the number of replicas, image pull times, and how quickly the pods become Ready).
-* **Existing connections are dropped.** The Deployment uses the default rolling update, so an old
-  pod keeps accepting new connections until its replacement is Ready. When an old pod stops, every
-  connection still open on it is closed, after the 30-second termination grace period. Long-lived
+* **Rolling update.** The Deployment uses the Kubernetes default rolling update: up to 25% of the
+  replicas (rounded down) can be unavailable during the roll, and up to 25% (rounded up) extra pods
+  are created. With up to three replicas, an old pod keeps accepting new connections until its
+  replacement is Ready. With four or more replicas, an old pod can be removed while its
+  replacement is still starting, so serving capacity can briefly drop.
+* **Existing connections are dropped.** When an old pod stops, every connection still open on it
+  is closed, after the 30-second termination grace period. Long-lived
   connections (for example the TCP ports) and requests that run longer than the grace period are
   cut and must be retried by the client. A request that the client retries may run twice on
   MarkLogic, because MarkLogic keeps processing the original request after the connection is
@@ -122,12 +126,13 @@ Kubernetes rolls every HAProxy pod once when the operator is upgraded. What to e
 * **A few new requests can fail.** While the new pods take over, a small number of new requests can
   fail with a connection error, usually only around the moment each pod is replaced. The number
   depends on your traffic and environment, so clients should retry idempotent requests.
-* **Single replica.** With one HAProxy replica, all client connections go through the one pod, so
-  all of them are dropped at the same moment when it is replaced, and no other replica can take
-  over if the new pod is slow to become Ready. Use at least two replicas
-  (`spec.haproxy.replicas`) and run the upgrade in a maintenance window.
+* **Single replica.** With one HAProxy replica, the replacement pod must be Ready before the old
+  pod stops, so new connections keep being served. All connections through the one pod are
+  dropped at the same moment, though, so every client is affected at once. Use at least two
+  replicas (`spec.haproxy.replicas`) and run the upgrade in a maintenance window.
 * **Pull failures stall, not break.** If the new pods cannot pull the reloader image, the rollout
-  stalls and the old pods keep serving until you fix the image or the pull secret.
+  stalls and the pods that have not been replaced yet keep serving until you fix the image or the
+  pull secret.
 * **One time.** After the upgrade to 1.4.0, configuration changes are hot reloads, and operator
   upgrades no longer roll HAProxy unless a release changes the reloader (see "Operator upgrades
   and the reloader image").
