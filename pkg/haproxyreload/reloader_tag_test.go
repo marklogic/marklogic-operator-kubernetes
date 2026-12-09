@@ -15,6 +15,18 @@ import (
 
 const reloaderLockFile = "hack/haproxy-reloader.lock"
 
+// repoRoot returns the repository root. The tests in this file read repository files, so they
+// are skipped when the test binary runs outside the source tree, as it does in the HAProxy
+// image (make test-haproxy-integration). Inside a source tree a missing file is a failure.
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	root := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		t.Skip("not running from the source tree")
+	}
+	return root
+}
+
 // reloaderSourcesHash hashes the files that make up the reloader binary and its protocol
 // with the operator: the reloader command and this package, without tests.
 func reloaderSourcesHash(t *testing.T, root string) string {
@@ -94,7 +106,7 @@ func fileValue(t *testing.T, path, pattern string) string {
 // tag changes in every release that changes the reloader. Changing the reloader sources
 // without adding a new tag to the lock file fails here.
 func TestReloaderSourcesChangeOnlyWithNewTag(t *testing.T) {
-	root := filepath.Join("..", "..")
+	root := repoRoot(t)
 	entries := reloaderLockEntries(t, root)
 
 	seen := map[string]bool{}
@@ -129,7 +141,7 @@ func TestChartKeepsReloaderImageAcrossOperatorUpgrade(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
 	}
-	chart := filepath.Join("..", "..", "charts", "marklogic-operator-kubernetes")
+	chart := filepath.Join(repoRoot(t), "charts", "marklogic-operator-kubernetes")
 	render := func(args ...string) string {
 		t.Helper()
 		out, err := exec.Command("helm", append([]string{"template", "r", chart}, args...)...).CombinedOutput()
