@@ -2,6 +2,7 @@ package k8sutil
 
 import (
 	"archive/zip"
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,20 +47,33 @@ func TestClusterJoinScript(t *testing.T) {
 		{"incomplete-host-record", "incomplete", true, false, 0, 0, -1},
 		{"mismatched-inner-tag", "mismatched", true, false, 0, 0, 0},
 		{"doctype-local-xml", "doctype", true, false, 0, 0, 0},
-		// The MarkLogic server image has python3 but no unzip or xmllint.
+		// Images ship python3 or xmllint and may lack unzip; MarkLogic 12.x ubi9-rootless has
+		// xmllint, od and tail only.
 		{"partial-join-python3", "standalone", false, false, 1, 1, -1},
 		{"truncated-zip-python3", "standalone", true, false, 0, 0, -1},
 		{"corrupt-zip-python3", "standalone", true, false, 0, 0, -1},
-		// Without python3 hosts.xml cannot be parsed, so the join stops before any download.
+		{"partial-join-xmllint", "standalone", false, false, 1, 1, -1},
+		{"joined-xmllint", "joined", false, false, 0, 0, -1},
+		{"different-cluster-xmllint", "foreign", true, false, 0, 0, -1},
+		{"invalid-local-xml-xmllint", "invalid", true, false, 0, 0, -1},
+		{"truncated-local-xml-xmllint", "truncated", true, false, 0, 0, -1},
+		{"incomplete-host-record-xmllint", "incomplete", true, false, 0, 0, -1},
+		{"mismatched-inner-tag-xmllint", "mismatched", true, false, 0, 0, 0},
+		{"doctype-local-xml-xmllint", "doctype", true, false, 0, 0, 0},
+		{"invalid-zip-xmllint", "standalone", true, false, 0, 0, -1},
+		{"truncated-zip-xmllint", "standalone", true, false, 0, 0, -1},
+		// Without python3 or xmllint hosts.xml cannot be parsed, so the join stops before any download.
 		{"xml-parser-unavailable", "standalone", true, false, 0, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			scenario := strings.TrimSuffix(tc.name, "-python3")
+			scenario := strings.TrimSuffix(strings.TrimSuffix(tc.name, "-python3"), "-xmllint")
 			var zipTools []string // nil keeps the host PATH
 			switch {
 			case strings.HasSuffix(tc.name, "-python3"):
 				zipTools = []string{"python3"}
+			case strings.HasSuffix(tc.name, "-xmllint"):
+				zipTools = []string{"xmllint", "od", "tail"}
 			case tc.name == "xml-parser-unavailable":
 				scenario = "partial-join"
 				zipTools = []string{}
@@ -186,6 +200,150 @@ func TestClusterJoinZipValidWithoutValidator(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(out)); got != "rc=2" {
 		t.Fatalf("cluster_join_zip_valid without unzip or python3 = %q, want rc=2", got)
+	}
+}
+
+// TestClusterJoinHostsParsersAgree runs the python3 and xmllint hosts.xml parsers on the same
+// documents; whichever one an image provides must accept and report exactly the same records.
+func TestClusterJoinHostsParsersAgree(t *testing.T) {
+	for _, tool := range []string{"bash", "python3", "xmllint", "iconv"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("parser parity test requires %s", tool)
+		}
+	}
+	helper, err := filepath.Abs("scripts/cluster-join.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := func(id, name string) string {
+		return "<host><host-id>" + id + "</host-id><host-name>" + name + "</host-name></host>"
+	}
+	doc := func(body string) string {
+		return `<hosts xmlns="http://marklogic.com/xdmp/hosts">` + body + `</hosts>`
+	}
+	utf16 := func(text string) string {
+		cmd := exec.Command("iconv", "-f", "UTF-8", "-t", "UTF-16")
+		cmd.Stdin = strings.NewReader(text)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	for _, tc := range []struct {
+		name, xml, want string // want is the record output, or "" for rejection
+	}{
+		{"real-layout", realHostsDocument(realHostRecord("200", "joiner.example") + realHostRecord("100", "bootstrap.example")),
+			"200\tjoiner.example\n100\tbootstrap.example"},
+		{"prefixed-namespace", `<h:hosts xmlns:h="http://marklogic.com/xdmp/hosts"><h:host><h:host-id>1</h:host-id><h:host-name>a</h:host-name></h:host></h:hosts>`, "1\ta"},
+		{"surrounding-whitespace", doc(host("\n 7\t", " a.example\r\n")), "7\ta.example"},
+		{"cdata-and-comment", doc(host("1<!--c-->2", "<![CDATA[a.example]]>")), "12\ta.example"},
+		{"doctype-text-in-comment", "<!-- literal <!DOCTYPE in comment -->" + doc(host("1", "a.example")), "1\ta.example"},
+		{"dtd-like-line-in-comment", "<!-- x\n  DTD(fake) -->" + doc(host("1", "a.example")), "1\ta.example"},
+		{"doctype-text-in-processing-instruction", "<?pi <!DOCTYPE x?>" + doc(host("1", "a.example")), "1\ta.example"},
+		{"utf16-without-dtd", utf16(`<?xml version="1.0" encoding="UTF-16"?>` + doc(host("1", "a.example"))), "1\ta.example"},
+		{"child-element-in-id", doc(host("1<x>2</x>", "a.example")), ""},
+		{"child-element-in-name", doc(host("1", "a<x/>")), ""},
+		{"utf16-empty-doctype", utf16(`<?xml version="1.0" encoding="UTF-16"?>` + "\n<!DOCTYPE hosts []>\n" + doc(host("1", "a.example"))), ""},
+		{"internal-entity", "<!DOCTYPE hosts [<!ENTITY e \"1\">]>" + doc(host("&e;", "a.example")), ""},
+		{"internal-space", doc(host("1 2", "a.example")), ""},
+		{"non-breaking-space", doc(host("\u00a01", "a.example")), ""},
+		{"duplicate-id", doc("<host><host-id>1</host-id><host-id>2</host-id><host-name>a</host-name></host>"), ""},
+		{"missing-name", doc("<host><host-id>1</host-id></host>"), ""},
+		{"non-numeric-id", doc(host("1a", "a.example")), ""},
+		{"no-hosts", doc(""), ""},
+		{"wrong-root", `<other>` + host("1", "a") + `</other>`, ""},
+		{"not-xml", "not XML", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "hosts.xml")
+			if err := os.WriteFile(file, []byte(tc.xml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			results := map[string]string{}
+			for _, parser := range []string{"python", "xmllint"} {
+				cmd := exec.Command("bash", "-c", `source "$HELPER"; cluster_join_hosts_records_`+parser+` "$FILE"; echo "rc=$?"`)
+				cmd.Env = append(os.Environ(), "HELPER="+helper, "FILE="+file)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("%s: %v: %s", parser, err, out)
+				}
+				results[parser] = strings.TrimSpace(string(out))
+			}
+			want := "rc=1"
+			if tc.want != "" {
+				want = tc.want + "\nrc=0"
+			}
+			for parser, got := range results {
+				if got != want {
+					t.Errorf("%s parser = %q, want %q", parser, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestClusterJoinZipStructuralCheck(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("script test requires bash")
+	}
+	helper, err := filepath.Abs("scripts/cluster-join.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := func(comment string, payload []byte) []byte {
+		var buffer bytes.Buffer
+		writer := zip.NewWriter(&buffer)
+		for _, name := range []string{"a.xml", "b.xml"} {
+			entry, err := writer.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := entry.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writer.SetComment(comment); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buffer.Bytes()
+	}
+	valid := archive("", []byte("<configuration/>"))
+	corruptOffset := bytes.Clone(valid)
+	corruptOffset[len(corruptOffset)-6]++ // central directory offset, low byte
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"valid", valid, "rc=0"},
+		{"valid-with-comment", archive("PK\005\006 in a comment", []byte("<configuration/>")), "rc=0"},
+		{"valid-larger-than-search-window", archive("", bytes.Repeat([]byte("x"), 70000)), "rc=0"},
+		{"truncated-before-end-record", []byte("PK\003\004configuration"), "rc=1"},
+		// Keeps the end-of-central-directory signature but drops the rest of the record.
+		{"truncated-end-record", valid[:len(valid)-18], "rc=1"},
+		{"trailing-garbage", append(bytes.Clone(valid), "<html/>"...), "rc=1"},
+		{"wrong-central-directory-offset", corruptOffset, "rc=1"},
+		{"html-error-page", []byte("<html>PK\005\006</html>"), "rc=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "cluster.zip")
+			if err := os.WriteFile(file, tc.data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("bash", "-c", `source "$HELPER"; cluster_join_zip_valid "$ARCHIVE"; echo "rc=$?"`)
+			cmd.Env = append(os.Environ(), "HELPER="+helper, "ARCHIVE="+file, "PATH="+restrictedPath(t, "od", "tail"))
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			if got := strings.TrimSpace(string(out)); got != tc.want {
+				t.Fatalf("structural check = %q, want %s", got, tc.want)
+			}
+		})
 	}
 }
 
