@@ -378,8 +378,11 @@ if not re.search(r'^    haproxyReloaderImage:', values, re.MULTILINE):
     )
     if count != 1:
         sys.exit("manager values anchor not found")
-    with open(values_file, 'w') as f:
-        f.write(values)
+# helmify also emits the manager's HAPROXY_RELOADER_IMAGE env var as env.haproxyReloaderImage,
+# which the rewritten deployment template does not read; drop it so users set the real key.
+values = re.sub(r'(?m)^    env:\n      haproxyReloaderImage: [^\n]*\n(?!      )', '', values)
+with open(values_file, 'w') as f:
+    f.write(values)
 
 with open(deployment_file) as f:
     deployment = f.read()
@@ -652,6 +655,7 @@ rules:
   - networking.k8s.io
   resources:
   - ingresses
+  - networkpolicies
   verbs:
   - create
   - delete
@@ -834,6 +838,7 @@ rules:
   - networking.k8s.io
   resources:
   - ingresses
+  - networkpolicies
   verbs:
   - create
   - delete

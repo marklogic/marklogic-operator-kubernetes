@@ -46,10 +46,12 @@ var _ = Describe("MarklogicGroup scale API", func() {
 		Expect(group.Spec.Replicas).NotTo(BeNil())
 		Expect(*group.Spec.Replicas).To(Equal(int32(1)))
 		scale := &autoscalingv1.Scale{}
+		// The selector is published by the shared single-worker group controller, which other
+		// suites' dynamic groups can keep busy for several seconds per reconcile.
 		Eventually(func() bool {
 			err := k8sClient.SubResource("scale").Get(ctx, group, scale)
 			return err == nil && scale.Spec.Replicas == 1 && scale.Status.Selector != ""
-		}, 15*time.Second, 100*time.Millisecond).To(BeTrue())
+		}, 60*time.Second, 100*time.Millisecond).To(BeTrue())
 		Expect(scale.Status.Replicas).To(BeZero())
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			if err := k8sClient.SubResource("scale").Get(ctx, group, scale); err != nil {

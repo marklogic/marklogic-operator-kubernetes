@@ -42,6 +42,7 @@ import (
 
 	"github.com/go-logr/logr"
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
+	"github.com/marklogic/marklogic-operator-kubernetes/pkg/haproxyreload"
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/k8sutil"
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/mlmanage"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -76,6 +77,7 @@ type MarklogicClusterReconciler struct {
 // the operator cannot read or modify anyone else's RBAC objects.
 //+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=create
 //+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,resourceNames=marklogic-haproxy-reloader,verbs=get;update;patch
+//+kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -190,6 +192,26 @@ func secretRevisionPredicate() predicate.Predicate {
 	}
 }
 
+// haproxyStatusHeartbeatPredicate drops updates of the HAProxy reload status ConfigMap that only
+// refresh the sidecars' heartbeat. Readers that need fresh heartbeats poll while a reload or a
+// dynamic drain is in progress, so these updates would only cause a full reconcile every few seconds.
+func haproxyStatusHeartbeatPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectNew.GetName() != haproxyreload.StatusMap {
+				return true
+			}
+			oldMap, okOld := e.ObjectOld.(*corev1.ConfigMap)
+			newMap, okNew := e.ObjectNew.(*corev1.ConfigMap)
+			if !okOld || !okNew || newMap.DeletionTimestamp != nil ||
+				!reflect.DeepEqual(oldMap.OwnerReferences, newMap.OwnerReferences) {
+				return true
+			}
+			return !haproxyreload.StatusDiffersOnlyInHeartbeat(oldMap.Data, newMap.Data)
+		},
+	}
+}
+
 // objectStorageSecretNames lists the unique Secret names a cluster's object storage providers reference.
 func objectStorageSecretNames(obj client.Object) []string {
 	cluster, ok := obj.(*marklogicv1.MarklogicCluster)
@@ -235,7 +257,7 @@ func (r *MarklogicClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&marklogicv1.MarklogicCluster{}, clusterPredicates).
 		Owns(&marklogicv1.MarklogicGroup{}, clusterPredicates).
-		Owns(&corev1.ConfigMap{}).
+		Owns(&corev1.ConfigMap{}, builder.WithPredicates(haproxyStatusHeartbeatPredicate())).
 		Owns(&appsv1.Deployment{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(haproxyPodToCluster)).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.secretToClusters), builder.WithPredicates(secretRevisionPredicate())).
