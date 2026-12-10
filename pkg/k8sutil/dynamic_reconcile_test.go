@@ -2003,3 +2003,59 @@ func runRecoveryLifecycleForTest(h *drainHarness) error {
 	}
 	return nil
 }
+
+func TestLegacyRecordKeepsStaleMemberEvidenceAcrossPersistedPasses(t *testing.T) {
+	h := newDrainHarness(t, 1, 1, false)
+	h.ml.requestTokenFn = func(string, string, string, string) (string, error) { return "token", nil }
+	initCalls := 0
+	h.ml.joinFn = func(hostFQDN, token string) error {
+		initCalls++
+		h.ml.members = []mlmanage.GroupHost{{Name: hostFQDN, HostID: "4000", Online: true}}
+		return nil
+	}
+	// A record written by 1.3.1: no pod UID and no member owner.
+	lastUpdated := metav1.NewTime(time.Now().Add(-time.Hour))
+	setDynamicHostRecords(t, h, marklogicv1.DynamicHostStatus{
+		PodName: "dynamic-0", Hostname: drainPodFQDN("dynamic-0"), HostID: "1000", State: dynamicHostStateJoined, LastUpdated: &lastUpdated,
+	})
+	h.ml.members = []mlmanage.GroupHost{{Name: drainPodFQDN("dynamic-0"), HostID: "1000", Online: true}}
+
+	// The pod is replaced; the replacement is not ready yet and the old member is still listed.
+	recreateDynamicPodForTest(t, h, "replacement-uid", false, true)
+	restartRecoveryPass(t, h)
+	assertDynamicNotReady(t, h, "replacement still starting")
+	restartRecoveryPass(t, h)
+	assertDynamicNotReady(t, h, "second pass while still starting")
+
+	makeDynamicPodReadyForTest(t, h)
+	restartRecoveryPass(t, h)
+	assertDynamicNotReady(t, h, "replacement ready, old member still listed")
+	if len(h.ml.removed) != 1 || h.ml.removed[0] != "1000" {
+		t.Fatalf("the old member must be removed once the replacement is ready: removed=%v", h.ml.removed)
+	}
+	restartRecoveryPass(t, h) // confirms the member is gone
+	joinReplacementForTest(t, h, 0)
+	if initCalls != 1 {
+		t.Fatalf("the replacement must run its own init exactly once, got %d", initCalls)
+	}
+}
+
+func TestStartupTimeoutIgnoresPodWhoseMemberOwnerIsThisInstance(t *testing.T) {
+	created := metav1.NewTime(time.Now().Add(-DynamicPodStartupTimeout - time.Hour))
+	pod := dynamicReadyPodForTest("dynamic-0", created)
+	pod.UID = "uid-current"
+	pod.Status.Conditions = nil
+	// A joined pod lost readiness and membership: the first pass already persisted pending.
+	record := marklogicv1.DynamicHostStatus{PodName: "dynamic-0", PodUID: "uid-current", MemberPodUID: "uid-current", State: dynamicHostStatePending}
+	group := &marklogicv1.MarklogicGroup{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default"},
+		Spec:       marklogicv1.MarklogicGroupSpec{Name: "dynamic", ClusterDomain: "cluster.local", IsDynamic: true},
+		Status:     marklogicv1.MarklogicGroupStatus{Dynamic: &marklogicv1.DynamicGroupStatus{Hosts: []marklogicv1.DynamicHostStatus{record}}},
+	}
+	for pass := 1; pass <= 3; pass++ {
+		hosts := markDynamicPodStartupTimeouts(group, []corev1.Pod{pod}, []marklogicv1.DynamicHostStatus{record}, time.Now())
+		if host, _ := findDynamicHostStatusByPod(hosts, "dynamic-0"); host.State == dynamicHostStateFailed {
+			t.Fatalf("pass %d: a pod that already joined must not hit the startup timeout: %+v", pass, host)
+		}
+	}
+}

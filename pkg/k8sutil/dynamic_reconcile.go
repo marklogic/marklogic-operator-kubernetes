@@ -765,6 +765,11 @@ func (oc *OperatorContext) staleEmptyDirReplacementCandidates(pods []corev1.Pod,
 	return candidates
 }
 
+// dynamicUnknownMemberOwner marks a member known to belong to an earlier pod instance whose UID was
+// never recorded. It never equals a real pod UID, so the member keeps being treated as stale until
+// it is removed and the replacement joins.
+const dynamicUnknownMemberOwner = "unknown-previous-instance"
+
 // Membership ownership does not change with local readiness or removal retry state.
 func isStaleEmptyDirMember(pod corev1.Pod, previousStatus marklogicv1.DynamicHostStatus, member mlmanage.GroupHost) bool {
 	if isRecordedStaleRemoval(previousStatus, member) {
@@ -1026,8 +1031,9 @@ func recordedDynamicHostForPod(group *marklogicv1.MarklogicGroup, pod corev1.Pod
 	return marklogicv1.DynamicHostStatus{}, false
 }
 
-// dynamicPodPassedStartup reports whether this pod instance already got past startup: it joined,
-// was being rejoined (which requires readiness), or was sent an init. Losing readiness later is then
+// dynamicPodPassedStartup reports whether this pod instance already got past startup: it joined (the
+// member owner is recorded for it and survives the host later dropping out of membership), was being
+// rejoined (which requires readiness), or was sent an init. Losing readiness later is then
 // not a startup timeout. rejoin-pending alone does not count, because it carries over to replacement
 // pods that have not started yet.
 func dynamicPodPassedStartup(group *marklogicv1.MarklogicGroup, pod corev1.Pod) bool {
@@ -1035,7 +1041,7 @@ func dynamicPodPassedStartup(group *marklogicv1.MarklogicGroup, pod corev1.Pod) 
 	if !found {
 		return false
 	}
-	if host.PendingInit != nil && host.PendingInit.PodUID == string(pod.UID) {
+	if host.MemberPodUID == string(pod.UID) || (host.PendingInit != nil && host.PendingInit.PodUID == string(pod.UID)) {
 		return true
 	}
 	switch host.State {
@@ -2100,8 +2106,14 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			if member.HostID != "" {
 				hostStatus.HostID = member.HostID
 			}
-			if hostStatus.MemberPodUID == "" && previousStatus.PodUID != string(pod.UID) {
-				hostStatus.MemberPodUID = previousStatus.PodUID
+			if hostStatus.MemberPodUID == "" {
+				// Keep explicit evidence that the member belongs to an earlier pod instance. A record
+				// written by 1.3.x has no UID at all, and an empty owner would let the next pass count
+				// the old member for this pod.
+				hostStatus.MemberPodUID = dynamicUnknownMemberOwner
+				if previousStatus.PodUID != "" && previousStatus.PodUID != string(pod.UID) {
+					hostStatus.MemberPodUID = previousStatus.PodUID
+				}
 			}
 			if (previousStatus.State == dynamicHostStateRemoving || previousStatus.State == dynamicHostStateFailed) &&
 				(previousStatus.RemovalAttempts == 0 || hostStatus.RemovalAttempts > 0) {

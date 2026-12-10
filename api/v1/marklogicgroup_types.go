@@ -457,7 +457,9 @@ type DynamicHostStatus struct {
 	// with the same name can be told apart.
 	PodUID string `json:"podUID,omitempty"`
 	// MemberPodUID identifies the pod instance whose MarkLogic host the recorded membership belongs
-	// to. A same-named member seen for another pod instance is a leftover of the replaced pod.
+	// to. A same-named member seen for another pod instance is a leftover of the replaced pod. The
+	// value "unknown-previous-instance" marks a leftover whose owner was never recorded (status
+	// written by 1.3.x).
 	MemberPodUID string       `json:"memberPodUID,omitempty"`
 	Hostname     string       `json:"hostname,omitempty"`
 	HostID       string       `json:"hostId,omitempty"`
