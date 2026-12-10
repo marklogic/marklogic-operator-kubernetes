@@ -118,9 +118,12 @@ func (p *drainPass) freshActionWithMode(terminating bool) (bool, *drainFailure) 
 	if err := p.oc.drainReader().Get(ctx, client.ObjectKey{Namespace: group.Namespace, Name: target.PodName}, pod); err != nil {
 		return fail(drainReasonIdentityChanged, "reading target before retirement: "+sanitizeDrainError(err))
 	}
+	// A target that never registered a host (verified absent above) may be Pending or Failed;
+	// retiring it touches no MarkLogic state, and joins are held while the operation is active.
+	unjoined := !present && target.HostID == ""
 	if target.PodUID == "" || string(pod.UID) != target.PodUID || !metav1.IsControlledBy(pod, sts) ||
 		(terminating && pod.DeletionTimestamp == nil) ||
-		(!terminating && (pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning)) {
+		(!terminating && (pod.DeletionTimestamp != nil || (pod.Status.Phase != corev1.PodRunning && !unjoined))) {
 		return fail(drainReasonIdentityChanged, "target pod identity, ownership or running state changed")
 	}
 	parent, err := p.oc.owningCluster()

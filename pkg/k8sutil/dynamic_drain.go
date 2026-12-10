@@ -879,6 +879,28 @@ func (p *drainPass) cancelling(recovering bool) result.ReconcileResult {
 		p.next.TrafficRestoreAuthorized = false
 		return p.block(drainFailure{component: drainComponentMarkLogic, reason: drainReasonCancellationFailed, message: message}, marklogicv1.DynamicDrainPhaseCancelling)
 	}
+	if !p.next.TrafficRestoreAuthorized && target.HostID == "" {
+		if _, found := p.targetMember(); !found {
+			// The target never joined MarkLogic, so nothing was retired and no route has to be
+			// restored. Keeping the operation open would block the join path that admits it.
+			retirement, err := p.retirementAPI()
+			if err != nil {
+				return fail(sanitizeDrainError(err))
+			}
+			present, err := retirement.HostPresent(p.oc.Ctx, p.groupName, target.Hostname, "")
+			if err != nil {
+				return fail(sanitizeDrainError(err))
+			}
+			if !present {
+				p.recovered(recovering)
+				completed := metav1.NewTime(p.now)
+				p.next.CompletedAt = &completed
+				p.transition(marklogicv1.DynamicDrainPhaseCancelled, "", "scale-in cancelled before the target joined MarkLogic; the host joins normally")
+				p.event(corev1.EventTypeNormal, drainReasonCancelled, "cancelled before the target joined; no compensation was needed")
+				return p.persist(time.Second)
+			}
+		}
+	}
 	if err := p.verifyCancellationTarget(); err != nil {
 		return fail(sanitizeDrainError(err))
 	}
