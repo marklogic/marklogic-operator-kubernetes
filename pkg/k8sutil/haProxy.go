@@ -88,6 +88,17 @@ resolvers dns
 	return haProxyData
 }
 
+// haproxyContainerResources applies spec.haproxy.resources; without requests or limits the
+// HAProxy container keeps the default 250m CPU / 128Mi memory requests.
+func haproxyContainerResources(spec corev1.ResourceRequirements) corev1.ResourceRequirements {
+	if len(spec.Requests) == 0 && len(spec.Limits) == 0 {
+		return corev1.ResourceRequirements{Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("250m"), corev1.ResourceMemory: resource.MustParse("128Mi"),
+		}}
+	}
+	return corev1.ResourceRequirements{Requests: spec.Requests.DeepCopy(), Limits: spec.Limits.DeepCopy()}
+}
+
 func (cc *ClusterContext) createHAProxyDeploymentDef(meta metav1.ObjectMeta) *appsv1.Deployment {
 	cr := cc.MarklogicCluster
 	selectorLabels := getHAProxySelectorLabels(cr.GetObjectMeta().GetName())
@@ -116,12 +127,7 @@ func (cc *ClusterContext) createHAProxyDeploymentDef(meta metav1.ObjectMeta) *ap
 							Name:            "haproxy",
 							Image:           cr.Spec.HAProxy.Image,
 							SecurityContext: getHAProxyContainerSecurityContextOrDefault(cr.Spec.HAProxy.ContainerSecurityContext),
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{
-									"cpu":    resource.MustParse("250m"),
-									"memory": resource.MustParse("128Mi"),
-								},
-							},
+							Resources:       haproxyContainerResources(cr.Spec.HAProxy.Resources),
 							VolumeMounts: []corev1.VolumeMount{
 								{
 									Name:      "haproxy-config",

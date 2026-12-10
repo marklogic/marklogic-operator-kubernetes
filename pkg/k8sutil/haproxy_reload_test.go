@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -659,6 +660,43 @@ func TestHAProxyInstallerUsesExplicitNonRootUIDAndDefaultsFSGroups(t *testing.T)
 	if installer.RunAsNonRoot == nil || !*installer.RunAsNonRoot ||
 		installer.RunAsUser == nil || *installer.RunAsUser != haproxyReloaderInstallerUser {
 		t.Fatalf("installer must use its explicit non-root UID: %+v", installer)
+	}
+}
+
+func TestHAProxyResourcesFromSpecReachAllContainers(t *testing.T) {
+	// Without spec.haproxy.resources the pod is unchanged: default requests and no limits.
+	spec := renderHotReloadPod(t, newReloadHarness(t), nil)
+	haproxy := spec.Containers[0].Resources
+	if haproxy.Requests.Cpu().String() != "250m" || haproxy.Requests.Memory().String() != "128Mi" || len(haproxy.Limits) != 0 {
+		t.Fatalf("default HAProxy resources = %+v", haproxy)
+	}
+	if len(spec.Containers[1].Resources.Limits) != 0 || len(spec.InitContainers[0].Resources.Limits) != 0 {
+		t.Fatalf("reloader containers must not invent limits: %+v %+v", spec.Containers[1].Resources, spec.InitContainers[0].Resources)
+	}
+
+	h := newReloadHarness(t)
+	h.cc.MarklogicCluster.Spec.HAProxy.Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("16Mi")},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("250m"), corev1.ResourceMemory: resource.MustParse("16Mi"),
+			corev1.ResourceName("hugepages-2Mi"): resource.MustParse("2Mi"),
+		},
+	}
+	spec = renderHotReloadPod(t, h, nil)
+	want := h.cc.MarklogicCluster.Spec.HAProxy.Resources
+	if haproxy := spec.Containers[0].Resources; !reflect.DeepEqual(haproxy.Requests, want.Requests) || !reflect.DeepEqual(haproxy.Limits, want.Limits) {
+		t.Fatalf("HAProxy container resources = %+v, want spec.haproxy.resources %+v", haproxy, want)
+	}
+	// A ResourceQuota on limits.cpu/limits.memory rejects a pod with any container without them.
+	sidecar, installer := spec.Containers[1].Resources, spec.InitContainers[0].Resources
+	if !reflect.DeepEqual(installer.Limits, want.Limits) || !reflect.DeepEqual(installer.Requests, want.Requests) {
+		t.Fatalf("installer resources = %+v, want the HAProxy resources", installer)
+	}
+	if sidecar.Limits.Cpu().String() != "250m" || sidecar.Limits.Memory().String() != "16Mi" || len(sidecar.Limits) != 2 {
+		t.Fatalf("sidecar limits = %v, want HAProxy CPU and memory only", sidecar.Limits)
+	}
+	if sidecar.Requests.Cpu().String() != "10m" || sidecar.Requests.Memory().String() != "16Mi" {
+		t.Fatalf("sidecar requests = %v, want 10m CPU and memory capped at its limit", sidecar.Requests)
 	}
 }
 

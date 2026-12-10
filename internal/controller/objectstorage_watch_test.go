@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
+	"github.com/marklogic/marklogic-operator-kubernetes/pkg/haproxyreload"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -187,6 +188,36 @@ func TestSecretRevisionPredicate(t *testing.T) {
 	}
 	if predicate.Generic(event.GenericEvent{Object: secret("1")}) {
 		t.Fatalf("generic events are ignored")
+	}
+}
+
+func TestHAProxyStatusHeartbeatPredicate(t *testing.T) {
+	t.Parallel()
+	update := haproxyStatusHeartbeatPredicate().Update
+	configMap := func(name, report string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"}, Data: map[string]string{"haproxy-0": report}}
+	}
+	report := func(phase, observedAt string) string {
+		return `{"transaction":"1-a","phase":"` + phase + `","hash":"h","processesVerified":true,"observedAt":"` + observedAt + `"}`
+	}
+
+	if update(event.UpdateEvent{
+		ObjectOld: configMap(haproxyreload.StatusMap, report("active", "2026-01-01T00:00:00Z")),
+		ObjectNew: configMap(haproxyreload.StatusMap, report("active", "2026-01-01T00:00:05Z")),
+	}) {
+		t.Fatal("a heartbeat-only status update must not reconcile the cluster")
+	}
+	if !update(event.UpdateEvent{
+		ObjectOld: configMap(haproxyreload.StatusMap, report("active", "2026-01-01T00:00:00Z")),
+		ObjectNew: configMap(haproxyreload.StatusMap, report("failed", "2026-01-01T00:00:05Z")),
+	}) {
+		t.Fatal("a status change must reconcile the cluster")
+	}
+	if !update(event.UpdateEvent{
+		ObjectOld: configMap("marklogic-haproxy", report("active", "2026-01-01T00:00:00Z")),
+		ObjectNew: configMap("marklogic-haproxy", report("active", "2026-01-01T00:00:05Z")),
+	}) {
+		t.Fatal("other owned ConfigMaps must keep reconciling the cluster")
 	}
 }
 
