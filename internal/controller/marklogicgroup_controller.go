@@ -177,6 +177,9 @@ func (r *MarklogicGroupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &corev1.Pod{}, k8sutil.PodPVCReferenceIndex, k8sutil.PodPVCReferences); err != nil {
 		return err
 	}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &marklogicv1.MarklogicGroup{}, dynamicBootstrapPodIndex, dynamicGroupBootstrapPods); err != nil {
+		return err
+	}
 	if r.VACValidator == nil {
 		config := rest.CopyConfig(mgr.GetConfig())
 		config.Timeout = 10 * time.Second
@@ -291,27 +294,43 @@ func (r *MarklogicGroupReconciler) podToMarklogicGroup(ctx context.Context, obj 
 	}
 	// A bootstrap MarkLogic restart drops dynamic membership without touching the dynamic group's
 	// own objects, so changes to a bootstrap pod also wake the dynamic groups that join through it.
+	// Only an indexed lookup: this runs for every Pod event in the cluster, including unrelated workloads.
 	groups := &marklogicv1.MarklogicGroupList{}
-	if err := r.List(ctx, groups); err == nil {
+	if err := r.List(ctx, groups, client.MatchingFields{dynamicBootstrapPodIndex: pod.Namespace + "/" + pod.Name}); err != nil {
+		log.FromContext(ctx).Error(err, "listing dynamic groups by bootstrap pod", "pod", client.ObjectKeyFromObject(pod))
+	} else {
 		for i := range groups.Items {
-			group := &groups.Items[i]
-			if group.Spec.IsDynamic && isBootstrapHostPod(group.Spec.BootstrapHost, group.Namespace, pod) {
-				requests = appendRequest(requests, client.ObjectKeyFromObject(group))
-			}
+			requests = appendRequest(requests, client.ObjectKeyFromObject(&groups.Items[i]))
 		}
 	}
 	return requests
 }
 
-// isBootstrapHostPod matches a bootstrap host such as node-0.node.ns.svc.cluster.local to its pod.
-func isBootstrapHostPod(bootstrapHost, groupNamespace string, pod *corev1.Pod) bool {
+// dynamicBootstrapPodIndex indexes dynamic groups by the namespaced name of their bootstrap pod.
+const dynamicBootstrapPodIndex = "marklogic.progress.com/dynamic-bootstrap-pod"
+
+// dynamicGroupBootstrapPods is the index function for dynamicBootstrapPodIndex.
+func dynamicGroupBootstrapPods(obj client.Object) []string {
+	group, ok := obj.(*marklogicv1.MarklogicGroup)
+	if !ok || !group.Spec.IsDynamic {
+		return nil
+	}
+	if key := bootstrapPodKey(group.Spec.BootstrapHost, group.Namespace); key != "" {
+		return []string{key}
+	}
+	return nil
+}
+
+// bootstrapPodKey maps a bootstrap host such as node-0.node.ns.svc.cluster.local to "ns/node-0". A
+// short host name is taken to be in the group's own namespace.
+func bootstrapPodKey(bootstrapHost, groupNamespace string) string {
 	labels := strings.Split(strings.TrimSpace(bootstrapHost), ".")
-	if labels[0] != pod.Name {
-		return false
+	if labels[0] == "" {
+		return ""
 	}
 	namespace := groupNamespace
 	if len(labels) >= 3 {
 		namespace = labels[2]
 	}
-	return namespace == pod.Namespace
+	return namespace + "/" + labels[0]
 }
