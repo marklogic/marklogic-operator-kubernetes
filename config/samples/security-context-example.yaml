@@ -69,13 +69,15 @@ spec:
         add:
           - NET_BIND_SERVICE  # Required for HAProxy to bind to ports
 
+    # The HAProxy container reloads in place, so old and new workers briefly share this limit;
+    # 128Mi was OOMKilled during reloads in testing. Size the memory limit for at least twice the steady-state usage.
     resources:
       requests:
         cpu: 250m
         memory: 128Mi
       limits:
         cpu: 500m
-        memory: 256Mi
+        memory: 512Mi
 
     appServers:
       - name: "app-service"

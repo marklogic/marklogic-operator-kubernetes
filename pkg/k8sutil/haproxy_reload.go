@@ -157,9 +157,7 @@ func (cc *ClusterContext) configureHAProxyHotReload(deployment *appsv1.Deploymen
 			ProbeHandler:        corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{haproxyreload.Executable, "live"}}},
 			InitialDelaySeconds: 30, PeriodSeconds: 30, TimeoutSeconds: 10, FailureThreshold: 3,
 		},
-		Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
-			"cpu": resource.MustParse("10m"), "memory": resource.MustParse("32Mi"),
-		}},
+		Resources: haproxyReloaderResources(container.Resources),
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: boolPtr(false),
 			ReadOnlyRootFilesystem:   boolPtr(true),
@@ -179,7 +177,9 @@ func (cc *ClusterContext) configureHAProxyHotReload(deployment *appsv1.Deploymen
 		Name: "install-haproxy-reloader", Image: image,
 		Command:      []string{"/haproxy-reloader", "install"},
 		VolumeMounts: []corev1.VolumeMount{binMount},
-		Resources:    corev1.ResourceRequirements{Requests: container.Resources.Requests.DeepCopy()},
+		Resources: corev1.ResourceRequirements{
+			Requests: container.Resources.Requests.DeepCopy(), Limits: container.Resources.Limits.DeepCopy(),
+		},
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: boolPtr(false), ReadOnlyRootFilesystem: boolPtr(true),
 			RunAsNonRoot: boolPtr(true), RunAsUser: int64Ptr(haproxyReloaderInstallerUser),
@@ -213,6 +213,30 @@ func (cc *ClusterContext) configureHAProxyHotReload(deployment *appsv1.Deploymen
 
 // haproxyReloaderUser picks a non-root identity: an explicit non-root user of the
 // HAProxy container or pod wins, otherwise the image's `haproxy` user.
+// haproxyReloaderResources keeps the sidecar's requests small. When the HAProxy container sets
+// limits, the sidecar gets the same CPU, memory and ephemeral-storage limits, because a namespace
+// ResourceQuota on limits rejects pods with a container that sets none; the sidecar also runs
+// HAProxy configuration checks, which need about what HAProxy itself does.
+func haproxyReloaderResources(haproxy corev1.ResourceRequirements) corev1.ResourceRequirements {
+	resources := corev1.ResourceRequirements{Requests: corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse("10m"), corev1.ResourceMemory: resource.MustParse("32Mi"),
+	}}
+	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage} {
+		limit, found := haproxy.Limits[name]
+		if !found {
+			continue
+		}
+		if resources.Limits == nil {
+			resources.Limits = corev1.ResourceList{}
+		}
+		resources.Limits[name] = limit.DeepCopy()
+		if request, requested := resources.Requests[name]; requested && limit.Cmp(request) < 0 {
+			resources.Requests[name] = limit.DeepCopy()
+		}
+	}
+	return resources
+}
+
 func haproxyReloaderUser(pod *corev1.PodSecurityContext, container *corev1.SecurityContext) int64 {
 	if container != nil && container.RunAsUser != nil && *container.RunAsUser != 0 {
 		return *container.RunAsUser

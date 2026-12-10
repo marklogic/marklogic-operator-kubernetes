@@ -61,13 +61,15 @@ spec:
     stats:
       enabled: true
       port: 1024
+    # The HAProxy container reloads in place, so old and new workers briefly share this limit;
+    # 128Mi was OOMKilled during reloads in testing. Size the memory limit for at least twice the steady-state usage.
     resources:
       requests:
         cpu: 250m
         memory: 128Mi
       limits:
         cpu: 250m
-        memory: 128Mi
+        memory: 512Mi
   ## Configure Ingress
   ## ref: https://kubernetes.io/docs/concepts/services-networking/ingress/
     ingress: 
