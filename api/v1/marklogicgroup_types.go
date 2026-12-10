@@ -452,13 +452,33 @@ type DynamicDrainRetirementRecord struct {
 }
 
 type DynamicHostStatus struct {
-	PodName     string       `json:"podName,omitempty"`
-	Hostname    string       `json:"hostname,omitempty"`
-	HostID      string       `json:"hostId,omitempty"`
-	State       string       `json:"state,omitempty"`
-	Message     string       `json:"message,omitempty"`
-	Attempts    int32        `json:"attempts,omitempty"`
-	LastUpdated *metav1.Time `json:"lastUpdated,omitempty"`
+	PodName string `json:"podName,omitempty"`
+	// PodUID identifies the pod instance this entry was last recorded for, so a recreated pod
+	// with the same name can be told apart.
+	PodUID string `json:"podUID,omitempty"`
+	// MemberPodUID identifies the pod instance whose MarkLogic host the recorded membership belongs
+	// to. A same-named member seen for another pod instance is a leftover of the replaced pod.
+	MemberPodUID string       `json:"memberPodUID,omitempty"`
+	Hostname     string       `json:"hostname,omitempty"`
+	HostID       string       `json:"hostId,omitempty"`
+	State        string       `json:"state,omitempty"`
+	Message      string       `json:"message,omitempty"`
+	Attempts     int32        `json:"attempts,omitempty"`
+	LastUpdated  *metav1.Time `json:"lastUpdated,omitempty"`
+	// RemovalAttempts counts dispatch attempts for the stale member identified by HostID,
+	// regardless of the request outcome. It resets when that member is no longer listed.
+	RemovalAttempts int32 `json:"removalAttempts,omitempty"`
+	// PendingInit records a restart-recovery init whose outcome is unknown. It belongs to the pod
+	// instance the init was sent to and is dropped when that pod is replaced.
+	PendingInit *DynamicHostPendingInit `json:"pendingInit,omitempty"`
+}
+
+// DynamicHostPendingInit identifies an init request whose outcome is unknown.
+type DynamicHostPendingInit struct {
+	// PodUID is the pod instance the init request was sent to.
+	PodUID string `json:"podUID"`
+	// RecheckAfter is the earliest time the host may be treated as not joined if it is still absent.
+	RecheckAfter metav1.Time `json:"recheckAfter"`
 }
 
 func (status *MarklogicGroupStatus) SetCondition(condition metav1.Condition) {

@@ -45,7 +45,7 @@ func TestJoinDynamicHostPreservesHTTPAndCloseErrors(t *testing.T) {
 		})},
 	}
 
-	err := client.JoinDynamicHost(context.Background(), "node-1.example.test", "token")
+	err := client.JoinDynamicHost(context.Background(), "node-1.example.test", "", "token")
 	if err == nil {
 		t.Fatal("expected JoinDynamicHost to return an error")
 	}
@@ -54,6 +54,29 @@ func TestJoinDynamicHostPreservesHTTPAndCloseErrors(t *testing.T) {
 	}
 	if !errors.Is(err, closeErr) {
 		t.Fatalf("expected joined close error, got %v", err)
+	}
+}
+
+func TestJoinDynamicHostUsesPinnedPodAddressWithoutFollowingRedirect(t *testing.T) {
+	const fqdn = "dynamic-0.dynamic.namespace.svc.cluster.local"
+	const ip = "2001:db8::10"
+	requests := 0
+	client := &managementClient{
+		baseURL: "https://management.example.test",
+		httpClient: &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			requests++
+			if req.URL.String() != "https://[2001:db8::10]:8001/admin/v1/init" || req.Host != fqdn+":8001" {
+				t.Fatalf("unexpected init target: url=%s host=%s", req.URL, req.Host)
+			}
+			return &http.Response{
+				StatusCode: http.StatusTemporaryRedirect,
+				Body:       http.NoBody,
+				Header:     http.Header{"Location": {"https://" + fqdn + ":8001/admin/v1/init"}},
+			}, nil
+		})},
+	}
+	if err := client.JoinDynamicHost(context.Background(), fqdn, ip, "token"); err == nil || !strings.Contains(err.Error(), "returned status 307") || requests != 1 {
+		t.Fatalf("pinned request must not follow a redirect: requests=%d err=%v", requests, err)
 	}
 }
 

@@ -289,5 +289,29 @@ func (r *MarklogicGroupReconciler) podToMarklogicGroup(ctx context.Context, obj 
 			requests = appendRequest(requests, request.NamespacedName)
 		}
 	}
+	// A bootstrap MarkLogic restart drops dynamic membership without touching the dynamic group's
+	// own objects, so changes to a bootstrap pod also wake the dynamic groups that join through it.
+	groups := &marklogicv1.MarklogicGroupList{}
+	if err := r.List(ctx, groups); err == nil {
+		for i := range groups.Items {
+			group := &groups.Items[i]
+			if group.Spec.IsDynamic && isBootstrapHostPod(group.Spec.BootstrapHost, group.Namespace, pod) {
+				requests = appendRequest(requests, client.ObjectKeyFromObject(group))
+			}
+		}
+	}
 	return requests
+}
+
+// isBootstrapHostPod matches a bootstrap host such as node-0.node.ns.svc.cluster.local to its pod.
+func isBootstrapHostPod(bootstrapHost, groupNamespace string, pod *corev1.Pod) bool {
+	labels := strings.Split(strings.TrimSpace(bootstrapHost), ".")
+	if labels[0] != pod.Name {
+		return false
+	}
+	namespace := groupNamespace
+	if len(labels) >= 3 {
+		namespace = labels[2]
+	}
+	return namespace == pod.Namespace
 }

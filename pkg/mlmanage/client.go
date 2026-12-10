@@ -35,7 +35,7 @@ type Client interface {
 	EnsureManageAdminUser(ctx context.Context, username, password string) error
 	ResolveClusterName(ctx context.Context) (string, error)
 	RequestDynamicHostToken(ctx context.Context, clusterName, groupName, hostFQDN, duration string) (string, error)
-	JoinDynamicHost(ctx context.Context, hostFQDN, token string) error
+	JoinDynamicHost(ctx context.Context, hostFQDN, podIP, token string) error
 	ListGroupHosts(ctx context.Context, groupName string) ([]GroupHost, error)
 	GetHostOnline(ctx context.Context, hostID string) (bool, error)
 	RemoveDynamicHost(ctx context.Context, clusterName, hostID string) error
@@ -407,7 +407,7 @@ func (c *managementClient) RequestDynamicHostToken(ctx context.Context, clusterN
 	return token, nil
 }
 
-func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, token string) error {
+func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP, token string) error {
 	scheme := "http"
 	if strings.HasPrefix(c.baseURL, "https://") {
 		scheme = "https"
@@ -416,7 +416,14 @@ func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, token 
 	if parsedHost, _, err := net.SplitHostPort(hostFQDN); err == nil {
 		host = parsedHost
 	}
-	joinURL := fmt.Sprintf("%s://%s:8001/admin/v1/init", scheme, host)
+	address := host
+	if podIP != "" {
+		if net.ParseIP(podIP) == nil {
+			return fmt.Errorf("invalid dynamic host Pod IP %q", podIP)
+		}
+		address = podIP
+	}
+	joinURL := fmt.Sprintf("%s://%s/admin/v1/init", scheme, net.JoinHostPort(address, "8001"))
 	body := fmt.Sprintf("<init xmlns=\"http://marklogic.com/manage\"><dynamic-host-token>%s</dynamic-host-token></init>", token)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, joinURL, strings.NewReader(body))
@@ -426,7 +433,14 @@ func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, token 
 	req.Header.Set("Content-Type", "application/xml")
 	req.Header.Set("Accept", "application/xml")
 
-	resp, err := c.httpClient.Do(req)
+	httpClient := c.httpClient
+	if podIP != "" {
+		req.Host = net.JoinHostPort(host, "8001")
+		pinnedClient := *httpClient
+		pinnedClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		httpClient = &pinnedClient
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}

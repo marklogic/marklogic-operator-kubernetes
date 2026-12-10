@@ -29,6 +29,14 @@ func (oc *OperatorContext) ReconsileMarklogicGroupHandler() (reconcile.Result, e
 func (oc *OperatorContext) reconcileMarklogicGroup(resizeWait *reconcile.Result) (reconcile.Result, error) {
 	oc.ReqLogger.Info("handler::ReconsileMarklogicGroupHandler")
 
+	// Namespace teardown runs before any create/update reconciler: creates are rejected in a
+	// terminating namespace and would otherwise return before the finalizers are released.
+	if oc.MarklogicGroup.Spec.IsDynamic {
+		if step, handled := oc.releaseDynamicFinalizersForNamespaceTeardown(); handled {
+			return step.Output()
+		}
+	}
+
 	if oc.MarklogicGroup.Spec.IsDynamic && oc.MarklogicGroup.DeletionTimestamp != nil {
 		// During dynamic-group teardown, skip create/update reconcilers so
 		// finalizer cleanup can complete even when the namespace is terminating.

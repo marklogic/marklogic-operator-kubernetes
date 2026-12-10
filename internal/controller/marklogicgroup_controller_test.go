@@ -2629,6 +2629,7 @@ func createReadyDynamicPod(ctx context.Context, namespace, groupName, podName st
 			return false
 		}
 		created.Status.Phase = corev1.PodRunning
+		created.Status.PodIP = "192.0.2.10"
 		created.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.Now()}}
 		return k8sClient.Status().Update(ctx, created) == nil
 	}, timeout, interval).Should(BeTrue())
@@ -2905,7 +2906,7 @@ func (f *fakeDynamicManagementClient) RequestDynamicHostToken(ctx context.Contex
 	return "token-for-" + hostFQDN, nil
 }
 
-func (f *fakeDynamicManagementClient) JoinDynamicHost(ctx context.Context, hostFQDN, token string) error {
+func (f *fakeDynamicManagementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP, token string) error {
 	f.record("JoinDynamicHost")
 	if f.behavior == nil {
 		return nil
@@ -3112,4 +3113,24 @@ func hasOrderedSubsequence(calls []string, expected []string) bool {
 		}
 	}
 	return false
+}
+
+func TestIsBootstrapHostPod(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "node-0", Namespace: "ml"}}
+	for _, tc := range []struct {
+		host, groupNamespace string
+		want                 bool
+	}{
+		{"node-0.node.ml.svc.cluster.local", "ml", true},
+		{"node-0.node.ml.svc.cluster.local", "other", true},
+		{"node-0.node.other.svc.cluster.local", "ml", false},
+		{"node-1.node.ml.svc.cluster.local", "ml", false},
+		{"node-0", "ml", true},
+		{"node-0", "other", false},
+		{"", "ml", false},
+	} {
+		if got := isBootstrapHostPod(tc.host, tc.groupNamespace, pod); got != tc.want {
+			t.Errorf("isBootstrapHostPod(%q, %q) = %v, want %v", tc.host, tc.groupNamespace, got, tc.want)
+		}
+	}
 }
