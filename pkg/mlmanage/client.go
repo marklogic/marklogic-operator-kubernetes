@@ -440,18 +440,26 @@ func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP,
 		pinnedClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		httpClient = &pinnedClient
 	}
+	// Once the request is sent its outcome is unknown unless a status was read, so every failure from
+	// here on identifies the init operation (callers recognize it from the message) and keeps its cause.
+	sent := func(err error) error {
+		if err == nil {
+			return nil
+		}
+		return fmt.Errorf("dynamic host init POST /admin/v1/init: %w", err)
+	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return sent(err)
 	}
 
 	respBody, readErr := io.ReadAll(resp.Body)
 	closeErr := resp.Body.Close()
 	if readErr != nil {
-		return errors.Join(readErr, closeErr)
+		return sent(errors.Join(readErr, closeErr))
 	}
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
-		return closeErr
+		return sent(closeErr)
 	}
 
 	return errors.Join(
