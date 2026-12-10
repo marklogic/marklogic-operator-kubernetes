@@ -38,6 +38,42 @@ type PodStatus struct {
 	Message           string     `json:"message,omitempty"`
 }
 
+// StatusDiffersOnlyInHeartbeat reports whether two status ConfigMap payloads differ only in the
+// observedAt heartbeat that every sidecar refreshes about every five seconds.
+func StatusDiffersOnlyInHeartbeat(before, after map[string]string) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	for pod, previous := range before {
+		current, ok := after[pod]
+		if !ok {
+			return false
+		}
+		if previous == current {
+			continue
+		}
+		a, okA := withoutHeartbeat(previous)
+		b, okB := withoutHeartbeat(current)
+		if !okA || !okB || a != b {
+			return false
+		}
+	}
+	return true
+}
+
+func withoutHeartbeat(report string) (string, bool) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(report), &fields); err != nil {
+		return "", false
+	}
+	delete(fields, "observedAt")
+	normalized, err := json.Marshal(fields)
+	if err != nil {
+		return "", false
+	}
+	return string(normalized), true
+}
+
 // WatchConfig says where the Kubernetes API, the pod's identity and the files the loop
 // reads and writes are. Production uses the in-cluster values; tests inject their own.
 type WatchConfig struct {

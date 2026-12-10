@@ -173,7 +173,7 @@ return (admin:save-configuration($c), <drain-result host="{xdmp:host-name(xdmp:h
 	s.waitIdle(2)
 	const threads = `xquery version "1.0-ml";
 import module namespace admin="http://marklogic.com/xdmp/admin" at "/MarkLogic/admin.xqy";
-return <drain-result host="{xdmp:host-name(xdmp:host())}" host-id="{xdmp:host()}"
+<drain-result host="{xdmp:host-name(xdmp:host())}" host-id="{xdmp:host()}"
 threads="{admin:taskserver-get-threads(admin:get-configuration(), xdmp:group("dynamic"))}"/>`
 	result, err := s.eval(s.ctx, "http://"+s.bootstrapAddress()+":8000/v1/eval", threads, nil)
 	s.must(err)

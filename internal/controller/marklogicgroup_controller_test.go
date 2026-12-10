@@ -2629,6 +2629,7 @@ func createReadyDynamicPod(ctx context.Context, namespace, groupName, podName st
 			return false
 		}
 		created.Status.Phase = corev1.PodRunning
+		created.Status.PodIP = "192.0.2.10"
 		created.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.Now()}}
 		return k8sClient.Status().Update(ctx, created) == nil
 	}, timeout, interval).Should(BeTrue())
@@ -2905,7 +2906,7 @@ func (f *fakeDynamicManagementClient) RequestDynamicHostToken(ctx context.Contex
 	return "token-for-" + hostFQDN, nil
 }
 
-func (f *fakeDynamicManagementClient) JoinDynamicHost(ctx context.Context, hostFQDN, token string) error {
+func (f *fakeDynamicManagementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP, token string) error {
 	f.record("JoinDynamicHost")
 	if f.behavior == nil {
 		return nil
@@ -3112,4 +3113,60 @@ func hasOrderedSubsequence(calls []string, expected []string) bool {
 		}
 	}
 	return false
+}
+
+func TestBootstrapPodIndexMapsPodEventsToDynamicGroupsOnly(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, register := range []func(*runtime.Scheme) error{marklogicv1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme} {
+		if err := register(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dynamic := func(namespace, name, bootstrap string) *marklogicv1.MarklogicGroup {
+		return &marklogicv1.MarklogicGroup{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}, Spec: marklogicv1.MarklogicGroupSpec{IsDynamic: true, BootstrapHost: bootstrap}}
+	}
+	groups := []*marklogicv1.MarklogicGroup{
+		dynamic("ml", "dyn-fqdn", "node-0.node.ml.svc.cluster.local"),
+		dynamic("ml", "dyn-short", "node-0"),
+		dynamic("other", "dyn-cross", "node-0.node.ml.svc.cluster.local"),
+		dynamic("ml", "dyn-elsewhere", "node-0.node.other.svc.cluster.local"),
+		dynamic("ml", "dyn-other-pod", "node-1.node.ml.svc.cluster.local"),
+		{ObjectMeta: metav1.ObjectMeta{Name: "static", Namespace: "ml"}, Spec: marklogicv1.MarklogicGroupSpec{BootstrapHost: "node-0"}},
+	}
+	builder := fake.NewClientBuilder().WithScheme(scheme).WithIndex(&marklogicv1.MarklogicGroup{}, dynamicBootstrapPodIndex, dynamicGroupBootstrapPods)
+	for _, group := range groups {
+		builder = builder.WithObjects(group)
+	}
+	reconciler := &MarklogicGroupReconciler{Client: builder.Build()}
+
+	got := map[string]bool{}
+	for _, request := range reconciler.podToMarklogicGroup(context.Background(), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "node-0", Namespace: "ml"}}) {
+		got[request.Namespace+"/"+request.Name] = true
+	}
+	want := map[string]bool{"ml/dyn-fqdn": true, "ml/dyn-short": true, "other/dyn-cross": true}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for key := range want {
+		if !got[key] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	if requests := reconciler.podToMarklogicGroup(context.Background(), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: "ml"}}); len(requests) != 0 {
+		t.Fatalf("an unrelated pod must not enqueue any group: %v", requests)
+	}
+}
+
+func TestBootstrapPodKey(t *testing.T) {
+	for _, tc := range []struct{ host, namespace, want string }{
+		{"node-0.node.ml.svc.cluster.local", "ml", "ml/node-0"},
+		{"node-0.node.ml.svc.cluster.local", "other", "ml/node-0"},
+		{"node-0.node.other.svc.cluster.local", "ml", "other/node-0"},
+		{"node-0", "ml", "ml/node-0"},
+		{"", "ml", ""},
+	} {
+		if got := bootstrapPodKey(tc.host, tc.namespace); got != tc.want {
+			t.Errorf("bootstrapPodKey(%q, %q) = %q, want %q", tc.host, tc.namespace, got, tc.want)
+		}
+	}
 }

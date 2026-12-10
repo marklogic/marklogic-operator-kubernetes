@@ -5,7 +5,7 @@
 # To re-generate a bundle for another specific version without changing the standard setup, you can:
 # - use the VERSION as arg of the bundle target (e.g make bundle VERSION=0.0.2)
 # - use environment variables to overwrite this value (e.g export VERSION=0.0.2)
-VERSION ?= 1.3.1
+VERSION ?= 1.4.0
 
 # Tag of the operator image that provides the HAProxy reloader. The Helm chart pins the
 # reloader image to this tag instead of the running operator's tag, so operator upgrades do not

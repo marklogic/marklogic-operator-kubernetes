@@ -120,10 +120,12 @@ func TestReloaderSourcesChangeOnlyWithNewTag(t *testing.T) {
 	last := entries[len(entries)-1]
 	if got := reloaderSourcesHash(t, root); got != last[1] {
 		t.Fatalf("the reloader sources (cmd/haproxy-reloader, pkg/haproxyreload) changed since tag %s.\n"+
-			"If the change affects the operator/reloader protocol or the reloader binary, release it under a new tag:\n"+
+			"If tag %s is already published, release the change under a new tag:\n"+
 			"  1. set HAPROXY_RELOADER_TAG in the Makefile and haproxyReloaderTag in charts/marklogic-operator-kubernetes/values.yaml,\n"+
 			"  2. append this line to %s:\n     <new tag> %s\n"+
-			"Then HAProxy pods restart once on upgrade, so say so in the release notes.", last[0], reloaderLockFile, got)
+			"Then HAProxy pods restart once on upgrade, so say so in the release notes.\n"+
+			"If tag %s is not published yet, replace the hash on its line in %s with %s; no new tag is needed.",
+			last[0], last[0], reloaderLockFile, got, last[0], reloaderLockFile, got)
 	}
 
 	if tag := fileValue(t, filepath.Join(root, "Makefile"), `(?m)^HAPROXY_RELOADER_TAG \?= (\S+)`); tag != last[0] {

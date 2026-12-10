@@ -45,6 +45,7 @@ type drainML struct {
 	removalAppliedWithError bool
 	afterObserve            func()
 	hostWork                map[string]mlmanage.HostWorkload
+	listErr                 error
 }
 
 func newDrainML(hosts ...string) *drainML {
@@ -56,7 +57,7 @@ func newDrainML(hosts ...string) *drainML {
 }
 
 func (m *drainML) ListGroupHosts(ctx context.Context, groupName string) ([]mlmanage.GroupHost, error) {
-	return append([]mlmanage.GroupHost(nil), m.members...), nil
+	return append([]mlmanage.GroupHost(nil), m.members...), m.listErr
 }
 
 func (m *drainML) RemoveDynamicHost(ctx context.Context, clusterName, hostID string) error {
@@ -139,7 +140,7 @@ func readyDynamicPod(name string) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: drainTestNamespace, UID: types.UID(name + "-uid"),
 			Labels: getSelectorLabelsByComponent("dynamic", true), Finalizers: []string{dynamicHostCleanupFinalizer}},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
 	}
 }
 
@@ -601,6 +602,44 @@ func TestDynamicDrainCancellationBeforeRetirement(t *testing.T) {
 	}
 	if countEvents(h.events(), drainReasonCancelled) != 1 {
 		t.Fatal("expected one cancelled event")
+	}
+}
+
+func TestDynamicDrainRetiresUnjoinedPendingPod(t *testing.T) {
+	h := newDrainHarness(t, 2, 1, false)
+	h.ml.members = h.ml.members[:1] // dynamic-1 never joined MarkLogic
+	pod := &corev1.Pod{}
+	if err := h.client.Get(context.Background(), types.NamespacedName{Name: "dynamic-1", Namespace: drainTestNamespace}, pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Status = corev1.PodStatus{Phase: corev1.PodPending}
+	if err := h.client.Status().Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	h.runUntil(marklogicv1.DynamicDrainPhaseDeletingPod, 8)
+	h.pass()
+	if drain := h.drain(); drain.Reason == drainReasonIdentityChanged || h.replicas() != 1 || len(h.ml.removed) != 0 {
+		t.Fatalf("an unjoined Pending pod must be retired without MarkLogic changes: %+v replicas %d", drain, h.replicas())
+	}
+}
+
+func TestDynamicDrainCancellationOfUnjoinedTargetCompletes(t *testing.T) {
+	h := newDrainHarness(t, 2, 1, false)
+	h.ml.members = h.ml.members[:1] // dynamic-1 never joined MarkLogic
+	h.pass()
+	if drain := h.drain(); drain == nil || drain.Target.PodName != "dynamic-1" || drain.Target.HostID != "" {
+		t.Fatalf("expected an operation for the unjoined dynamic-1, got %+v", drain)
+	}
+	h.setDesired(2)
+	h.runUntil(marklogicv1.DynamicDrainPhaseCancelled, 4)
+	if _, excluded := DynamicDrainExcludedOrdinal(h.group()); excluded {
+		t.Fatal("a cancelled operation must not keep the target excluded")
+	}
+	if len(h.ml.removed) != 0 || h.replicas() != 2 {
+		t.Fatalf("cancellation must not retire or scale in: removed %v replicas %d", h.ml.removed, h.replicas())
+	}
+	if _, handled := h.pass(); handled {
+		t.Fatal("after cancellation the join path must run again")
 	}
 }
 

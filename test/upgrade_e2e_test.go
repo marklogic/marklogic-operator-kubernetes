@@ -69,6 +69,10 @@ var (
 	e2eClusterCleanupNamespaces = []string{
 		"ml-object-storage",
 		"ml-dynamic-host",
+		"ml-dynamic-drain-pvc",
+		"ml-dynamic-drain-emptydir",
+		"ml-dynamic-drain-hpa-pvc",
+		"ml-dynamic-drain-hpa-emptydir",
 		"ml-cluster-test",
 		"ednode",
 		"tls-self-signed",
@@ -77,8 +81,15 @@ var (
 		"haproxy-pathbased",
 		"haproxy-test",
 		"log-test",
+		"log-test-disabled",
+		"log-test-partial",
+		"log-test-secret-env",
+		"log-test-resources",
+		"log-test-filters",
 		"ml-resize-a",
 		"ml-resize-b",
+		"ml-vac",
+		"ml-vac-unsupported",
 		"loki",
 		"grafana",
 	}
@@ -328,17 +339,77 @@ func (r *upgradeRunner) cleanupUpgradeTestResources() {
 	r.requireTools("kubectl", "helm")
 	r.testingT.Logf("Cleaning upgrade-test resources for run-id filter %q", r.runID)
 	found := false
-
-	for _, release := range r.findUpgradeTestReleases() {
-		found = true
-		r.testingT.Logf("Removing Helm release %s from namespace %s", release.name, release.namespace)
-		r.runCommandAllowFailure("helm", "uninstall", release.name, "--namespace", release.namespace, "--ignore-not-found")
+	// A partial view of either list could delete an operator namespace early or uninstall an
+	// operator too soon, so any lookup failure stops the cleanup before it deletes anything.
+	releases, err := r.findUpgradeTestReleases()
+	if err != nil {
+		r.testingT.Errorf("cannot list Helm releases, so nothing was deleted: %v", err)
+		return
+	}
+	namespaces, err := r.findUpgradeTestNamespaces()
+	if err != nil {
+		r.testingT.Errorf("cannot list namespaces, so nothing was deleted: %v", err)
+		return
+	}
+	releaseNamespaces := map[string]bool{}
+	for _, release := range releases {
+		releaseNamespaces[release.namespace] = true
+	}
+	// Operator namespaces are recognized by name, not by appearing in the release list: a release
+	// missing from the list must not turn its operator namespace into a workload namespace.
+	isOperatorNamespace := func(namespace string) bool {
+		return releaseNamespaces[namespace] || matchesUpgradeReleaseName(namespace, r.runID)
 	}
 
-	r.cleanupClusterScopedRBAC()
+	// Delete workload namespaces before the operators that process their finalizers.
+	workloadsGone := true
+	for _, namespace := range namespaces {
+		if !isOperatorNamespace(namespace) {
+			found = true
+			r.testingT.Logf("Deleting namespace %s", namespace)
+			workloadsGone = r.deleteNamespaceAndWait(namespace) && workloadsGone
+		}
+	}
+	// The reused suites create fixed-name namespaces that carry no run ID and may belong to
+	// another run, so they are reported rather than deleted here.
+	if leftovers := r.existingNamespaces(append(append([]string{}, e2eClusterCleanupNamespaces...), e2eHelmCleanupNamespaces...)); len(leftovers) > 0 {
+		if len(releases) == 0 {
+			r.testingT.Logf("Reused e2e suite namespaces exist but no upgrade-test operator remains: %s", strings.Join(leftovers, ", "))
+		} else {
+			workloadsGone = false
+			r.testingT.Errorf("reused e2e suite namespaces still exist; delete them while an operator runs: %s", strings.Join(leftovers, ", "))
+		}
+	}
+	if !workloadsGone && len(releases) > 0 {
+		r.testingT.Errorf("keeping operator releases so they can still process workload finalizers; rerun cleanup after the namespaces above are gone")
+		return
+	}
 
-	for _, namespace := range r.findUpgradeTestNamespaces() {
+	var uninstalled []releaseRef
+	keptNamespaces := map[string]bool{}
+	for _, release := range releases {
 		found = true
+		if r.uninstallRelease(release) {
+			uninstalled = append(uninstalled, release)
+		} else {
+			keptNamespaces[release.namespace] = true
+		}
+	}
+
+	r.cleanupClusterScopedRBAC(uninstalled)
+
+	for _, namespace := range namespaces {
+		if !isOperatorNamespace(namespace) {
+			continue
+		}
+		found = true
+		if keptNamespaces[namespace] {
+			r.testingT.Errorf("keeping namespace %s because its Helm release could not be uninstalled", namespace)
+			continue
+		}
+		if !releaseNamespaces[namespace] && !r.hasNoHelmReleaseState(namespace) {
+			continue
+		}
 		r.testingT.Logf("Deleting namespace %s", namespace)
 		r.deleteNamespaceAndWait(namespace)
 	}
@@ -488,27 +559,96 @@ func (r *upgradeRunner) collectDiagnostics() {
 }
 
 func (r *upgradeRunner) cleanupCurrentScenario() {
-	if r.current.release != "" && r.current.operatorNamespace != "" {
-		r.testingT.Logf("Cleaning Helm release %s", r.current.release)
-		r.runCommandAllowFailure("helm", "uninstall", r.current.release, "--namespace", r.current.operatorNamespace, "--ignore-not-found")
+	// Workloads go first, while the operator still runs: dynamic groups and their pods carry
+	// operator finalizers that would otherwise keep their namespaces terminating forever.
+	workloadsGone := true
+	for _, namespace := range r.current.namespaces {
+		if namespace != r.current.operatorNamespace {
+			workloadsGone = r.deleteNamespaceAndWait(namespace) && workloadsGone
+		}
+	}
+	if !workloadsGone {
+		r.testingT.Errorf("keeping Helm release %s so it can still process workload finalizers; run make e2e-test-upgrade-cleanup E2E_UPGRADE_RUN_ID=%s after the namespaces above are gone", r.current.release, r.runID)
+		r.current = scenarioState{}
+		return
 	}
 
-	r.cleanupClusterScopedRBAC()
+	if r.current.release != "" && r.current.operatorNamespace != "" {
+		release := releaseRef{name: r.current.release, namespace: r.current.operatorNamespace}
+		if !r.uninstallRelease(release) {
+			r.testingT.Errorf("keeping RBAC and namespace %s of release %s; run make e2e-test-upgrade-cleanup E2E_UPGRADE_RUN_ID=%s once it can be uninstalled", release.namespace, release.name, r.runID)
+			r.current = scenarioState{}
+			return
+		}
+		r.cleanupClusterScopedRBAC([]releaseRef{release})
+	}
 
-	for _, namespace := range r.current.namespaces {
-		r.deleteNamespaceAndWait(namespace)
+	if r.current.operatorNamespace != "" {
+		r.deleteNamespaceAndWait(r.current.operatorNamespace)
 	}
 
 	r.current = scenarioState{}
 }
 
-func (r *upgradeRunner) cleanupClusterScopedRBAC() {
-	for _, name := range operatorClusterRoleBindings {
-		r.runCommandAllowFailure("kubectl", "delete", "clusterrolebinding", name, "--ignore-not-found")
+// cleanupClusterScopedRBAC deletes the operator's ClusterRoles and ClusterRoleBindings only when
+// Helm ownership metadata ties them to one of the given upgrade-test releases. Every operator
+// install uses the same names, so an object whose owner cannot be confirmed is left alone.
+func (r *upgradeRunner) cleanupClusterScopedRBAC(releases []releaseRef) {
+	owned := map[string]bool{}
+	for _, release := range releases {
+		owned[release.namespace+"/"+release.name] = true
 	}
-	for _, name := range operatorClusterRoles {
-		r.runCommandAllowFailure("kubectl", "delete", "clusterrole", name, "--ignore-not-found")
+	for _, object := range []struct {
+		kind  string
+		names []string
+	}{{"clusterrolebinding", operatorClusterRoleBindings}, {"clusterrole", operatorClusterRoles}} {
+		for _, name := range object.names {
+			out, err := r.execute(nil, false, "kubectl", "get", object.kind, name, "--ignore-not-found", "-o",
+				`jsonpath={.metadata.annotations.meta\.helm\.sh/release-namespace}/{.metadata.annotations.meta\.helm\.sh/release-name}`)
+			owner := strings.TrimSpace(out)
+			switch {
+			case err != nil:
+				r.testingT.Errorf("keeping %s/%s: its owner could not be read: %s", object.kind, name, owner)
+			case owner == "":
+				// Not found.
+			case owner == "/":
+				r.testingT.Logf("Keeping %s/%s: it is not managed by a Helm release", object.kind, name)
+			case !owned[owner]:
+				r.testingT.Logf("Keeping %s/%s: it belongs to %q, not to an upgrade-test release", object.kind, name, owner)
+			default:
+				if out, err := r.execute(nil, false, "kubectl", "delete", object.kind, name, "--ignore-not-found"); err != nil {
+					r.testingT.Errorf("failed to delete %s/%s: %s", object.kind, name, strings.TrimSpace(out))
+				}
+			}
+		}
 	}
+}
+
+// hasNoHelmReleaseState confirms that an operator namespace without a listed release holds no Helm
+// release records either; deleting it would otherwise drop a release that was never uninstalled.
+func (r *upgradeRunner) hasNoHelmReleaseState(namespace string) bool {
+	out, err := r.execute(nil, false, "kubectl", "get", "secrets", "-n", namespace, "-l", "owner=helm", "-o", "name")
+	switch {
+	case err != nil:
+		r.testingT.Errorf("keeping namespace %s: cannot check it for Helm release records: %s", namespace, strings.TrimSpace(out))
+		return false
+	case strings.TrimSpace(out) != "":
+		r.testingT.Errorf("keeping namespace %s: it holds Helm release records that helm list did not report: %s", namespace, strings.Join(strings.Fields(out), ", "))
+		return false
+	}
+	return true
+}
+
+// uninstallRelease reports a failed uninstall as a test error; callers then keep the release's
+// RBAC and namespace, which a running or half-removed operator may still need.
+func (r *upgradeRunner) uninstallRelease(release releaseRef) bool {
+	r.testingT.Logf("Removing Helm release %s from namespace %s", release.name, release.namespace)
+	out, err := r.execute(nil, false, "helm", "uninstall", release.name, "--namespace", release.namespace, "--ignore-not-found")
+	if err != nil {
+		r.testingT.Errorf("failed to uninstall Helm release %s from namespace %s: %s", release.name, release.namespace, strings.TrimSpace(out))
+		return false
+	}
+	return true
 }
 
 func (r *upgradeRunner) adoptExistingCRDsForRelease(release, namespace string) {
@@ -552,16 +692,31 @@ func (r *upgradeRunner) deployMarkLogicCluster(namespace, clusterName string) {
 	r.waitForPodReady(namespace, "node-0")
 }
 
-func (r *upgradeRunner) deleteNamespaceAndWait(namespace string) {
+// deleteNamespaceAndWait reports a namespace that is not deleted in time as a test error but lets
+// cleanup continue, so the remaining resources are still cleaned up and reported.
+func (r *upgradeRunner) deleteNamespaceAndWait(namespace string) bool {
 	r.runCommandAllowFailure("kubectl", "delete", "namespace", namespace, "--ignore-not-found", "--wait=false")
 	deadline := time.Now().Add(defaultNamespaceWaitTimeout)
 	for time.Now().Before(deadline) {
 		if !r.namespaceExists(namespace) {
-			return
+			return true
 		}
 		time.Sleep(2 * time.Second)
 	}
-	r.testingT.Fatalf("timed out waiting for namespace %s to be deleted", namespace)
+	r.testingT.Errorf("timed out waiting for namespace %s to be deleted", namespace)
+	return false
+}
+
+func (r *upgradeRunner) existingNamespaces(namespaces []string) []string {
+	var existing []string
+	seen := map[string]bool{}
+	for _, namespace := range namespaces {
+		if !seen[namespace] && r.namespaceExists(namespace) {
+			existing = append(existing, namespace)
+		}
+		seen[namespace] = true
+	}
+	return existing
 }
 
 func (r *upgradeRunner) namespaceExists(namespace string) bool {
@@ -711,7 +866,7 @@ func (r *upgradeRunner) runClusterE2ESuite() {
 	}
 
 	r.testingT.Log("Running cluster-scoped e2e suite against upgraded operator")
-	r.runStreamingCommand(env, "go", "test", "-count=1", "-timeout", r.clusterSuiteTimeout, "-v", "./test/e2e")
+	r.runStreamingCommand(env, "go", suiteTestArgs(r.clusterSuiteTimeout, "./test/e2e")...)
 }
 
 func (r *upgradeRunner) runNamespaceE2ESuite(watchedNamespacesCSV string) {
@@ -727,7 +882,18 @@ func (r *upgradeRunner) runNamespaceE2ESuite(watchedNamespacesCSV string) {
 	}
 
 	r.testingT.Log("Running namespace-scoped e2e suite against upgraded operator")
-	r.runStreamingCommand(env, "go", "test", "-count=1", "-timeout", r.namespaceSuiteTimeout, "-v", "./test/e2e-helm")
+	r.runStreamingCommand(env, "go", suiteTestArgs(r.namespaceSuiteTimeout, "./test/e2e-helm")...)
+}
+
+// suiteTestArgs builds the reused suite's go test arguments. The Makefile caps parallel top-level
+// tests with -parallel $(E2E_TOP_LEVEL_PARALLELISM) only for this outer run, so it is forwarded here;
+// otherwise the suite defaults to GOMAXPROCS concurrent MarkLogic clusters.
+func suiteTestArgs(timeout, pkg string) []string {
+	args := []string{"test", "-count=1", "-timeout", timeout, "-v"}
+	if parallelism := strings.TrimSpace(os.Getenv("E2E_TOP_LEVEL_PARALLELISM")); parallelism != "" {
+		args = append(args, "-parallel", parallelism)
+	}
+	return append(args, pkg)
 }
 
 func (r *upgradeRunner) buildTargetUpgradeArgs(release, operatorNamespace, scope, watchedNamespaces string) []string {
@@ -742,7 +908,8 @@ func (r *upgradeRunner) buildTargetUpgradeArgs(release, operatorNamespace, scope
 	}
 
 	if watchedNamespaces != "" {
-		args = append(args, "--set-string", "scope.watchNamespaces="+watchedNamespaces)
+		// Helm splits --set values on unescaped commas.
+		args = append(args, "--set-string", "scope.watchNamespaces="+strings.ReplaceAll(watchedNamespaces, ",", `\,`))
 	}
 
 	if scope == "namespace" {
@@ -802,10 +969,15 @@ func (r *upgradeRunner) assertNotContains(value, unexpected, description string)
 	}
 }
 
-func (r *upgradeRunner) findUpgradeTestReleases() []releaseRef {
-	output := strings.TrimSpace(r.runCommandAllowFailure("helm", "list", "-A", "--no-headers"))
+func (r *upgradeRunner) findUpgradeTestReleases() ([]releaseRef, error) {
+	// --all includes pending and failed releases, and --max 0 disables the default 256-release cap.
+	out, err := r.execute(nil, false, "helm", "list", "-A", "--all", "--max", "0", "--filter", "^mlop-upg-(cluster|ns)-", "--no-headers")
+	if err != nil {
+		return nil, fmt.Errorf("helm list: %w: %s", err, strings.TrimSpace(out))
+	}
+	output := strings.TrimSpace(out)
 	if output == "" {
-		return nil
+		return nil, nil
 	}
 
 	var releases []releaseRef
@@ -820,13 +992,17 @@ func (r *upgradeRunner) findUpgradeTestReleases() []releaseRef {
 		}
 	}
 
-	return releases
+	return releases, nil
 }
 
-func (r *upgradeRunner) findUpgradeTestNamespaces() []string {
-	output := strings.TrimSpace(r.runCommandAllowFailure("kubectl", "get", "ns", "-o", `jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}`))
+func (r *upgradeRunner) findUpgradeTestNamespaces() ([]string, error) {
+	out, err := r.execute(nil, false, "kubectl", "get", "ns", "-o", `jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}`)
+	if err != nil {
+		return nil, fmt.Errorf("kubectl get ns: %w: %s", err, strings.TrimSpace(out))
+	}
+	output := strings.TrimSpace(out)
 	if output == "" {
-		return nil
+		return nil, nil
 	}
 
 	var namespaces []string
@@ -836,7 +1012,7 @@ func (r *upgradeRunner) findUpgradeTestNamespaces() []string {
 		}
 	}
 
-	return namespaces
+	return namespaces, nil
 }
 
 type releaseRef struct {

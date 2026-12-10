@@ -534,7 +534,8 @@ func TestMain(m *testing.M) {
 			utils.RunCommand(`bash -c "kustomize build config/default | kubectl delete -f -"`)
 			return ctx, nil
 		},
-		envfuncs.DeleteNamespace(namespace),
+		// The operator namespace is removed only when this suite installed the operator; the
+		// upgrade test reuses an existing install and still needs it for workload cleanup.
 		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
 			if useExistingOperator {
 				return ctx, nil
@@ -729,22 +730,30 @@ func forceDeleteNamespacedTestResources(ctx context.Context, cfg *envconf.Config
 		}
 	}
 
-	kubectlArgs := kubectlConfigArgs(cfg)
-	commands := []string{
-		"kubectl%s --request-timeout=20s delete pods --all -n %s --ignore-not-found --force --grace-period=0 --wait=false",
-		"kubectl%s --request-timeout=20s delete marklogicclusters.marklogic.progress.com --all -n %s --ignore-not-found --wait=false",
-		"kubectl%s --request-timeout=20s delete marklogicgroups.marklogic.progress.com --all -n %s --ignore-not-found --wait=false",
+	base := []string{"--kubeconfig=" + cfg.KubeconfigFile()}
+	if contextName := cfg.KubeContext(); contextName != "" {
+		base = append(base, "--context="+contextName)
+	}
+	base = append(base, "--request-timeout=20s", "delete")
+	deletes := [][]string{
+		{"pods", "--all", "-n", nsName, "--ignore-not-found", "--force", "--grace-period=0", "--wait=false"},
+		{"marklogicclusters.marklogic.progress.com", "--all", "-n", nsName, "--ignore-not-found", "--wait=false"},
+		{"marklogicgroups.marklogic.progress.com", "--all", "-n", nsName, "--ignore-not-found", "--wait=false"},
 	}
 
-	for _, commandTmpl := range commands {
-		command := fmt.Sprintf(commandTmpl, kubectlArgs, nsName)
-		result := utils.RunCommand(command)
-		if result.Err() != nil {
-			log.Printf("Warning: stale resource cleanup command failed for namespace %s: %s (err=%v)", nsName, command, result.Err())
+	var failures []error
+	for _, args := range deletes {
+		// #nosec G204 -- fixed kubectl arguments; no shell is involved.
+		out, err := exec.CommandContext(ctx, "kubectl", append(append([]string{}, base...), args...)...).CombinedOutput()
+		output := strings.TrimSpace(string(out))
+		// Without the MarkLogic CRDs there are no such resources left to delete.
+		if err != nil && !strings.Contains(output, "doesn't have a resource type") {
+			failures = append(failures, fmt.Errorf("kubectl delete %s in namespace %s: %w: %s", args[0], nsName, err, output))
 		}
 	}
 
-	return nil
+	// Callers must not force-finalize a namespace whose resources could not be cleaned up.
+	return errors.Join(failures...)
 }
 
 func ensureFreshNamespace(ctx context.Context, cfg *envconf.Config, nsName string) error {

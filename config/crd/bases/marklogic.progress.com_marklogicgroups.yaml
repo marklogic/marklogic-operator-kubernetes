@@ -5708,10 +5708,46 @@ spec:
                         lastUpdated:
                           format: date-time
                           type: string
+                        memberPodUID:
+                          description: |-
+                            MemberPodUID identifies the pod instance whose MarkLogic host the recorded membership belongs
+                            to. A same-named member seen for another pod instance is a leftover of the replaced pod. The
+                            value "unknown-previous-instance" marks a leftover whose owner was never recorded (status
+                            written by 1.3.x).
+                          type: string
                         message:
                           type: string
+                        pendingInit:
+                          description: |-
+                            PendingInit records a restart-recovery init whose outcome is unknown. It belongs to the pod
+                            instance the init was sent to and is dropped when that pod is replaced.
+                          properties:
+                            podUID:
+                              description: PodUID is the pod instance the init request
+                                was sent to.
+                              type: string
+                            recheckAfter:
+                              description: RecheckAfter is the earliest time the host
+                                may be treated as not joined if it is still absent.
+                              format: date-time
+                              type: string
+                          required:
+                          - podUID
+                          - recheckAfter
+                          type: object
                         podName:
                           type: string
+                        podUID:
+                          description: |-
+                            PodUID identifies the pod instance this entry was last recorded for, so a recreated pod
+                            with the same name can be told apart.
+                          type: string
+                        removalAttempts:
+                          description: |-
+                            RemovalAttempts counts dispatch attempts for the stale member identified by HostID,
+                            regardless of the request outcome. It resets when that member is no longer listed.
+                          format: int32
+                          type: integer
                         state:
                           type: string
                       type: object

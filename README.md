@@ -43,19 +43,19 @@ helm repo update
 
 **For cluster-scoped deployment (default - watches all namespaces):**
 ```sh
-helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.3.1 --install --namespace marklogic-operator-system --create-namespace
+helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-operator-system --create-namespace
 ```
 
 **For namespace-scoped deployment (watches only a specific namespace):**
 ```sh
 # Watch the same namespace where operator is deployed
-helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.3.1 --install --namespace marklogic-prod --create-namespace --set scope.type=namespace
+helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-prod --create-namespace --set scope.type=namespace
 
 # Or watch a different namespace
-helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.3.1 --install --namespace marklogic-operator-system --create-namespace --set scope.type=namespace --set scope.watchNamespaces=marklogic-prod
+helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-operator-system --create-namespace --set scope.type=namespace --set scope.watchNamespaces=marklogic-prod
 
 # Or watch multiple namespaces
-helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.3.1 --install --namespace marklogic-operator-system --create-namespace --set scope.type=namespace --set scope.watchNamespaces="prod,staging,dev"
+helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-operator-system --create-namespace --set scope.type=namespace --set scope.watchNamespaces="prod,staging,dev"
 ```
 
 See [Operator Scope Configuration](./docs/operator-scope-configuration.md) for more deployment options and examples.
@@ -69,6 +69,52 @@ kubectl get pods -n marklogic-operator-system
 ```sh
 kubectl get crd -n marklogic-operator-system | grep 'marklogic'
 ```
+
+### Upgrading from 1.3.x
+
+`helm upgrade` updates the CRDs, RBAC and operator in place; StatefulSets, PVCs and data are
+preserved. Review the following before upgrading, because some existing pods are restarted:
+
+* **HAProxy pods roll once.** Every HAProxy Deployment gains the hot-reload init container and
+  sidecar (see [HAProxy configuration hot reload](#haproxy-configuration-hot-reload)). Existing
+  connections on each replaced pod are dropped, so plan for downtime as described there. With the
+  Helm chart, the init container image uses a fixed reloader tag (`haproxyReloaderTag`), so later
+  operator upgrades do not roll HAProxy unless a release changes the reloader; kustomize and OLM
+  installs still roll HAProxy on every operator image change unless `HAPROXY_RELOADER_IMAGE` is
+  set to a fixed image. HAProxy pods now need egress to the Kubernetes API server; allow it if a NetworkPolicy restricts their egress,
+  otherwise HAProxy configuration, Service and Ingress changes stop being applied.
+* **`spec.haproxy.resources` is now applied, and HAProxy pods need more quota.** Operator 1.3.x
+  ignored `spec.haproxy.resources` and always requested `250m` CPU / `128Mi` memory with no
+  limits. 1.4.0 applies the configured requests and limits to the HAProxy container, so a memory or
+  CPU limit now takes effect. **Raise a `128Mi` memory limit before upgrading:** 1.4.0 reloads
+  HAProxy in place, so old and new workers share the limit while client connections drain. In
+  testing, a `128Mi` limit (the value earlier samples used) was OOMKilled on the first reload with
+  open client connections, dropping every connection; the same load peaked at about `232Mi` on an
+  8-core node, and HAProxy memory grows with the node's core count. The samples now use `512Mi`,
+  which held for that test load; size the limit for your node size, connection count, and reload
+  frequency, because active long-lived connections keep old workers (and their memory) alive.
+  The reloader sidecar requests `10m` CPU and `32Mi` memory, so a default pod requests
+  `260m`/`160Mi`. When limits are configured, the
+  sidecar and the init container get the same CPU and memory limits, so the pod's limits double.
+  If a namespace's ResourceQuota requires limits, configure `spec.haproxy.resources.limits` (or a
+  LimitRange default); without either, HAProxy pods were already rejected in 1.3.x. Check each
+  workload namespace's quota (including the rollout surge) before upgrading, and afterwards confirm
+  that `kubectl rollout status deployment/marklogic-haproxy` completes in each namespace: the
+  operator upgrade succeeding does not mean every HAProxy rollout did.
+* **TLS-enabled groups get a pod-template change.** The `copy-certs` init container image moved
+  from `redhat/ubi9:9.8` to `redhat/ubi9:9.9`. With `updateStrategy: RollingUpdate` the MarkLogic
+  pods of every group with `tls.enableOnDefaultAppServers: true` are restarted; with `OnDelete` the
+  change applies at each pod's next restart. Mirror the new image first in air-gapped registries.
+* **`groupConfig.enableXdqpSsl: false` now takes effect.** Operator 1.3.x ignored `false` in a
+  `MarklogicCluster` group (XDQP SSL stayed enabled). 1.4.0 honors it: the group's pods are updated
+  and XDQP SSL is disabled for that MarkLogic group when its bootstrap pod restarts. To keep XDQP SSL
+  enabled, set the field to `true` or remove it before upgrading.
+* **Scale retained replicas back up before selecting a VolumeAttributesClass.** PVCs left behind by
+  a 1.3.x scale-down carry no 1.4.0 ownership record. If a group selects a VolumeAttributesClass
+  while such PVCs exist, a later scale-up that would reuse them is held, because the operator does
+  not attach an unverified claim. Scale those groups back up (and verify the reused data) before
+  selecting a class, or remove the selection, scale up, and select it again. See
+  [VolumeAttributesClass](./docs/volume-attributes-class.md).
 
 ### Dynamic E-node autoscaling and teardown
 
