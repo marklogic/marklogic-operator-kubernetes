@@ -144,6 +144,8 @@ func (s *drainScenario) setup() {
 				{Name: "node", Replicas: ptr.To(int32(1)), IsBootstrap: true, HAProxy: &ml.HAProxyGroup{Enabled: false}},
 				{
 					Name: "dynamic", Replicas: ptr.To(int32(2)), IsDynamic: true,
+					// Dynamic groups ignore the cluster-level persistence and default to emptyDir.
+					Persistence: &ml.Persistence{Enabled: s.persistent, Size: "10Gi"},
 					GroupConfig: &ml.GroupConfig{Name: "dynamic", EnableXdqpSsl: ptr.To(true)},
 					Dynamic: &ml.DynamicGroupConfig{
 						TokenDuration: "PT15M", DrainTimeoutSeconds: ptr.To(int32(600)), DrainPollIntervalSeconds: ptr.To(int32(1)),
