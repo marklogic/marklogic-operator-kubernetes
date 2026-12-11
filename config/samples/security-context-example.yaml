@@ -10,7 +10,7 @@ metadata:
   namespace: default
   annotations: {}
 spec:
-  image: "progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6"
+  image: "progressofficial/marklogic-db:12.1.0-ubi9-rootless-2.3.1"
   imagePullPolicy: IfNotPresent
 
   clusterDomain: cluster.local
@@ -46,7 +46,7 @@ spec:
   # container-level security contexts
   haproxy:
     enabled: true
-    image: "haproxytech/haproxy:alpine-3.4.7"
+    image: "haproxytech/haproxy:alpine-3.4.9"
     replicas: 2
     pathBasedRouting: false
     frontendPort: 80

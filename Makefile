@@ -23,8 +23,8 @@ VERIFY_HUGE_PAGES ?= false
 export E2E_DOCKER_IMAGE ?= $(IMG)
 export E2E_KUSTOMIZE_VERSION ?= $(KUSTOMIZE_VERSION)
 export E2E_CONTROLLER_TOOLS_VERSION ?= $(CONTROLLER_TOOLS_VERSION)
-export E2E_MARKLOGIC_IMAGE_VERSION ?= progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6
-export FLUENT_BIT_IMAGE ?= fluent/fluent-bit:5.1.3
+export E2E_MARKLOGIC_IMAGE_VERSION ?= progressofficial/marklogic-db:12.1.0-ubi9-rootless-2.3.1
+export FLUENT_BIT_IMAGE ?= fluent/fluent-bit:5.2.1
 export E2E_KUBERNETES_VERSION ?= v1.36.6
 export E2E_ISTIO_AMBIENT ?= false
 export E2E_TEST_TIMEOUT ?= 60m
@@ -233,7 +233,7 @@ test: manifests generate fmt vet envtest ## Run tests.
 # The tests that drive a real HAProxy (hitless reload, rollback, recovery, connection preservation)
 # skip when no haproxy binary is on PATH, so `make test` may not run them. This target runs them in
 # the HAProxy image the operator deploys and fails, instead of skipping, if haproxy is missing.
-HAPROXY_IMAGE ?= haproxytech/haproxy:alpine-3.4.7
+HAPROXY_IMAGE ?= haproxytech/haproxy:alpine-3.4.9
 HAPROXY_TEST_DIR = $(LOCALBIN)/haproxy-tests
 .PHONY: test-haproxy-integration
 test-haproxy-integration: ## Run the real-HAProxy integration tests inside the HAProxy image.
@@ -592,7 +592,7 @@ else
 endif
 	minikube -p $(MINIKUBE_PROFILE) image load $(IMG)
 	minikube -p $(MINIKUBE_PROFILE) image load $(E2E_MARKLOGIC_IMAGE_VERSION)
-	minikube -p $(MINIKUBE_PROFILE) image load "docker.io/haproxytech/haproxy:alpine-3.4.7"
+	minikube -p $(MINIKUBE_PROFILE) image load "docker.io/haproxytech/haproxy:alpine-3.4.9"
 	minikube -p $(MINIKUBE_PROFILE) image load $(FLUENT_BIT_IMAGE)
 	minikube -p $(MINIKUBE_PROFILE) image ls
 
