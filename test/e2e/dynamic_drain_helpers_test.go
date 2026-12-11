@@ -144,6 +144,8 @@ func (s *drainScenario) setup() {
 				{Name: "node", Replicas: ptr.To(int32(1)), IsBootstrap: true, HAProxy: &ml.HAProxyGroup{Enabled: false}},
 				{
 					Name: "dynamic", Replicas: ptr.To(int32(2)), IsDynamic: true,
+					// Dynamic groups ignore the cluster-level persistence and default to emptyDir.
+					Persistence: &ml.Persistence{Enabled: s.persistent, Size: "10Gi"},
 					GroupConfig: &ml.GroupConfig{Name: "dynamic", EnableXdqpSsl: ptr.To(true)},
 					Dynamic: &ml.DynamicGroupConfig{
 						TokenDuration: "PT15M", DrainTimeoutSeconds: ptr.To(int32(600)), DrainPollIntervalSeconds: ptr.To(int32(1)),
@@ -160,6 +162,7 @@ func (s *drainScenario) setup() {
 	s.must(s.client.Resources(s.ns).Create(s.ctx, cluster))
 	s.clusterUID = cluster.UID
 	s.waitIdle(2)
+	s.waitPodsReady("node-0", "dynamic-0", "dynamic-1")
 	s.createAppServices("dynamic")
 	// Evaluation is fixture-only: configure cold Task Server settings before pod/container baselines.
 	const configure = `xquery version "1.0-ml";
@@ -283,6 +286,23 @@ func (s *drainScenario) consistently(duration time.Duration, check func()) {
 	}
 }
 
+// waitPodsReady waits for the Pods themselves: the group turns Idle as soon as the bootstrap Management API
+// answers, which can be well before the bootstrap Pod's readiness probe has passed.
+func (s *drainScenario) waitPodsReady(names ...string) {
+	s.eventually("fixture pods ready", func() (bool, error) {
+		for _, name := range names {
+			pod, err := s.kube.CoreV1().Pods(s.ns).Get(s.ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return false, err
+			}
+			if !drainPodReady(*pod) {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+}
+
 func (s *drainScenario) waitIdle(replicas int32) {
 	s.eventually("dynamic group Idle with matching ready replicas", func() (bool, error) {
 		group := &ml.MarklogicGroup{}
@@ -315,19 +335,34 @@ func (s *drainScenario) baseline() drainBaseline {
 	if !drainPodReady(*pod) || !metav1.IsControlledBy(pod, sts) {
 		s.t.Fatal("target is not a ready pod owned by the expected StatefulSet")
 	}
-	members, err := s.manage.ListGroupHosts(s.ctx, "dynamic")
-	s.must(err)
-	for _, member := range members {
-		if member.Name == s.hostname() && member.Online {
-			before.hostID = member.HostID
+	// The group-filtered host list only carries names and IDs, never a status, so online is read per host.
+	// A host that has just joined can briefly lack a status, so wait for both hosts instead of failing once.
+	var members []mlmanage.GroupHost
+	s.eventually("two exact online dynamic hosts", func() (bool, error) {
+		var err error
+		if members, err = s.manage.ListGroupHosts(s.ctx, "dynamic"); err != nil {
+			return false, err
 		}
-		if member.Name == "dynamic-0.dynamic."+s.ns+".svc.cluster.local" && member.Online {
-			before.otherHost = member.HostID
+		before.hostID, before.otherHost = "", ""
+		for _, member := range members {
+			if member.Name != s.hostname() && member.Name != "dynamic-0.dynamic."+s.ns+".svc.cluster.local" {
+				continue
+			}
+			online, err := s.manage.GetHostOnline(s.ctx, member.HostID)
+			if err != nil {
+				return false, err
+			}
+			if !online {
+				continue
+			}
+			if member.Name == s.hostname() {
+				before.hostID = member.HostID
+			} else {
+				before.otherHost = member.HostID
+			}
 		}
-	}
-	if before.hostID == "" || before.otherHost == "" || len(members) != 2 {
-		s.t.Fatal("baseline does not have two exact online dynamic hosts")
-	}
+		return before.hostID != "" && before.otherHost != "" && len(members) == 2, nil
+	})
 	for _, volume := range pod.Spec.Volumes {
 		if volume.PersistentVolumeClaim != nil {
 			claim, err := s.kube.CoreV1().PersistentVolumeClaims(s.ns).Get(s.ctx, volume.PersistentVolumeClaim.ClaimName, metav1.GetOptions{})
