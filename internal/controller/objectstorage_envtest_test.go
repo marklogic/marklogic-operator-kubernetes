@@ -91,7 +91,7 @@ func objectStorageTestCluster(namespace, name string, mutate func(*marklogicv1.M
 		TypeMeta:   metav1.TypeMeta{Kind: "MarklogicCluster", APIVersion: "marklogic.progress.com/v1"},
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec: marklogicv1.MarklogicClusterSpec{
-			Image: "progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6",
+			Image: "progressofficial/marklogic-db:12.1.0-ubi9-rootless-2.3.1",
 			MarkLogicGroups: []*marklogicv1.MarklogicGroups{{
 				Name:        "dnode",
 				IsBootstrap: true,

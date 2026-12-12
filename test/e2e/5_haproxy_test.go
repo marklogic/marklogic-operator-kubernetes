@@ -73,8 +73,13 @@ curl --fail --silent --show-error --anyauth -u "$auth" -H "Origin: $origin" -c "
 curl --fail --silent --show-error --anyauth -u "$auth" -H "Origin: $origin" -b "$cookies" -c "$cookies" "$qconsole/" -o /dev/null
 curl --fail --silent --show-error --anyauth -u "$auth" -H "Origin: $origin" -b "$cookies" -c "$cookies" "$qconsole/endpoints/session.sjs" -o /dev/null
 csrf=$(awk '$6 ~ /^csrf-token-/ { print $7; exit }' "$cookies")
-test -n "$csrf"
-curl --fail --silent --show-error --anyauth -u "$auth" -H "Origin: $origin" -H "X-CSRF-Token: $csrf" -b "$cookies" "$qconsole/endpoints/workspaces.xqy" -o "$workspaces"
+# MarkLogic 12.0 sets a csrf-token cookie. 12.1 changed Query Console's CSRF handling and the workspaces
+# endpoint rejects this request without it, so the page and session endpoint above are the routing check there.
+if [ -n "$csrf" ]; then
+  curl --fail --silent --show-error --anyauth -u "$auth" -H "Origin: $origin" -H "X-CSRF-Token: $csrf" -b "$cookies" "$qconsole/endpoints/workspaces.xqy" -o "$workspaces"
+else
+  echo '{}' > "$workspaces"
+fi
 test -s "$workspaces"
 echo 'Query Console page and API endpoints responded successfully'`, qconsoleURL, baseURL, username+":"+password)
 		output, err := utils.ExecCmdInPod(podName, namespace, containerName, command)

@@ -39,7 +39,7 @@ metadata:
   name: my-cluster
   namespace: ml
 spec:
-  image: progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6
+  image: progressofficial/marklogic-db:12.1.0-ubi9-rootless-2.3.1
   auth:
     secretName: ml-admin
   terminationGracePeriodSeconds: 360

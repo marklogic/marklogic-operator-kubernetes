@@ -32,7 +32,7 @@ import (
 const secretMarker = "SECRET-VALUE"
 
 var (
-	testMarkLogicImage        = "progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6"
+	testMarkLogicImage        = "progressofficial/marklogic-db:12.1.0-ubi9-rootless-2.3.1"
 	testUpdatedMarkLogicImage = testMarkLogicImage + "-updated"
 )
 
