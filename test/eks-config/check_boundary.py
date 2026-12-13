@@ -32,7 +32,10 @@ def pending(expected):
         ns = name.split("/")[-1]
         if ns in FIXED or ns.startswith(PREFIXES):
             leftovers.append(name)
-    for name in read("helm", "list", "--all-namespaces", "--all", "-q").split():
+    # Helm 3 defaults to deployed/failed only. Helm 4 rejects --all.
+    releases = read("helm", "list", "--all-namespaces", "--max", "0", "--deployed",
+                    "--failed", "--pending", "--superseded", "--uninstalled", "--uninstalling", "-q")
+    for name in releases.split():
         if name.startswith(OPERATORS):
             leftovers.append("release/" + name)
     for name in read("kubectl", "get", "clusterroles,clusterrolebindings", "-o", "name").split():

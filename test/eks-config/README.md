@@ -54,7 +54,7 @@ The following tools must be available on the Jenkins agent (`cld-kubernetes`):
 - `aws` CLI v2
 - `eksctl` >= 0.190
 - `kubectl`
-- `helm` v3
+- `helm` v3 or v4 (release listing tested with 3.14.4 and 4.2.3)
 - `python3` 3.6 or later (standard library only, for preflight, cleanup checks and JUnit validation)
 - `docker`
 - `jq`
@@ -241,6 +241,9 @@ build. A build-specific kubeconfig keeps the Kubernetes clients on the same
 context. The read-only `make e2e-verify-eks-clean` check runs before testing
 and after each suite. It checks the EKS context ARN, operator deployments,
 test namespaces, Helm releases, cluster RBAC and MarkLogic custom resources.
+Both preflight and upgrade cleanup explicitly request every release status
+across namespaces, including pending installs, upgrades and rollbacks.
+Jenkins logs the Helm version during preflight. A failed list operation stops the check.
 Empty retained CRDs are allowed. If teardown takes more than five minutes,
 inspect the reported resources before retrying. A read error or dirty cluster
 blocks the next install. An ordinary test failure still fails the build, but
@@ -262,7 +265,8 @@ go test ./test/utils -run '^TestCheckManagerImage$'
 go test -tags upgradee2e ./test -run '^Test(EKSUpgradeImage|CleanupFailsClosed)$'
 ```
 
-The Groovy harness stubs Jenkins steps. These checks do not start a job,
+The Groovy harness stubs Jenkins steps. If Helm is installed, the Python tests
+also validate the list flags with `helm list --help`. These checks do not start a job,
 access AWS or replace live EKS validation.
 
 ### Nightly scheduled run

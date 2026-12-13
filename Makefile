@@ -682,6 +682,7 @@ EKS_TEST_ENV = PATH="$(LOCALBIN):$$PATH" E2E_RUNTIME=eks IMG="$(ECR_OPERATOR_IMA
 
 .PHONY: e2e-preflight-eks
 e2e-preflight-eks: eks-update-kubeconfig ## Require idle workers and a clean cluster before taking ownership.
+	@PATH="$(LOCALBIN):$$PATH" helm version --short
 	PATH="$(LOCALBIN):$$PATH" python3 test/eks-config/check_boundary.py "$(AWS_ACCOUNT_ID)" "$(EKS_REGION)" "$(EKS_CLUSTER_NAME)" "$(EKS_NODEGROUP_NAME)"
 
 .PHONY: e2e-verify-eks-clean

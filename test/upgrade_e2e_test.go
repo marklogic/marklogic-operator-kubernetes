@@ -458,7 +458,7 @@ func (r *upgradeRunner) verifyClusterIsClean() {
 		}
 	}
 
-	releases := strings.Fields(r.runCommand("helm", "list", "-A", "-q"))
+	releases := strings.Fields(r.runCommand("helm", helmListArgs("-q")...))
 	var existing []string
 	for _, release := range releases {
 		if strings.Contains(release, "marklogic-operator") || strings.Contains(release, "mlop-upg") {
@@ -986,9 +986,16 @@ func (r *upgradeRunner) assertNotContains(value, unexpected, description string)
 	}
 }
 
+// Helm 3 hides pending releases by default and Helm 4 rejects --all.
+// Request every state explicitly for both preflight and cleanup.
+func helmListArgs(extra ...string) []string {
+	return append([]string{"list", "-A", "--max", "0", "--deployed", "--failed", "--pending",
+		"--superseded", "--uninstalled", "--uninstalling"}, extra...)
+}
+
 func (r *upgradeRunner) findUpgradeTestReleases() ([]releaseRef, error) {
-	// --all includes pending and failed releases, and --max 0 disables the default 256-release cap.
-	out, err := r.execute(nil, false, "helm", "list", "-A", "--all", "--max", "0", "--filter", "^mlop-upg-(cluster|ns)-", "--no-headers")
+	args := helmListArgs("--filter", "^mlop-upg-(cluster|ns)-", "--no-headers")
+	out, err := r.execute(nil, false, "helm", args...)
 	if err != nil {
 		return nil, fmt.Errorf("helm list: %w: %s", err, strings.TrimSpace(out))
 	}
@@ -1001,7 +1008,7 @@ func (r *upgradeRunner) findUpgradeTestReleases() ([]releaseRef, error) {
 	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
-			continue
+			return nil, fmt.Errorf("helm list returned an incomplete release row")
 		}
 		name, namespace := fields[0], fields[1]
 		if matchesUpgradeReleaseName(name, r.runID) {

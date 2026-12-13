@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Progress Software Corporation and/or its subsidiaries or affiliates. All Rights Reserved.
-"""Offline tests. Never invoke Helm, AWS or kubectl."""
+"""Offline tests. Only the optional Helm flag check invokes a CLI, with --help."""
+import shutil
 import subprocess
 import sys
 import unittest
@@ -9,6 +10,21 @@ import check_boundary as guard
 
 
 class BoundaryTest(unittest.TestCase):
+    def test_helm_list_flags_and_failure(self):
+        with patch.object(guard, "read", side_effect=[
+                "expected", "", subprocess.CalledProcessError(1, "helm")]) as read:
+            with self.assertRaises(subprocess.CalledProcessError):
+                guard.pending("expected")
+            args = read.call_args[0]
+        self.assertEqual(args[:2], ("helm", "list"))
+        self.assertNotIn("--all", args)
+        self.assertTrue({"--all-namespaces", "--deployed", "--failed", "--pending",
+                         "--superseded", "--uninstalled", "--uninstalling", "-q"} <= set(args))
+        self.assertEqual(args[args.index("--max") + 1], "0")
+        if shutil.which("helm"):
+            # Cobra parses the actual flags before displaying help, without contacting Kubernetes.
+            subprocess.check_call(args + ("--help",), stdout=subprocess.DEVNULL, timeout=15)
+
     def test_read_with_python36_subprocess_options(self):
         # Exercise the real subprocess path, limiting keywords to those available on Jenkins.
         check_output = subprocess.check_output

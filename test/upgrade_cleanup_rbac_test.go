@@ -18,7 +18,9 @@ case "$1 $2" in
   "get ns")
     [ -n "$FAKE_NS_FAIL" ] && exit 1
     printf '%b' "$FAKE_NS_LIST" ;;
-  "get clusterrole"|"get clusterrolebinding") printf '%s' "$FAKE_RBAC_OWNER" ;;
+  "get clusterrole"|"get clusterrolebinding")
+    [ "$UPGRADE_CLEANUP_HELPER" = "preflight" ] && exit 1
+    printf '%s' "$FAKE_RBAC_OWNER" ;;
   "get secrets") printf '%s' "$FAKE_HELM_SECRETS" ;;
 esac
 exit 0
@@ -29,6 +31,11 @@ echo "helm $*" >> "$FAKE_LOG"
 case "$1" in
   list)
     [ -n "$FAKE_HELM_FAIL" ] && exit 1
+    # Helm 4 rejects --all. Helm 3 needs explicit states to include pending releases.
+    [[ " $* " != *" --all "* ]] || exit 2
+    for flag in -A --deployed --failed --pending --superseded --uninstalled --uninstalling "--max 0"; do
+      [[ " $* " == *" $flag "* ]] || exit 2
+    done
     printf '%s' "$FAKE_HELM_LIST" ;;
   uninstall)
     [ -n "$FAKE_UNINSTALL_FAIL" ] && exit 1 ;;
@@ -49,6 +56,10 @@ func TestCleanupFakeCLIHelper(t *testing.T) {
 		t.Skip("helper process for TestCleanupFailsClosed")
 	}
 	r := newUpgradeRunner(t)
+	if mode == "preflight" {
+		r.verifyClusterIsClean()
+		return
+	}
 	if mode == "scenario" {
 		r.current = scenarioState{name: "fake", release: "mlop-upg-cluster-x", operatorNamespace: "mlop-upg-cluster-x",
 			namespaces: []string{"ml-upg-base-x", "mlop-upg-cluster-x"}}
@@ -72,6 +83,10 @@ func TestCleanupFailsClosed(t *testing.T) {
 		wantRBACDeletes                     int
 		wantCalls, forbidCalls              []string
 	}{
+		{name: "upgrade preflight clean", mode: "preflight", helmList: "unrelated",
+			wantCalls: []string{"helm list -A", " -q"}, forbidCalls: []string{"kubectl delete", "helm uninstall"}},
+		{name: "upgrade preflight retained release", mode: "preflight", helmList: "mlop-upg-ns-x", wantFail: true,
+			wantCalls: []string{"helm list -A"}, forbidCalls: []string{"kubectl delete", "helm uninstall"}},
 		{name: "ordinary operator install", helmList: "marklogic-operator marklogic-operator-system 1",
 			owner: "marklogic-operator-system/marklogic-operator", forbidCalls: []string{"delete clusterrole"}},
 		{name: "kustomize install without Helm metadata", owner: "/", forbidCalls: []string{"delete clusterrole"}},
@@ -79,6 +94,8 @@ func TestCleanupFailsClosed(t *testing.T) {
 			wantRBACDeletes: rbacDeletes,
 			wantCalls:       []string{"kubectl delete namespace ml-upg-base-x", "helm uninstall", "kubectl delete namespace mlop-upg-cluster-x"}},
 		{name: "helm list fails", helmFails: true, nsList: upgradeNamespace, owner: upgradeOwner, wantFail: true,
+			forbidCalls: []string{"kubectl delete", "helm uninstall"}},
+		{name: "malformed helm list", helmList: "mlop-upg-cluster-x", nsList: upgradeNamespace, wantFail: true,
 			forbidCalls: []string{"kubectl delete", "helm uninstall"}},
 		{name: "namespace list fails", helmList: upgradeRelease, nsFails: true, owner: upgradeOwner, wantFail: true,
 			forbidCalls: []string{"kubectl delete", "helm uninstall"}},
