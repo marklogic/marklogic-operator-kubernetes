@@ -29,9 +29,11 @@ global
   maxconn 1024
 `
 	haProxyData["haproxy.cfg"] += "  stats socket " + haproxyreload.RuntimeDir + "/worker.sock mode 600 level admin expose-fd listeners\n"
+	haProxyData["haproxy.cfg"] += "  server-state-file " + haproxyreload.RuntimeDir + "/" + haproxyreload.ServerStateFile + "\n"
 	baseConfig := `
 defaults
   log global
+  load-server-state-from-file global
   option forwardfor
   timeout client {{ $.ClientTimeout}}s
   timeout connect {{ $.ConnectTimeout}}s

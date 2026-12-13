@@ -86,15 +86,23 @@ listen tcp
   server echo %s
 `, dir, httpAddr, tcpAddr, backend.Addr()))
 	r := Reloader{Dir: dir, Binary: binary}
+	startHAProxy(t, r, data, httpAddr, tcpAddr)
+	return r, data, httpAddr, tcpAddr
+}
+
+// startHAProxy runs r's HAProxy in master-worker mode with data and waits until every
+// address in listening accepts connections.
+func startHAProxy(t *testing.T, r Reloader, data []byte, listening ...string) {
+	t.Helper()
 	if err := r.Initialize(context.Background(), data); err != nil {
 		t.Fatal(err)
 	}
-	logFile, err := os.Create(filepath.Join(dir, "haproxy.log"))
+	logFile, err := os.Create(filepath.Join(r.Dir, "haproxy.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { logFile.Close() })
-	command := exec.Command(binary, r.Args()...)
+	command := exec.Command(r.Binary, r.Args()...)
 	command.Stdout, command.Stderr = logFile, logFile
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
@@ -127,7 +135,7 @@ listen tcp
 		time.Sleep(20 * time.Millisecond)
 	}
 	// A worker is listed while it is still initializing; wait until it serves.
-	for _, addr := range []string{httpAddr, tcpAddr} {
+	for _, addr := range listening {
 		for {
 			conn, err := net.DialTimeout("tcp", addr, time.Second)
 			if err == nil {
@@ -140,7 +148,6 @@ listen tcp
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
-	return r, data, httpAddr, tcpAddr
 }
 
 func TestHAProxyHitlessReloadAndRollback(t *testing.T) {
@@ -270,6 +277,146 @@ func TestHAProxyHitlessReloadAndRollback(t *testing.T) {
 	echo()
 }
 
+// A reloaded worker must start with the server addresses the previous worker resolved;
+// otherwise every request it answers before its first DNS resolution gets 503.
+func TestHAProxyReloadKeepsResolvedServerAddresses(t *testing.T) {
+	binary := testhaproxy.Binary(t)
+	dir := testDir(t)
+	backend := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "from-backend")
+	})}
+	backendListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go backend.Serve(backendListener)
+	t.Cleanup(func() { backend.Close() })
+	dns, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dns.Close()
+	var answering sync.WaitGroup
+	answering.Add(1)
+	stopAnswering := make(chan struct{})
+	go answerDNS(dns, stopAnswering, answering.Done)
+	frontend, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frontendAddr := frontend.Addr().String()
+	frontend.Close()
+	_, backendPort, _ := net.SplitHostPort(backendListener.Addr().String())
+	original := []byte(fmt.Sprintf(`global
+  maxconn 1024
+  stats socket %[1]s/worker.sock mode 600 level admin expose-fd listeners
+  server-state-file %[1]s/%[2]s
+resolvers dns
+  nameserver test %[3]s
+  hold nx 300s
+  hold other 300s
+  hold refused 300s
+  hold timeout 300s
+  hold valid 300s
+defaults
+  mode http
+  load-server-state-from-file global
+  timeout connect 2s
+  timeout client 10s
+  timeout server 10s
+frontend http
+  bind %[4]s
+  default_backend be
+backend be
+  server srv backend.invalid:%[5]s resolvers dns resolve-prefer ipv4 init-addr last,none
+`, dir, ServerStateFile, dns.LocalAddr(), frontendAddr, backendPort))
+	r := Reloader{Dir: dir, Binary: binary}
+	startHAProxy(t, r, original, frontendAddr)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	client := &http.Client{Timeout: 2 * time.Second}
+	defer client.CloseIdleConnections()
+	get := func(when string) {
+		t.Helper()
+		response, err := client.Get("http://" + frontendAddr)
+		if err != nil {
+			t.Fatalf("%s: %v", when, err)
+		}
+		body, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil || response.StatusCode != http.StatusOK || string(body) != "from-backend" {
+			t.Fatalf("%s: status %d body %q, err=%v", when, response.StatusCode, body, err)
+		}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		response, err := client.Get("http://" + frontendAddr)
+		if err == nil {
+			io.Copy(io.Discard, response.Body)
+			response.Body.Close()
+			if response.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the first worker never resolved its server: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// From now on the new worker can learn the address only from the saved server state.
+	close(stopAnswering)
+	answering.Wait()
+	before, err := r.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Apply(ctx, bytes.ReplaceAll(original, []byte("timeout client 10s"), []byte("timeout client 11s"))); err != nil {
+		t.Fatal(err)
+	}
+	after, err := r.Status(ctx)
+	if err != nil || after.WorkerPID == before.WorkerPID {
+		t.Fatalf("configuration change did not start a new worker: before=%+v after=%+v err=%v", before, after, err)
+	}
+	client.CloseIdleConnections()
+	get("after reload")
+}
+
+// answerDNS answers every A query on conn with 127.0.0.1 until stop is closed, then
+// ignores queries so resolutions time out. Other query types get an empty answer.
+func answerDNS(conn net.PacketConn, stop <-chan struct{}, done func()) {
+	defer done()
+	buffer := make([]byte, 4096)
+	for {
+		conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		n, from, err := conn.ReadFrom(buffer)
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		if err != nil || n < 12 {
+			continue
+		}
+		end := 12
+		for end < n && buffer[end] != 0 {
+			end += int(buffer[end]) + 1
+		}
+		end += 5
+		if end > n {
+			continue
+		}
+		answers := byte(0)
+		if buffer[end-4] == 0 && buffer[end-3] == 1 {
+			answers = 1
+		}
+		response := append([]byte{buffer[0], buffer[1], 0x81, 0x80, 0, 1, 0, answers, 0, 0, 0, 0}, buffer[12:end]...)
+		if answers == 1 {
+			response = append(response, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 127, 0, 0, 1)
+		}
+		conn.WriteTo(response, from)
+	}
+}
+
 func TestHAProxyInterruptedApplyRecovery(t *testing.T) {
 	r, original, _, _ := testProxy(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -393,6 +540,14 @@ func TestInterruptedRestorationRetainsPendingReload(t *testing.T) {
 			if rollback {
 				exchanges = append([]exchange{{"reload", "activation failed", false}}, exchanges...)
 			}
+			var withState []exchange
+			for _, step := range exchanges {
+				if step.command == "reload" {
+					withState = append(withState, exchange{"@1 show servers state", "1\n# be_id be_name\n", step.restoring})
+				}
+				withState = append(withState, step)
+			}
+			exchanges = withState
 			done := make(chan error, 1)
 			go func() {
 				for _, step := range exchanges {

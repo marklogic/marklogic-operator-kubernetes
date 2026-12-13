@@ -134,7 +134,7 @@ func TestIdleCandidateReappliesCommittedConfigurationAfterRestart(t *testing.T) 
 	defer listener.Close()
 	commands := make(chan string, 4)
 	go func() {
-		for _, response := range []string{"Success=1\n", "456 worker\n"} {
+		for _, response := range []string{"1\n# be_id be_name\n", "Success=1\n", "456 worker\n"} {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
@@ -151,8 +151,11 @@ func TestIdleCandidateReappliesCommittedConfigurationAfterRestart(t *testing.T) 
 	if err := reconcileIdle(ctx, r, idle); err != nil {
 		t.Fatal(err)
 	}
+	if got := <-commands; got != "@1 show servers state" {
+		t.Fatalf("first master command = %q, want the server state dump", got)
+	}
 	if got := <-commands; got != "reload" {
-		t.Fatalf("first master command = %q, want reload", got)
+		t.Fatalf("second master command = %q, want reload", got)
 	}
 	for _, name := range []string{"active.cfg", "committed.cfg"} {
 		data, err := os.ReadFile(r.path(name))

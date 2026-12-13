@@ -33,6 +33,8 @@ const (
 	// cannot replace the code that runs in the token-bearing sidecar.
 	BinDir     = "/opt/marklogic-haproxy-reloader"
 	Executable = BinDir + "/reloader"
+	// ServerStateFile, in RuntimeDir, carries server addresses and health into the next worker.
+	ServerStateFile = "server-state"
 	// HealthDir is mounted only into the sidecar and holds its liveness heartbeat.
 	HealthDir = "/var/run/marklogic-haproxy-health"
 	Source    = "/usr/local/etc/haproxy/haproxy.cfg"
@@ -236,7 +238,25 @@ func (r Reloader) Worker(ctx context.Context) (int, error) {
 	return pid, err
 }
 
+// saveServerState lets the next worker start with the current worker's resolved server
+// addresses; a worker that starts without them answers 503 until DNS resolves. A failure
+// only removes the file, so a stale address is never restored.
+func (r Reloader) saveServerState(ctx context.Context) {
+	output, err := r.cli(ctx, "@1 show servers state")
+	if err == nil && !strings.HasPrefix(output, "1\n") {
+		err = fmt.Errorf("unexpected output: %.200q", output)
+	}
+	if err == nil {
+		err = r.write(ServerStateFile, []byte(output))
+	}
+	if err != nil {
+		logf("haproxy-reloader: saving server state before reload: %v", err)
+		removeLogged(r.path(ServerStateFile))
+	}
+}
+
 func (r Reloader) reload(ctx context.Context) error {
+	r.saveServerState(ctx)
 	output, err := r.cli(ctx, "reload")
 	if err != nil {
 		return fmt.Errorf("master CLI reload: %w", err)

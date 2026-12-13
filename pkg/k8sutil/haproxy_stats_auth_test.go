@@ -13,6 +13,7 @@ import (
 	"github.com/GehirnInc/crypt"
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/internal/testhaproxy"
+	"github.com/marklogic/marklogic-operator-kubernetes/pkg/haproxyreload"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -166,6 +167,32 @@ func TestGeneratedHAProxyConfigDoesNotForceDrainingConnectionsToStop(t *testing.
 		if cfg := render(cr); strings.Contains(cfg, "hard-stop-after") {
 			t.Fatalf("timeouts %d/%d must not impose an old-worker lifetime:\n%s", tc.client, tc.server, cfg)
 		}
+	}
+}
+
+func TestGeneratedHAProxyServersKeepTheirAddressesAcrossReload(t *testing.T) {
+	cfg := render(newReloadHarness(t).cc.MarklogicCluster.DeepCopy())
+	for _, want := range []string{
+		"  server-state-file " + haproxyreload.RuntimeDir + "/" + haproxyreload.ServerStateFile + "\n",
+		"  load-server-state-from-file global\n",
+	} {
+		if !strings.Contains(cfg, want) {
+			t.Fatalf("configuration must load the saved server state (%q):\n%s", strings.TrimSpace(want), cfg)
+		}
+	}
+	servers := 0
+	for _, line := range strings.Split(cfg, "\n") {
+		if !strings.Contains(line, " resolvers dns ") {
+			continue
+		}
+		servers++
+		// A reloaded worker that starts servers without an address answers 503 until DNS resolves.
+		if !strings.Contains(line, " init-addr last,none") {
+			t.Fatalf("server must start with the address the previous worker resolved: %s", strings.TrimSpace(line))
+		}
+	}
+	if servers == 0 {
+		t.Fatalf("expected backend servers in the generated configuration:\n%s", cfg)
 	}
 }
 

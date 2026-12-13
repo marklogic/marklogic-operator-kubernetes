@@ -343,9 +343,12 @@ backend {{ .BackendName }}
 	return result
 }
 
+// "last" restores the address the previous worker resolved (see haproxyreload.ServerStateFile),
+// so a reloaded worker does not answer 503 while it waits for DNS. libc is not used because
+// it resolves every server synchronously during validation and startup.
 func getBackendServerConfigs(data *HAProxyTemplate) string {
 	backend := `
-  server {{.PodName}}-{{.PortNumber}}-{{.Index}} {{.PodName}}-{{.Index}}.{{.ServiceName}}.{{.NSName}}.svc.{{.ClusterName}}:{{.PortNumber}} resolvers dns init-addr none cookie {{.PodName}}-{{.PortNumber}}-{{.Index}}`
+  server {{.PodName}}-{{.PortNumber}}-{{.Index}} {{.PodName}}-{{.Index}}.{{.ServiceName}}.{{.NSName}}.svc.{{.ClusterName}}:{{.PortNumber}} resolvers dns init-addr last,none cookie {{.PodName}}-{{.PortNumber}}-{{.Index}}`
 	if data.sslEnabledServer {
 		backend += " ssl verify none"
 	}
@@ -371,7 +374,7 @@ func getFrontendForPathbased(data *HAProxyTemplate) string {
 
 func getBackendForTCP(data *HAProxyTemplate) string {
 	backend := `
-server ml-{{.PodName}}-{{.PortNumber}}-{{.Index}} {{.PodName}}-{{.Index}}.{{.ServiceName}}.{{.NSName}}.svc.{{.ClusterName}}:{{.PortNumber}} check resolvers dns init-addr none`
+server ml-{{.PodName}}-{{.PortNumber}}-{{.Index}} {{.PodName}}-{{.Index}}.{{.ServiceName}}.{{.NSName}}.svc.{{.ClusterName}}:{{.PortNumber}} check resolvers dns init-addr last,none`
 	return parseTemplateToString(backend, data)
 }
 
