@@ -5,6 +5,7 @@ def calls = []
 def locked = false
 def failAt = ''
 def failures = 0
+def pythonChecked = false
 def steps = new Binding([
     params: [EKS_MARKLOGIC_IMAGE_TAG:'latest-12', VERIFY_ISTIO_AMBIENT:true],
     env: [BUILD_NUMBER:'42'],
@@ -12,6 +13,8 @@ def steps = new Binding([
     echo: { msg -> },
     pwd: { opts -> '/tmp/agent' },
     lock: { opts, body ->
+        assert pythonChecked
+        pythonChecked = false
         assert opts.resource == 'jenkinsKubeNinjasEksCluster'
         if (failAt == 'queue') { throw new IllegalStateException('queue') }
         locked = true
@@ -31,6 +34,12 @@ def steps = new Binding([
     sh: { arg ->
         if (arg instanceof Map) { return arg.script.startsWith('git') ? 'abc123' : '123456789012' }
         def cmd = arg.toString().trim()
+        if (cmd == 'python3 -B -m unittest discover -s test/eks-config') {
+            assert !locked
+            if (failAt == 'python') { throw new IllegalStateException('python') }
+            pythonChecked = true
+            return
+        }
         if (cmd.contains('go install')) { return }
         assert locked
         def target = (cmd =~ /make (e2e-[a-z-]+)/)[0][1]
@@ -76,10 +85,10 @@ assert calls == ['e2e-preflight-eks','e2e-setup-eks','e2e-verify-eks-clean','e2e
                  'e2e-verify-eks-clean','e2e-test-eks-upgrade-namespace','e2e-verify-eks-clean','e2e-cleanup-eks']
 run('e2e-test-eks-upgrade-cluster')
 assert failures == 1 && calls.contains('e2e-test-eks-upgrade-namespace')
-['queue','e2e-preflight-eks','dirty','e2e-setup-eks','e2e-verify-eks-clean','e2e-cleanup-eks'].each { failure ->
+['python','queue','e2e-preflight-eks','dirty','e2e-setup-eks','e2e-verify-eks-clean','e2e-cleanup-eks'].each { failure ->
     try { run(failure); assert false } catch (IllegalStateException ex) { assert ex.message == failure }
     assert !locked
-    if (failure == 'queue') { assert calls.empty }
+    if (failure in ['python', 'queue']) { assert calls.empty }
     else if (failure == 'e2e-preflight-eks') { assert calls == [failure] }
     else { assert calls.last() == 'e2e-cleanup-eks' }
     if (failure == 'dirty') { assert !calls.contains('e2e-test-eks-upgrade-namespace') }

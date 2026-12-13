@@ -15,7 +15,8 @@ class ReportTest(unittest.TestCase):
             package = root if suite.startswith("upgrade-") else root / (
                 "e2e-helm" if suite.startswith("namespace") else "e2e")
             with self.subTest(suite=suite):
-                self.assertTrue(any(f"func {name}(" in path.read_text() for path in package.glob("*_test.go")))
+                self.assertTrue(any(f"func {name}(" in path.read_text(encoding="utf-8")
+                                    for path in package.glob("*_test.go")))
                 for case in (name, name + "/workload"):
                     report.check(suite, io.StringIO(
                         f'<testsuites><testsuite><testcase name="{case}"/></testsuite></testsuites>'))

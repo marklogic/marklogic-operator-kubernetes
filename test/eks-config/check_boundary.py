@@ -20,7 +20,8 @@ OPERATORS = ("marklogic-operator", "mlop-upg-")
 
 
 def read(*args):
-    return subprocess.check_output(args, text=True, timeout=45).strip()
+    # Jenkins still runs Python 3.6, before the text keyword was added.
+    return subprocess.check_output(args, universal_newlines=True, timeout=45).strip()
 
 
 def pending(expected):

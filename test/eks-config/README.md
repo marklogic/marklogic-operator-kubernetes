@@ -55,6 +55,7 @@ The following tools must be available on the Jenkins agent (`cld-kubernetes`):
 - `eksctl` >= 0.190
 - `kubectl`
 - `helm` v3
+- `python3` 3.6 or later (standard library only, for preflight, cleanup checks and JUnit validation)
 - `docker`
 - `jq`
 - `go` (for building the operator)
@@ -227,7 +228,9 @@ image. It does not load an image from a Minikube profile.
 
 ### Concurrent access and cleanup
 
-Jenkins holds `jenkinsKubeNinjasEksCluster` from preflight through scale-down.
+Jenkins runs the offline Python tests on the agent before acquiring the cluster
+lock or binding AWS credentials. It then holds `jenkinsKubeNinjasEksCluster`
+from preflight through scale-down.
 Before setup, `make e2e-preflight-eks` sets up the local kubeconfig, verifies
 the cluster is clean and requires zero desired and registered workers in
 the target node group. If preflight fails, Jenkins stops without scaling,

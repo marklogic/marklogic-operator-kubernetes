@@ -30,7 +30,7 @@ def check_manager_rbac(output, watched, release_ns):
 def check_examples(path):
     values = None
     count = 0
-    text = (ROOT / path).read_text().replace("\\\n", " ")
+    text = (ROOT / path).read_text(encoding="utf-8").replace("\\\n", " ")
     for match in re.finditer(r"^cat > values.yaml <<EOF\n([\s\S]*?)^EOF$|^helm (?:install|upgrade) marklogic-operator .+$", text, re.M):
         if match[1] is not None:
             values = match[1]
@@ -50,7 +50,7 @@ def check_examples(path):
                             if a.startswith("scope.watchNamespaces=")), release_ns)
         for mode in ([], ["--is-upgrade"]):
             command = ["helm", "template", "marklogic-operator", str(CHART), *mode, *args]
-            output = subprocess.run(command, input=values if "-f" in args else "", text=True,
+            output = subprocess.run(command, input=values if "-f" in args else "", universal_newlines=True,
                                     check=True, stdout=subprocess.PIPE).stdout
             check_manager_rbac(output, watched, release_ns)
             found = re.search(r'name: WATCH_NAMESPACE\s+value: "([^"]+)"', output)

@@ -375,6 +375,8 @@ void runEKSSuite(String suite, String parallelism) {
 }
 
 void runEKSPlan(List suites, String parallelism) {
+    // Exercise the agent's Python runtime before taking the lock or using AWS credentials.
+    sh 'python3 -B -m unittest discover -s test/eks-config'
     ensureGotestsum()
     if (!(params.EKS_MARKLOGIC_IMAGE_TAG ==~ /[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}/)) {
         error 'Set EKS_MARKLOGIC_IMAGE_TAG to an ECR image tag.'

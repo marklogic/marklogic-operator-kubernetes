@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Progress Software Corporation and/or its subsidiaries or affiliates. All Rights Reserved.
 """Offline tests. Never invoke Helm, AWS or kubectl."""
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -8,6 +9,19 @@ import check_boundary as guard
 
 
 class BoundaryTest(unittest.TestCase):
+    def test_read_with_python36_subprocess_options(self):
+        # Exercise the real subprocess path, limiting keywords to those available on Jenkins.
+        check_output = subprocess.check_output
+
+        def compatible_output(args, *, timeout, universal_newlines=False):
+            self.assertEqual(timeout, 45)
+            return check_output(args, timeout=timeout, universal_newlines=universal_newlines)
+
+        with patch.object(guard.subprocess, "check_output", compatible_output):
+            self.assertEqual(guard.read(sys.executable, "-c", "print('  expected  ')"), "expected")
+            with self.assertRaises(subprocess.CalledProcessError):
+                guard.read(sys.executable, "-c", "raise SystemExit(1)")
+
     def test_preflight_requires_idle_workers(self):
         with patch.object(guard, "pending", return_value=[]), patch.object(guard, "read") as read:
             for desired, nodes in [("4", ""), ("None", ""), ("0", "node/worker")]:
