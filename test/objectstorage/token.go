@@ -39,7 +39,7 @@ func tokenClearingAvailable(f *fixture) bool {
 func (s *scenario) tokenClearingScenarios(t *testing.T, f *fixture) bool {
 	return t.Run("OS-T02_session_token_clearing", func(t *testing.T) {
 		if !tokenClearingAvailable(f) {
-			t.Skip("BLOCKED: token clearing requires AWS initial temporary credentials with a nonempty sessionToken and rotated static credentials without a token")
+			testutils.SkipCheckf(t, "BLOCKED: token clearing requires AWS initial temporary credentials with a nonempty sessionToken and rotated static credentials without a token")
 		}
 		// Reads use a distinct identity. The controller itself still has no credential GET/DELETE.
 		verifier := s.createCredentialVerifier(t)

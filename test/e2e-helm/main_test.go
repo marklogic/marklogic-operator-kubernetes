@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	testutils "github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -131,7 +132,7 @@ func printTestSummary() {
 	fmt.Println("╔══════════════════════════════════════════════════════════════╗")
 	fmt.Println("║               E2E-HELM TEST SUITE SUMMARY                   ║")
 	fmt.Println("╠══════════════════════════════════════════════════════════════╣")
-	fmt.Printf("║  Total   : %-50d║\n", total)
+	fmt.Printf("║  Top-level tests: %-42d║\n", total)
 	fmt.Printf("║  Passed  : %-50d║\n", passed)
 	fmt.Printf("║  Skipped : %-50d║\n", skipped)
 	fmt.Printf("║  Failed  : %-50d║\n", len(failed))
@@ -147,6 +148,7 @@ func printTestSummary() {
 		}
 	}
 	fmt.Println("╚══════════════════════════════════════════════════════════════╝")
+	testutils.PrintSkippedChecks()
 	fmt.Println()
 }
 

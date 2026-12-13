@@ -79,6 +79,10 @@ namespace suite and namespace upgrade run keep their 60- and 75-minute
 defaults, and focused runs keep their existing timeouts. Local cluster runs
 default to 60 minutes; to reproduce the Jenkins cluster budget, run
 `make e2e-test-cluster E2E_TEST_TIMEOUT=120m`.
+The `VERIFY_HUGE_PAGES=true` path uses the same timeout. Run it on a dedicated
+Linux host. If it needs to increase the page count, it restarts the selected profile
+and restores the previous
+`vm.nr_hugepages` value on exit, including test failures.
 
 `e2e-setup-minikube` and `e2e-cleanup-minikube` also accept `MINIKUBE_REUSE`
 (default: `false`). With `MINIKUBE_REUSE=true`, setup only starts the profile if
@@ -229,7 +233,7 @@ Use Make targets when possible so the repository defaults for image/tooling vari
 
 ```bash
 # Dynamic host lifecycle (recommended)
-make e2e-test-dynamic-host
+make e2e-test-dynamic-host IMG=my-operator:candidate
 
 # Dynamic host lifecycle against local code changes (build + minikube image load)
 make e2e-test-dynamic-host-local
@@ -247,7 +251,9 @@ make e2e-test-dynamic-drain-local MINIKUBE_PROFILE=dynamic-drain
 make e2e-test-volume-resize
 ```
 
-When testing newly added operator behavior (such as dynamic-host reconciliation), prefer `make e2e-test-dynamic-host-local`. This target now builds and loads a dedicated local tag (`marklogic-operator-kubernetes:e2e-local` by default), which avoids accidentally reusing a stale released image such as `progressofficial/marklogic-operator-kubernetes:1.2.0`.
+The focused dynamic-host target uses the supplied `IMG` for deployment and verification.
+It logs the running manager image ID. The `-local` target rebuilds `LOCAL_E2E_IMG`
+from the current checkout on every run before loading it into Minikube.
 
 ### Dynamic graceful teardown
 
@@ -258,9 +264,10 @@ selected Minikube profile first with `e2e-setup-minikube`; the focused test targ
 does not create it.
 
 The focused selector runs `TestDynamicDrainPVCClusterScoped` and
-`TestDynamicDrainEmptyDirClusterScoped` with `type=dynamic-drain`. Each uses its
-own namespace, one bootstrap host and two dynamic hosts, and restores two ready
-replicas between scenarios. MarkLogic 12+ and a default PVC StorageClass are
+`TestDynamicDrainEmptyDirClusterScoped` with `type=dynamic-drain`. Busy retirement,
+timeout/retry and cancellation each use a separate namespace with one bootstrap host and two dynamic hosts.
+Each group has its own event budget. Missing required events fail the test.
+MarkLogic 12+ and a default PVC StorageClass are
 required. Images identified as pre-12 are skipped, like the existing dynamic-host
 test. The suite explicitly creates `App-Services` in the dynamic group using
 [`POST /manage/v2/servers`](https://docs.marklogic.com/REST/POST/manage/v2/servers)
@@ -269,7 +276,10 @@ content database `Documents`, authentication `basic` and URL rewriter
 `/MarkLogic/rest-api/8000-rewriter.xml`. Other App Server settings keep their
 defaults. Creation accepts HTTP 201 or 202; fixture readiness and evaluation
 checks run before recording baselines. The suite also configures one Task Server
-thread (this setting restarts MarkLogic).
+thread (this setting restarts MarkLogic). Setup requires three consecutive
+matching reads from both the bootstrap and target hosts. A sustained bootstrap
+mismatch allows another save after 30 seconds, with three saves in total.
+Read errors and target propagation delays do not trigger writes.
 
 Port 8000 and `/v1/eval` are used only to configure these disposable fixtures
 and generate application requests/read-only tasks. Teardown observations use
@@ -536,10 +546,16 @@ E2E_OBJECT_STORAGE_FIXTURE=/absolute/private/object-storage.json \
   make e2e-test-object-storage-local MINIKUBE_PROFILE=object-storage-test
 ```
 
-Without the fixture, the credential lifecycle subtest explicitly reports
+For full lifecycle validation, enable `E2E_REQUIRE_OBJECT_STORAGE_FIXTURE=true`
+in Jenkins or the local test environment. Provide the private fixture path on
+the agent. Each selected lifecycle test fails before creating its resources if
+the fixture is missing or cannot cover token clearing. The separate upgrade
+suite still requires its own run.
+
+By default, without the fixture, the credential lifecycle subtest reports
 `SKIP`; this is not live lifecycle evidence. A top-level Go test can pass
-while one of its subtests skips. The suite banner counts top-level tests;
-use verbose subtest output or `go test -json` (for example, set
+while one of its subtests skips. The suite banner counts top-level tests and lists blocked checks separately.
+Use verbose subtest output or `go test -json` (for example, set
 `GO_TEST='go test -json'` on the Make target) to retain each variant's result.
 
 ### Coverage and remaining release evidence

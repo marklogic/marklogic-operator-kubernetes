@@ -33,6 +33,29 @@ func testDir(t *testing.T) string {
 	return dir
 }
 
+func TestInitializeDiscardsPreviousServerState(t *testing.T) {
+	r := Reloader{Dir: testDir(t), Binary: "true"}
+	if err := r.write(ServerStateFile, []byte("stale")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Initialize(context.Background(), []byte("global\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(r.path(ServerStateFile)); !os.IsNotExist(err) {
+		t.Fatalf("expected no state after cold start, got %v", err)
+	}
+	// A non-empty directory simulates a snapshot that cannot be removed.
+	if err := os.Mkdir(r.path(ServerStateFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.path(ServerStateFile), "entry"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Initialize(context.Background(), []byte("global\n")); err == nil {
+		t.Fatal("started despite failure to discard previous state")
+	}
+}
+
 func testProxy(t *testing.T) (Reloader, []byte, string, string) {
 	t.Helper()
 	binary := testhaproxy.Binary(t)

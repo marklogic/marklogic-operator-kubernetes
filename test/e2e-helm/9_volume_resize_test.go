@@ -78,7 +78,7 @@ func TestVolumeResizeNamespaceScoped(t *testing.T) {
 			t.Fatalf("namespace-scoped Helm resize test misconfigured: %v", err)
 		}
 		if err := assertNSStorageClassExpandable(ctx, c.Client()); err != nil {
-			t.Skipf("Skipping namespace-scoped Helm volume resize test: %v", err)
+			utils.SkipCheckf(t, "Skipping namespace-scoped Helm volume resize test: %v", err)
 		}
 		return ctx
 	})

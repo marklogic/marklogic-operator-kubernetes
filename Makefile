@@ -285,30 +285,10 @@ e2e-test-istio:
 
 .PHONY: e2e-test-cluster  ## Run e2e tests against a cluster-scoped operator install (kustomize, ClusterRole/ClusterRoleBinding)
 e2e-test-cluster:
-	@echo "=====Check Huges pages test is enabled or not for e2e test"
+	@echo "=====Running cluster E2E (VERIFY_HUGE_PAGES=$(VERIFY_HUGE_PAGES))"
 ifeq ($(VERIFY_HUGE_PAGES), true)
-	@echo "=====Setting hugepages value to 1280 for hugepages-e2e test"
-	sudo sysctl -w vm.nr_hugepages=1280
-
-	@echo "=====Restart minikube cluster to apply hugepages value"
-	minikube -p $(MINIKUBE_PROFILE) stop
-	minikube -p $(MINIKUBE_PROFILE) start
-	@if minikube -p $(MINIKUBE_PROFILE) status >/dev/null 2>&1; then \
-		echo "=====Loading operator image $(IMG) into minikube profile $(MINIKUBE_PROFILE)====="; \
-		minikube -p $(MINIKUBE_PROFILE) image load $(IMG); \
-	else \
-		echo "=====Minikube profile $(MINIKUBE_PROFILE) not found or not running; skipping image load====="; \
-	fi
-
-	@echo "=====Running e2e test including hugepages test"
-	IMG=$(IMG) $(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 60m ./test/e2e -verifyHugePages -context=$(MINIKUBE_PROFILE)
-
-	@echo "=====Resetting hugepages value to 0"
-	sudo sysctl -w vm.nr_hugepages=0
-
-	@echo "=====Restart minikube cluster"
-	minikube -p $(MINIKUBE_PROFILE) stop
-	minikube -p $(MINIKUBE_PROFILE) start
+	bash test/scripts/with-hugepages.sh '$(MINIKUBE_PROFILE)' '$(IMG)' \
+		$(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(E2E_TEST_TIMEOUT) ./test/e2e -verifyHugePages -context=$(MINIKUBE_PROFILE)
 else
 	@echo "=====Running e2e test without hugepages test"
 	@if minikube -p $(MINIKUBE_PROFILE) status >/dev/null 2>&1; then \
@@ -480,31 +460,17 @@ e2e-test-dynamic-hpa-local: ## Build/load the local candidate and run focused HP
 
 .PHONY: e2e-test-dynamic-host  ## Run ONLY the cluster-scoped dynamic-host lifecycle test
 e2e-test-dynamic-host:
-	@if minikube -p $(MINIKUBE_PROFILE) status >/dev/null 2>&1; then \
-		echo "=====Minikube profile $(MINIKUBE_PROFILE) detected; using local image flow to avoid remote pull failures====="; \
-		$(MAKE) e2e-test-dynamic-host-local MINIKUBE_PROFILE=$(MINIKUBE_PROFILE); \
-	else \
-		echo "=====Running cluster-scoped dynamic-host lifecycle e2e test (controller image: $(IMG))====="; \
-		IMG=$(IMG) $(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 45m ./test/e2e -args --labels=\"type=dynamic-host\" --context=$(MINIKUBE_PROFILE); \
+	@if minikube -p '$(MINIKUBE_PROFILE)' status >/dev/null 2>&1; then \
+		minikube -p '$(MINIKUBE_PROFILE)' image load --overwrite=true '$(IMG)'; \
 	fi
+	IMG='$(IMG)' E2E_DOCKER_IMAGE='$(IMG)' $(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) \
+		-timeout 45m ./test/e2e -run '^TestDynamicHostLifecycleClusterScoped$$' -args --labels=type=dynamic-host --context='$(MINIKUBE_PROFILE)'
 
-.PHONY: e2e-test-dynamic-host-local  ## Build/load local operator image (minikube context) and run ONLY dynamic-host lifecycle test
-e2e-test-dynamic-host-local:
-	@echo "=====Preparing local image for dynamic-host lifecycle e2e test (controller image: $(LOCAL_E2E_IMG))====="
-	@if docker image inspect $(LOCAL_E2E_IMG) >/dev/null 2>&1; then \
-		echo "=====Reusing existing local operator image $(LOCAL_E2E_IMG)====="; \
-	else \
-		echo "=====Local image not found; building $(LOCAL_E2E_IMG)====="; \
-		$(MAKE) docker-build IMG=$(LOCAL_E2E_IMG); \
-	fi
-	@if minikube -p $(MINIKUBE_PROFILE) status >/dev/null 2>&1; then \
-		echo "=====Loading local operator image into minikube profile $(MINIKUBE_PROFILE)====="; \
-		minikube -p $(MINIKUBE_PROFILE) image load $(LOCAL_E2E_IMG); \
-	else \
-		echo "=====Minikube profile $(MINIKUBE_PROFILE) not found or not running; skipping minikube image load====="; \
-	fi
-	@echo "=====Running cluster-scoped dynamic-host lifecycle e2e test against local image====="
-	IMG=$(LOCAL_E2E_IMG) $(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 45m ./test/e2e -args --labels="type=dynamic-host" --context=$(MINIKUBE_PROFILE)
+.PHONY: e2e-test-dynamic-host-local
+e2e-test-dynamic-host-local: ## Rebuild and load the current operator into a running Minikube profile.
+	minikube -p '$(MINIKUBE_PROFILE)' status
+	$(MAKE) docker-build IMG='$(LOCAL_E2E_IMG)'
+	$(MAKE) e2e-test-dynamic-host IMG='$(LOCAL_E2E_IMG)'
 
 .PHONY: e2e-test-volume-resize-local  ## Build/load local operator image (minikube context) and run ONLY volume-resize test; ensures CSI hostpath is default SC
 e2e-test-volume-resize-local:

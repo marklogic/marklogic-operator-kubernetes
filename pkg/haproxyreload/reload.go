@@ -69,6 +69,11 @@ func (r Reloader) Args() []string {
 
 // Initialize is used only on container startup, before HAProxy starts.
 func (r Reloader) Initialize(ctx context.Context, data []byte) error {
+	// The runtime emptyDir survives container restarts. Only a live worker
+	// can provide a current snapshot for a hot reload.
+	if err := os.Remove(r.path(ServerStateFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("discard previous HAProxy server state: %w", err)
+	}
 	if err := r.Validate(ctx, data); err != nil {
 		return err
 	}

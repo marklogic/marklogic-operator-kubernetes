@@ -176,21 +176,51 @@ import module namespace admin="http://marklogic.com/xdmp/admin" at "/MarkLogic/a
 <drain-result host="{xdmp:host-name(xdmp:host())}" host-id="{xdmp:host()}"
 threads="{admin:taskserver-get-threads(admin:get-configuration(), xdmp:group("dynamic"))}"/>`
 	bootstrapEval := "http://" + s.bootstrapAddress() + ":8000/v1/eval"
-	_, err := s.eval(s.ctx, bootstrapEval, configure, nil)
-	s.must(err)
-	// A single save was observed not to stick (PR-236 #6), so re-apply until the setting reads back.
-	s.eventually("fixture Task Server thread configuration applied", func() (bool, error) {
-		result, err := s.eval(s.ctx, bootstrapEval, threads, nil)
+	// Allow propagation before writing again. Never rewrite on a read error
+	// or while only the target is lagging behind the bootstrap host.
+	started := time.Now()
+	save := func(attempt int) {
+		s.t.Logf("Task Server save %d at %s", attempt, time.Since(started).Round(time.Millisecond))
+		_, err := s.eval(s.ctx, bootstrapEval, configure, nil)
+		s.must(err)
+	}
+	save(1)
+	saves, stable := 1, 0
+	var mismatchSince time.Time
+	s.eventually("stable Task Server configuration on bootstrap and target", func() (bool, error) {
+		bootstrap, err := s.eval(s.ctx, bootstrapEval, threads, nil)
 		if err != nil {
+			stable, mismatchSince = 0, time.Time{}
 			return false, err
 		}
-		if result.Threads == "1" {
-			return true, nil
+		s.t.Logf("Task Server at %s: bootstrap threads=%q", time.Since(started).Round(time.Millisecond), bootstrap.Threads)
+		if bootstrap.Threads != "1" {
+			stable = 0
+			if mismatchSince.IsZero() {
+				mismatchSince = time.Now()
+			} else if time.Since(mismatchSince) >= 30*time.Second {
+				if saves >= 3 {
+					s.t.Fatalf("Task Server threads still %q after %d saves", bootstrap.Threads, saves)
+				}
+				saves++
+				save(saves)
+				mismatchSince = time.Time{}
+			}
+			return false, nil
 		}
-		if _, err := s.eval(s.ctx, bootstrapEval, configure, nil); err != nil {
+		mismatchSince = time.Time{}
+		target, err := s.eval(s.ctx, s.targetURL(), threads, nil)
+		if err != nil {
+			stable = 0
 			return false, err
 		}
-		return false, fmt.Errorf("Task Server threads read %q, want 1; configuration re-applied", result.Threads)
+		s.t.Logf("Task Server at %s: target %s threads=%q", time.Since(started).Round(time.Millisecond), target.Host, target.Threads)
+		if target.Host != s.hostname() || target.Threads != "1" {
+			stable = 0
+			return false, fmt.Errorf("expected one Task Server thread on %s", s.hostname())
+		}
+		stable++
+		return stable >= 3, nil
 	})
 	s.waitIdle(2)
 	s.eventually("dynamic App Services and online membership after cold configuration", func() (bool, error) {

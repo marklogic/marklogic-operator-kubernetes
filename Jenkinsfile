@@ -508,6 +508,7 @@ pipeline {
         booleanParam(name: 'VERIFY_ISTIO_AMBIENT', defaultValue: true, description: 'Run Istio ambient mode e2e tests. For Minikube, Istio is installed only when this test path is selected; no dedicated cluster is created.')
         string(name: 'E2E_TOP_LEVEL_PARALLELISM', defaultValue: '', description: 'Max e2e test parallelism (integer 1-4). Defaults to 4 for EKS and 1 for minikube, because minikube profiles already run as parallel shards.', trim: true)
         string(name: 'EKS_MARKLOGIC_IMAGE_TAG', defaultValue: 'latest-12', description: 'MarkLogic image tag to pull from the EKS ECR registry when E2E_RUNTIME=eks. The full ECR URL is constructed at runtime from the AWS account ID resolved via STS.', trim: true)
+        booleanParam(name: 'E2E_REQUIRE_OBJECT_STORAGE_FIXTURE', defaultValue: false, description: 'Fail object-storage lifecycle tests if the agent lacks a private E2E_OBJECT_STORAGE_FIXTURE supporting AWS token clearing. Applies to full suites.')
         booleanParam(name: 'VERIFY_VAC', defaultValue: false, description: 'Run VolumeAttributesClass e2e tests after the EKS suite. Requires E2E_RUNTIME=eks, E2E_INSTALL_MODE=fresh, and an EKS cluster on Kubernetes 1.34+ with the EBS CSI driver; creates billable gp3 volumes.')
     }
 

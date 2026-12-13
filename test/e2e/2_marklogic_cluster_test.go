@@ -155,7 +155,7 @@ func TestMarklogicCluster(t *testing.T) {
 		if err != nil {
 			errStr := err.Error()
 			if strings.Contains(errStr, "cannot be reached") || strings.Contains(errStr, "no such host") || strings.Contains(errStr, "socket is not connected") || strings.Contains(errStr, "i/o timeout") {
-				t.Skipf("Skipping Loki/Grafana-dependent checks due external Helm repository connectivity issue: %v", err)
+				utils.SkipCheckf(t, "Skipping Loki/Grafana-dependent checks due external Helm repository connectivity issue: %v", err)
 			}
 			t.Fatalf("Failed to add helm repo: %v", err)
 		}

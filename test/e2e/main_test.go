@@ -15,6 +15,7 @@ import (
 	"time"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
+	testutils "github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -50,6 +51,10 @@ var (
 		"ml-dynamic-host",
 		"ml-dynamic-drain-pvc",
 		"ml-dynamic-drain-emptydir",
+		"ml-dynamic-drain-retry-pvc",
+		"ml-dynamic-drain-retry-emptydir",
+		"ml-dynamic-drain-cancel-pvc",
+		"ml-dynamic-drain-cancel-emptydir",
 		"ml-dynamic-drain-hpa-pvc",
 		"ml-dynamic-drain-hpa-emptydir",
 		"ml-cluster-test",
@@ -168,7 +173,7 @@ func printTestSummary() {
 	fmt.Println("╔══════════════════════════════════════════════════════════════╗")
 	fmt.Println("║              E2E (CLUSTER-SCOPED) TEST SUITE SUMMARY         ║")
 	fmt.Println("╠══════════════════════════════════════════════════════════════╣")
-	fmt.Printf("║  Total   : %-50d║\n", total)
+	fmt.Printf("║  Top-level tests: %-42d║\n", total)
 	fmt.Printf("║  Passed  : %-50d║\n", passed)
 	fmt.Printf("║  Skipped : %-50d║\n", len(skipped))
 	fmt.Printf("║  Failed  : %-50d║\n", len(failed))
@@ -183,6 +188,7 @@ func printTestSummary() {
 		}
 	}
 	fmt.Println("╚══════════════════════════════════════════════════════════════╝")
+	testutils.PrintSkippedChecks()
 	fmt.Println()
 }
 

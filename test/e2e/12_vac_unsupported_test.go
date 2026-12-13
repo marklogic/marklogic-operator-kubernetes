@@ -71,7 +71,7 @@ func TestVolumeAttributesClassUnsupportedEnvironment(t *testing.T) {
 			t.Fatalf("VAC API discovery failed: %v", err)
 		}
 		if served {
-			t.Skip("VolumeAttributesClass API is served; the unsupported-environment case needs a cluster without it")
+			utils.SkipCheckf(t, "VolumeAttributesClass API is served; the unsupported-environment case needs a cluster without it")
 		}
 		if err := ensureFreshNamespace(ctx, c, vacUnsupportedNamespace); err != nil {
 			t.Fatalf("Failed to reset namespace %s: %v", vacUnsupportedNamespace, err)

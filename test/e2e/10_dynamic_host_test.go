@@ -72,6 +72,9 @@ func TestDynamicHostLifecycleClusterScoped(t *testing.T) {
 
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
+		if err := verifyDynamicHostOperator(ctx, t, client); err != nil {
+			t.Fatal(err)
+		}
 		if err := createDynamicHostNamespaceAndCluster(ctx, client); err != nil {
 			t.Fatalf("Setup failed: %v", err)
 		}
@@ -246,6 +249,38 @@ func TestDynamicHostLifecycleClusterScoped(t *testing.T) {
 	})
 
 	testEnv.Test(t, feature.Feature())
+}
+
+func verifyDynamicHostOperator(ctx context.Context, t *testing.T, client klient.Client) error {
+	t.Helper()
+	pods := &corev1.PodList{}
+	if err := client.Resources(operatorNamespace).List(ctx, pods); err != nil {
+		return err
+	}
+	found := false
+	for _, pod := range pods.Items {
+		if pod.DeletionTimestamp != nil || pod.Labels["control-plane"] != "controller-manager" {
+			continue
+		}
+		for _, container := range pod.Spec.Containers {
+			if container.Name != "manager" {
+				continue
+			}
+			if container.Image != dockerImage {
+				return fmt.Errorf("operator %s runs %q, requested %q", pod.Name, container.Image, dockerImage)
+			}
+			for _, status := range pod.Status.ContainerStatuses {
+				if status.Name == container.Name && status.Ready && status.ImageID != "" {
+					t.Logf("operator %s image=%s imageID=%s", pod.Name, container.Image, status.ImageID)
+					found = true
+				}
+			}
+		}
+	}
+	if !found {
+		return fmt.Errorf("no ready operator with image ID in %s", operatorNamespace)
+	}
+	return nil
 }
 
 func createDynamicHostNamespaceAndCluster(ctx context.Context, client klient.Client) error {
