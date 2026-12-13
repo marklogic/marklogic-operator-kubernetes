@@ -29,6 +29,7 @@ import (
 	"time"
 
 	. "github.com/onsi/ginkgo/v2" //nolint:golint,revive
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/e2e-framework/klient"
@@ -44,6 +45,27 @@ const (
 	certmanagerVersion = "v1.5.3"
 	certmanagerURLTmpl = "https://github.com/jetstack/cert-manager/releases/download/%s/cert-manager.yaml"
 )
+
+// CheckEKSOperatorImage verifies the deployed manager for both Kustomize and Helm installs.
+func CheckEKSOperatorImage(ctx context.Context, client klient.Client, namespace, expected string) error {
+	deployment := &appsv1.Deployment{}
+	if err := client.Resources().Get(ctx, "marklogic-operator-controller-manager", namespace, deployment); err != nil {
+		return err
+	}
+	return checkManagerImage(deployment.Spec.Template.Spec.Containers, expected)
+}
+
+func checkManagerImage(containers []corev1.Container, expected string) error {
+	for _, c := range containers {
+		if c.Name == "manager" {
+			if expected == "" || c.Image != expected || c.ImagePullPolicy == corev1.PullNever {
+				return fmt.Errorf("expected pullable EKS manager image %q, got %q with policy %q", expected, c.Image, c.ImagePullPolicy)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("EKS deployment has no manager container")
+}
 
 func OperatorPodNotifications(ctx context.Context) (<-chan *corev1.Pod, func(interface{})) {
 	notifications := make(chan *corev1.Pod, 1)

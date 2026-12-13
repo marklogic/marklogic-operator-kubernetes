@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Progress Software Corporation and/or its subsidiaries or affiliates. All Rights Reserved.
+"""Read-only checks between operator installations on the dedicated Jenkins EKS cluster."""
+
+import re
+import subprocess
+import sys
+import time
+
+CRDS = ("marklogicclusters.marklogic.progress.com", "marklogicgroups.marklogic.progress.com")
+# The cluster suite deletes stale namespaces. Refuse to inherit them from another run.
+FIXED = set("""
+marklogic-operator-system ednode tls-self-signed marklogic-tlsnamed marklogic-tlsednode
+haproxy-pathbased haproxy-test istio-ambient-test istio-resilience-test istio-multinode-test
+non-istio-test loki grafana
+""".split())
+PREFIXES = ("ml-ns-", "mlop-upg-", "ml-upg-", "ml-dynamic-", "ml-resize-", "ml-vac",
+            "ml-object-storage", "ml-cluster-test", "log-test")
+OPERATORS = ("marklogic-operator", "mlop-upg-")
+
+
+def read(*args):
+    return subprocess.check_output(args, text=True, timeout=45).strip()
+
+
+def pending(expected):
+    if read("kubectl", "config", "current-context") != expected:
+        raise RuntimeError("Refusing to run on an unexpected Kubernetes context")
+    leftovers = []
+    for name in read("kubectl", "get", "namespaces", "-o", "name").split():
+        ns = name.split("/")[-1]
+        if ns in FIXED or ns.startswith(PREFIXES):
+            leftovers.append(name)
+    for name in read("helm", "list", "--all-namespaces", "--all", "-q").split():
+        if name.startswith(OPERATORS):
+            leftovers.append("release/" + name)
+    for name in read("kubectl", "get", "clusterroles,clusterrolebindings", "-o", "name").split():
+        if name.split("/")[-1].startswith(OPERATORS):
+            leftovers.append(name)
+    deployments = read("kubectl", "get", "deployments", "-A", "-o",
+                       "jsonpath={.items[*].metadata.name}").split()
+    if "marklogic-operator-controller-manager" in deployments:
+        leftovers.append("operator deployment")
+    # Helm deliberately keeps these definitions. Empty CRDs may be adopted by the next release.
+    for crd in CRDS:
+        state = read("kubectl", "get", "crd", crd, "--ignore-not-found", "-o",
+                     "jsonpath={.metadata.name}{.metadata.deletionTimestamp}")
+        if state and (state != crd or read("kubectl", "get", crd, "-A", "-o", "name")):
+            leftovers.append(crd)
+    return leftovers
+
+
+def require_idle(region, cluster, nodegroup):
+    desired = read("aws", "eks", "describe-nodegroup", "--region", region,
+                   "--cluster-name", cluster, "--nodegroup-name", nodegroup,
+                   "--query", "nodegroup.scalingConfig.desiredSize", "--output", "text")
+    if desired != "0" or read("kubectl", "get", "nodes", "-l",
+                              f"eks.amazonaws.com/nodegroup={nodegroup}", "-o", "name"):
+        raise RuntimeError(f"Expected an idle EKS node group before setup: {nodegroup}")
+
+
+def check(account, region, cluster, nodegroup=None):
+    if not re.fullmatch(r"[0-9]{12}", account):
+        raise ValueError("Missing or invalid EKS account")
+    expected = f"arn:aws:eks:{region}:{account}:cluster/{cluster}"
+    deadline = time.monotonic() + 300
+    while True:
+        items = pending(expected)
+        if not items:
+            if nodegroup is not None:
+                require_idle(region, cluster, nodegroup)
+            print("EKS operator boundary clean")
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Operator resources still present: {items}")
+        print(f"Waiting for operator teardown: {items}", flush=True)
+        time.sleep(10)
+
+
+if __name__ == "__main__":
+    check(*sys.argv[1:])

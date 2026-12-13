@@ -112,7 +112,8 @@ EKS_WAIT_FOR_SCALE_DOWN ?= true
 EKS_REGION ?= us-west-1
 AWS_ACCOUNT_ID ?= $(shell aws sts get-caller-identity --query Account --output text 2>/dev/null)
 ECR_REGISTRY ?= $(AWS_ACCOUNT_ID).dkr.ecr.$(EKS_REGION).amazonaws.com
-ECR_OPERATOR_IMAGE ?= $(ECR_REGISTRY)/$(EKS_CLUSTER_NAME)/marklogic-kubernetes-operator:$(VERSION)
+EKS_OPERATOR_TAG ?= $(VERSION)
+ECR_OPERATOR_IMAGE ?= $(ECR_REGISTRY)/$(EKS_CLUSTER_NAME)/marklogic-kubernetes-operator:$(EKS_OPERATOR_TAG)
 E2E_TEST_PARALLELISM ?= 4
 GO_TEST ?= go test
 
@@ -625,11 +626,12 @@ eks-scale-down: ## Scale EKS worker nodes to 0.
 	  --region $(EKS_REGION)
 
 ifeq ($(EKS_WAIT_FOR_SCALE_DOWN), true)
-	@echo "=====Waiting for all worker nodes to deregister====="
-	@until [ "$$(kubectl get nodes --no-headers 2>/dev/null | wc -l | tr -d ' ')" = "0" ]; do \
-	  echo "Waiting for nodes to terminate..."; sleep 15; \
-	done
-	@echo "=====All worker nodes terminated====="
+	@echo "=====Waiting for $(EKS_NODEGROUP_NAME) worker nodes to deregister====="
+	@for attempt in $$(seq 1 80); do \
+	  nodes=$$(kubectl --request-timeout=15s get nodes -l eks.amazonaws.com/nodegroup=$(EKS_NODEGROUP_NAME) -o name) || exit 1; \
+	  if [ -z "$$nodes" ]; then echo "Worker nodes deregistered"; exit 0; fi; \
+	  sleep 15; \
+	done; echo "Timed out waiting for worker nodes to deregister" >&2; exit 1
 else
 	@echo "=====Skipping wait for worker node deregistration (EKS_WAIT_FOR_SCALE_DOWN=$(EKS_WAIT_FOR_SCALE_DOWN))====="
 endif
@@ -665,7 +667,7 @@ eks-update-kubeconfig: | $(LOCALBIN) ## Configure kubectl for the EKS cluster.
 .PHONY: e2e-setup-eks
 e2e-setup-eks: kustomize controller-gen build ecr-login eks-update-kubeconfig eks-scale-up ## Setup EKS cluster for e2e tests.
 	@echo "=====Building operator image for EKS====="
-	$(CONTAINER_TOOL) buildx build --platform="linux/amd64" -t $(ECR_OPERATOR_IMAGE) .
+	$(CONTAINER_TOOL) buildx build --platform="linux/amd64" --load -t $(ECR_OPERATOR_IMAGE) .
 	@echo "=====Pushing operator image to ECR====="
 	$(CONTAINER_TOOL) push $(ECR_OPERATOR_IMAGE)
 	@echo "=====Waiting for AWS Load Balancer Controller webhook to be ready====="
@@ -676,11 +678,32 @@ e2e-setup-eks: kustomize controller-gen build ecr-login eks-update-kubeconfig ek
 # Run the standard e2e tests against the EKS cluster.
 # IMG is set to ECR_OPERATOR_IMAGE so that the test framework's internal 'make deploy'
 # deploys the correct image from ECR.
-.PHONY: e2e-test-eks
-e2e-test-eks: ## Run e2e tests on EKS.
-	@echo "=====Running e2e tests on EKS====="
-	PATH=$(LOCALBIN):$$PATH IMG=$(ECR_OPERATOR_IMAGE) E2E_DOCKER_IMAGE=$(ECR_OPERATOR_IMAGE) \
-	  $(GO_TEST) -v -count=1 -parallel $(E2E_TEST_PARALLELISM) -timeout 60m ./test/e2e
+EKS_TEST_ENV = PATH="$(LOCALBIN):$$PATH" E2E_RUNTIME=eks IMG="$(ECR_OPERATOR_IMAGE)" E2E_DOCKER_IMAGE="$(ECR_OPERATOR_IMAGE)" E2E_MARKLOGIC_IMAGE_VERSION="$(E2E_MARKLOGIC_IMAGE_VERSION)"
+
+.PHONY: e2e-preflight-eks
+e2e-preflight-eks: eks-update-kubeconfig ## Require idle workers and a clean cluster before taking ownership.
+	PATH="$(LOCALBIN):$$PATH" python3 test/eks-config/check_boundary.py "$(AWS_ACCOUNT_ID)" "$(EKS_REGION)" "$(EKS_CLUSTER_NAME)" "$(EKS_NODEGROUP_NAME)"
+
+.PHONY: e2e-verify-eks-clean
+e2e-verify-eks-clean: ## Check the dedicated EKS context and wait for the previous suite to release resources.
+	PATH="$(LOCALBIN):$$PATH" python3 test/eks-config/check_boundary.py "$(AWS_ACCOUNT_ID)" "$(EKS_REGION)" "$(EKS_CLUSTER_NAME)"
+
+.PHONY: e2e-test-eks e2e-test-eks-namespace
+e2e-test-eks: ## Run the cluster-scoped suite on EKS.
+	$(EKS_TEST_ENV) $(GO_TEST) -v -count=1 -parallel $(E2E_TEST_PARALLELISM) -timeout $(E2E_TEST_TIMEOUT) ./test/e2e
+
+e2e-test-eks-namespace: ## Install the local Helm chart using the ECR candidate.
+	$(EKS_TEST_ENV) $(GO_TEST) -v -count=1 -parallel $(E2E_TEST_PARALLELISM) -timeout $(E2E_HELM_TEST_TIMEOUT) ./test/e2e-helm
+
+# Reuse the upgrade runner directly. Never load a Minikube image or use its local fallback.
+.PHONY: e2e-test-eks-upgrade-cluster e2e-test-eks-upgrade-namespace
+e2e-test-eks-upgrade-cluster: EKS_UPGRADE_CASE = TestUpgradeClusterScope
+e2e-test-eks-upgrade-cluster: EKS_UPGRADE_TIMEOUT = $(E2E_UPGRADE_CLUSTER_TEST_TIMEOUT)
+e2e-test-eks-upgrade-namespace: EKS_UPGRADE_CASE = TestUpgradeNamespaceScope
+e2e-test-eks-upgrade-namespace: EKS_UPGRADE_TIMEOUT = $(E2E_UPGRADE_HELM_NAMESPACE_TEST_TIMEOUT)
+e2e-test-eks-upgrade-cluster e2e-test-eks-upgrade-namespace:
+	$(EKS_TEST_ENV) E2E_UPGRADE_SOURCE_VERSION="$(E2E_UPGRADE_SOURCE_VERSION)" E2E_UPGRADE_TARGET_IMAGE="$(ECR_OPERATOR_IMAGE)" \
+	  $(GO_TEST) -tags upgradee2e -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(EKS_UPGRADE_TIMEOUT) ./test -run '^$(EKS_UPGRADE_CASE)$$'
 
 E2E_VAC_STORAGE_CLASS ?= ml-e2e-vac-gp3
 E2E_VAC_STANDARD_CLASS ?= ml-e2e-vac-standard
@@ -688,15 +711,20 @@ E2E_VAC_PERFORMANCE_CLASS ?= ml-e2e-vac-performance
 E2E_VAC_TEST_TIMEOUT ?= 90m
 
 # Run the opt-in VolumeAttributesClass e2e suite on EKS (Kubernetes 1.34+ with the EBS CSI driver).
-.PHONY: e2e-test-eks-vac
-e2e-test-eks-vac: ## Run VolumeAttributesClass e2e tests on EKS.
+.PHONY: e2e-test-eks-vac e2e-test-eks-namespace-vac
+e2e-test-eks-vac: EKS_VAC_PACKAGE = ./test/e2e
+e2e-test-eks-vac: EKS_VAC_CASE = TestVolumeAttributesClassClusterScoped
+e2e-test-eks-namespace-vac: EKS_VAC_PACKAGE = ./test/e2e-helm
+e2e-test-eks-namespace-vac: EKS_VAC_CASE = TestVolumeAttributesClassNamespaceScoped
+e2e-test-eks-vac e2e-test-eks-namespace-vac: ## Run the matching VAC suite on EKS.
 	@echo "=====Applying VAC e2e storage profiles====="
 	$(LOCALBIN)/kubectl apply -f test/eks-config/vac-profiles.yaml
 	@echo "=====Running VAC e2e tests on EKS====="
-	PATH=$(LOCALBIN):$$PATH IMG=$(ECR_OPERATOR_IMAGE) E2E_DOCKER_IMAGE=$(ECR_OPERATOR_IMAGE) AWS_REGION=$(EKS_REGION) \
+	$(EKS_TEST_ENV) AWS_REGION=$(EKS_REGION) \
 	  E2E_VAC_ENABLED=true E2E_VAC_STORAGE_CLASS=$(E2E_VAC_STORAGE_CLASS) \
 	  E2E_VAC_STANDARD_CLASS=$(E2E_VAC_STANDARD_CLASS) E2E_VAC_PERFORMANCE_CLASS=$(E2E_VAC_PERFORMANCE_CLASS) \
-	  $(GO_TEST) -v -count=1 -timeout $(E2E_VAC_TEST_TIMEOUT) ./test/e2e -run '^TestVolumeAttributesClassClusterScoped$$'
+	  $(GO_TEST) -v -count=1 -timeout $(E2E_VAC_TEST_TIMEOUT) $(EKS_VAC_PACKAGE) -run '^$(EKS_VAC_CASE)$$'
+
 # Scale EKS worker nodes back to 0 after a test run.
 # Note: Kubernetes resources (operator, test namespaces) are removed by the
 # test framework's teardown during the test run itself. This target only scales
@@ -709,7 +737,7 @@ e2e-cleanup-eks: eks-scale-down ## Scale EKS worker nodes to 0 after e2e tests.
 .PHONY: e2e-setup-eks-istio
 e2e-setup-eks-istio: kustomize controller-gen build istioctl ecr-login eks-update-kubeconfig eks-scale-up ## Setup EKS cluster with Istio ambient mode.
 	@echo "=====Building operator image for EKS====="
-	$(CONTAINER_TOOL) buildx build --platform="linux/amd64" -t $(ECR_OPERATOR_IMAGE) .
+	$(CONTAINER_TOOL) buildx build --platform="linux/amd64" --load -t $(ECR_OPERATOR_IMAGE) .
 	@echo "=====Pushing operator image to ECR====="
 	$(CONTAINER_TOOL) push $(ECR_OPERATOR_IMAGE)
 	@echo "=====Waiting for AWS Load Balancer Controller webhook to be ready====="
@@ -726,7 +754,7 @@ e2e-setup-eks-istio: kustomize controller-gen build istioctl ecr-login eks-updat
 .PHONY: e2e-test-eks-istio
 e2e-test-eks-istio: ## Run Istio ambient mode e2e tests on EKS.
 	@echo "=====Running Istio ambient mode e2e tests on EKS====="
-	PATH=$(LOCALBIN):$$PATH IMG=$(ECR_OPERATOR_IMAGE) E2E_DOCKER_IMAGE=$(ECR_OPERATOR_IMAGE) E2E_ISTIO_AMBIENT=true \
+	$(EKS_TEST_ENV) E2E_ISTIO_AMBIENT=true \
 	  $(GO_TEST) -v -count=1 -parallel $(E2E_TEST_PARALLELISM) -timeout 60m ./test/e2e -run "Test(Istio|NonIstio)"
 
 GOLANGCI_LINT = $(shell pwd)/bin/golangci-lint

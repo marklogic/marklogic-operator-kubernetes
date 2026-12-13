@@ -10,6 +10,9 @@ Kubernetes Operator on AWS EKS.
 |---|---|
 | `cluster-config.yaml` | eksctl ClusterConfig — declarative cluster definition |
 | `setup-eks.sh` | Idempotent one-time bootstrap script |
+| `check_boundary.py` | Read-only checks between installations |
+| `check_report.py` | Verify the selected suite ran |
+| `plan_test.groovy`, `test_boundary.py`, `test_report.py` | Offline regression tests |
 
 ---
 
@@ -25,8 +28,8 @@ Kubernetes Operator on AWS EKS.
 | **Node OS** | Amazon Linux 2023 (AL2023) |
 | **Min nodes** | 0 (scaled down when idle) |
 | **Max nodes** | 6 |
-| **Desired (active)** | 3 |
-| **Kubernetes version** | 1.35 |
+| **Workers** | 3 at initial creation, 4 by default in Jenkins |
+| **Bootstrap template version** | 1.35 (check the live version before release validation) |
 
 ---
 
@@ -127,7 +130,7 @@ aws eks update-nodegroup-config \
   --region us-west-1
 ```
 
-The Jenkins pipeline (`EKS-Setup` stage) runs `make eks-scale-up` automatically
+The Jenkins pipeline (`EKS setup` stage) runs `make eks-scale-up` automatically
 and waits for nodes to reach `Ready` state before proceeding with tests.
 
 ---
@@ -172,52 +175,97 @@ tags to ECR.
    Jenkins.
 2. Click **Build with Parameters**.
 3. Set **`E2E_RUNTIME=eks`** — Minikube shards are skipped and EKS stages run.
-4. Set **`E2E_SCOPE=cluster`** (required for EKS mode).
-5. Optionally set **`VERIFY_ISTIO_AMBIENT=true`** to also run Istio ambient-mode tests.
+4. Select `E2E_INSTALL_MODE` and `E2E_SCOPE` from the table below.
+5. Choose `EKS_MARKLOGIC_IMAGE_TAG` (default `latest-12`). The cluster version
+   comes from EKS. The Minikube version selector does not select an EKS version.
+6. Keep `PUBLISH_IMAGE=false` for validation. Setup still pushes the operator
+   candidate to the test ECR registry with tag `ci-<git-revision>-<build-number>`.
+   Check the actual image IDs and server version in the run evidence.
+
+Operator 1.4.0 supports Kubernetes 1.36 or later. The provisioning example
+still specifies 1.35. Check the actual control plane version printed during
+setup before counting a run towards the release matrix. These jobs do not
+upgrade the EKS control plane.
+
+Use the dedicated test cluster only. Setup scales workers up, tests create
+workloads and volumes, and cleanup scales the worker group to zero. The cluster
+suite can delete MarkLogic CRDs and test namespaces. Do not use a shared
+application cluster. Confirm the AWS account, worker capacity, default dynamic
+storage provisioning, ECR access and cost authorization before running.
+
+| Install mode | Scope | Suites in execution order | JUnit suffixes |
+|---|---|---|---|
+| fresh | cluster | Kustomize cluster | cluster |
+| fresh | namespace-only | Helm namespace | namespace |
+| fresh | both | Kustomize cluster, Helm namespace | cluster, namespace |
+| upgrade | cluster | Helm upgrade to cluster scope | upgrade-cluster |
+| upgrade | namespace-only | Helm upgrade to namespace scope | upgrade-namespace |
+| upgrade | both | Cluster upgrade, namespace upgrade | upgrade-cluster, upgrade-namespace |
+
+Each suffix produces `test/test_results/e2e-eks-<suffix>.xml`. After a successful
+test command Jenkins requires a passing scope-specific test in that report.
+Empty, unrelated or skipped-only results fail the stage. The default
+upgrade source is the published 1.3.1 Helm chart. Each upgrade starts from a
+separate baseline, validates the existing persistent workload and runs the
+matching E2E suite against the upgraded operator. The source chart and its
+operator image must be reachable. The namespace selection describes the target
+scope. The upgrade runner checks the registry manifest and the deployed target
+image. It does not load an image from a Minikube profile.
+
+- `VERIFY_ISTIO_AMBIENT=true` adds the Istio suite only for fresh cluster
+  or fresh both, after the cluster tests. Its suffix is `istio`. Other
+  combinations log the skip.
+- `VERIFY_VAC=true` requires fresh mode, the EBS CSI driver and the VAC
+  API. It creates billable gp3 volumes. With both scopes, the order is
+  cluster, optional Istio, cluster VAC, namespace, namespace VAC. The extra
+  suffixes are `vac` and `namespace-vac`. The test storage profiles remain
+  available on the dedicated cluster between runs.
+- Focused selectors such as `dynamic-drain` remain Minikube-only.
+  The full cluster suite includes dynamic drain and HPA scenarios.
+- `E2E_TOP_LEVEL_PARALLELISM` defaults to 4 on EKS. It controls tests
+  inside a suite. The two installations always run sequentially.
+
+### Concurrent access and cleanup
+
+Jenkins holds `jenkinsKubeNinjasEksCluster` from preflight through scale-down.
+Before setup, `make e2e-preflight-eks` sets up the local kubeconfig, verifies
+the cluster is clean and requires zero desired and registered workers in
+the target node group. If preflight fails, Jenkins stops without scaling,
+pushing images or installing Istio. Check for another user or an unfinished
+run before retrying.
+A build interrupted while waiting for the lock cannot scale down the active
+build. A build-specific kubeconfig keeps the Kubernetes clients on the same
+context. The read-only `make e2e-verify-eks-clean` check runs before testing
+and after each suite. It checks the EKS context ARN, operator deployments,
+test namespaces, Helm releases, cluster RBAC and MarkLogic custom resources.
+Empty retained CRDs are allowed. If teardown takes more than five minutes,
+inspect the reported resources before retrying. A read error or dirty cluster
+blocks the next install. An ordinary test failure still fails the build, but
+subsequent suites may run once cleanup is confirmed.
+
+Jenkins allows 120 minutes for cluster tests, 60 for namespace or Istio,
+90 per VAC suite, and 150/90 for cluster/namespace upgrades. The overall
+budget includes setup and checks. Scale-down has its own 30-minute timeout.
+Inspect EKS nodes and remaining volumes if cleanup fails.
+
+### Offline checks
+
+From the repository root with Python 3 and Groovy 3 on a compatible JDK:
+
+```bash
+python3 -B -m unittest discover -s test/eks-config -p 'test_*.py'
+groovy test/eks-config/plan_test.groovy
+go test ./test/utils -run '^TestCheckManagerImage$'
+go test -tags upgradee2e ./test -run '^Test(EKSUpgradeImage|CleanupFailsClosed)$'
+```
+
+The Groovy harness stubs Jenkins steps. These checks do not start a job,
+access AWS or replace live EKS validation.
 
 ### Nightly scheduled run
 
-The pipeline runs automatically at **05:30 UTC** daily with:
-
-```
-E2E_RUNTIME=eks
-E2E_SCOPE=cluster
-VERIFY_ISTIO_AMBIENT=true
-E2E_MARKLOGIC_IMAGE_VERSION=${AWS_ACCOUNT_ID}.dkr.ecr.us-west-1.amazonaws.com/jenkins-kube-ninjas/marklogic-server-ubi-rootless:latest-12
-```
-
-### Concurrent access control
-
-All EKS stages in the pipeline are wrapped with:
-
-```groovy
-stage('EKS Tests') {
-    options {
-        lock(resource: 'jenkinsKubeNinjasEksCluster', inversePrecedence: true)
-        timeout(time: 3, unit: 'HOURS')
-    }
-    stages { /* EKS stages */ }
-    post {
-        always { catchError(...) { runEKSCleanup() } }
-    }
-}
-```
-
-This ensures only one build holds the shared cluster at a time. A queued build
-is aborted after 3 hours rather than waiting indefinitely.
-
----
-
-## Pipeline Stage Overview
-
-| Stage | Description |
-|---|---|
-| **EKS-Setup** | Scales up nodes, ECR-logins, builds and pushes operator image, deploys operator |
-| **Run-EKS-e2e-Tests** | Runs `make e2e-test-eks` — full suite against EKS |
-| **EKS-Cleanup** | Scales worker nodes to 0 (test framework removes k8s resources during teardown; `catchError`) |
-| **EKS-Istio-Setup** | Installs Istio ambient mode on the existing cluster |
-| **Run-EKS-Istio-e2e-Tests** | Runs `make e2e-test-eks-istio` |
-| **EKS-Istio-Cleanup** | Scales worker nodes to 0, terminating all workloads including Istio (`catchError`) |
+The develop branch keeps its 05:30 UTC EKS schedule with fresh cluster scope,
+`EKS_MARKLOGIC_IMAGE_TAG=latest-12`, Istio enabled and VAC disabled.
 
 ---
 
@@ -229,7 +277,7 @@ If the cluster needs to be recreated in a different account:
    via environment variables.
 2. Update the `KUBE_NINJAS_OPS_AWS_JENKINS` Jenkins credential.
 3. Re-run `setup-eks.sh`.
-4. Update the nightly cron's `E2E_MARKLOGIC_IMAGE_VERSION` to the new ECR URI.
+4. Verify the ECR repository and region used by `withEksCredentials` in the Jenkinsfile.
 
 ---
 

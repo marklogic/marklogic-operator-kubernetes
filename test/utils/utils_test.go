@@ -78,3 +78,23 @@ func TestOperatorPodNotificationsConcurrentCancellation(t *testing.T) {
 		t.Fatal("callbacks must complete when cancellation races with Pod events")
 	}
 }
+
+func TestCheckManagerImage(t *testing.T) {
+	const image = "test.invalid/operator:ci-candidate"
+	for _, tc := range []struct {
+		name, image string
+		policy      corev1.PullPolicy
+		wantOK      bool
+	}{
+		{"manager", image, corev1.PullIfNotPresent, true},
+		{"manager", image, corev1.PullAlways, true},
+		{"manager", image, corev1.PullNever, false},
+		{"manager", "test.invalid/operator:old", corev1.PullAlways, false},
+		{"sidecar", image, corev1.PullAlways, false},
+	} {
+		containers := []corev1.Container{{Name: tc.name, Image: tc.image, ImagePullPolicy: tc.policy}}
+		if err := checkManagerImage(containers, image); (err == nil) != tc.wantOK {
+			t.Errorf("unexpected result for %+v: %v", tc, err)
+		}
+	}
+}

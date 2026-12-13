@@ -490,6 +490,12 @@ func TestMain(m *testing.M) {
 				return ctx, err
 			}
 
+			if os.Getenv("E2E_RUNTIME") == "eks" {
+				if err := testutils.CheckEKSOperatorImage(ctx, client, operatorNamespace, dockerImage); err != nil {
+					return ctx, err
+				}
+			}
+
 			p = utils.RunCommand(`kubectl get nodes`)
 			log.Printf("Kubernetes Nodes: %s", p.Result())
 

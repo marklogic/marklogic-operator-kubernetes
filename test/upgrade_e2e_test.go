@@ -239,6 +239,7 @@ func (r *upgradeRunner) runClusterUpgradeScenario() {
 
 	r.runCommand("helm", r.buildTargetUpgradeArgs(release, operatorNamespace, "cluster", "")...)
 	r.waitForOperatorReady(operatorNamespace)
+	r.assertEKSCandidate(operatorNamespace)
 	r.assertStoragePreserved(baselineNamespace, storageBefore)
 
 	r.assertClusterResourcePresent("clusterrole", "marklogic-operator-manager-role")
@@ -304,6 +305,7 @@ func (r *upgradeRunner) runNamespaceUpgradeScenario() {
 
 	r.runCommand("helm", r.buildTargetUpgradeArgs(release, operatorNamespace, "namespace", watchCSV)...)
 	r.waitForOperatorReady(operatorNamespace)
+	r.assertEKSCandidate(operatorNamespace)
 	r.assertStoragePreserved(primaryWatchedNamespace, storageBefore)
 
 	r.assertClusterResourceAbsent("clusterrole", "marklogic-operator-manager-role")
@@ -510,6 +512,9 @@ func (r *upgradeRunner) verifyTargetImageAvailable() {
 		return
 	}
 
+	if os.Getenv("E2E_RUNTIME") == "eks" {
+		r.testingT.Fatalf("EKS requires a registry-accessible upgrade image: %s", r.targetImageRef)
+	}
 	if r.commandSucceeds("docker", "image", "inspect", r.targetImageRef) {
 		return
 	}
@@ -667,6 +672,17 @@ func (r *upgradeRunner) adoptExistingCRDsForRelease(release, namespace string) {
 			"meta.helm.sh/release-namespace="+namespace,
 			"--overwrite",
 		)
+	}
+}
+
+func (r *upgradeRunner) assertEKSCandidate(namespace string) {
+	if os.Getenv("E2E_RUNTIME") != "eks" {
+		return
+	}
+	image := strings.TrimSpace(r.runCommand("kubectl", "get", "deployment", defaultOperatorDeployment, "-n", namespace, "-o",
+		`jsonpath={.spec.template.spec.containers[?(@.name=="manager")].image}`))
+	if image != r.targetImageRef {
+		r.testingT.Fatalf("upgraded EKS manager image %q does not match candidate %q", image, r.targetImageRef)
 	}
 }
 
@@ -1105,8 +1121,18 @@ func (r *upgradeRunner) execute(extraEnv map[string]string, stream bool, name st
 	cmd.Env = mergeEnv(os.Environ(), extraEnv)
 
 	if !stream {
-		out, err := cmd.CombinedOutput()
-		return string(out), err
+		// Callers parse stdout as JSON, YAML or a single value. Keep CLI
+		// warnings visible without making them part of that value.
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			return string(out) + stderr.String(), err
+		}
+		if stderr.Len() > 0 {
+			r.testingT.Logf("%s stderr: %s", name, strings.TrimSpace(stderr.String()))
+		}
+		return string(out), nil
 	}
 
 	var buffer bytes.Buffer

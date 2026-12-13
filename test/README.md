@@ -116,20 +116,29 @@ wait
 ## EKS (CI / full test run)
 
 The EKS environment uses a persistent cluster (`jenkins-kube-ninjas`, `us-west-1`).
-Worker nodes are scaled to **0** between runs to save cost; the test targets scale
-them up and back down automatically.
+Jenkins expects **0** workers before setup and scales the group back to zero
+after testing. For manual runs, use an isolated kubeconfig and the same checks.
 
 ```bash
-# One-time bootstrap (first time only):
-bash test/eks-config/setup-eks.sh
-
-# Build and push the operator image, then run all tests:
-make e2e-setup-eks
-E2E_MARKLOGIC_IMAGE_VERSION=<ecr-image-uri> make e2e-test-eks
-make e2e-cleanup-eks
+# Existing dedicated test cluster with exclusive access, cluster scope only.
+(
+  set -e
+  : "${ECR_SERVER_IMAGE:?set the server image}"
+  export EKS_OPERATOR_TAG="ci-$(git rev-parse --short=12 HEAD)-$(date +%s)"
+  export KUBECONFIG="$(mktemp -d)/eks.config"
+  make e2e-preflight-eks
+  trap 'make e2e-cleanup-eks' EXIT
+  make e2e-setup-eks
+  make e2e-verify-eks-clean
+  E2E_MARKLOGIC_IMAGE_VERSION="$ECR_SERVER_IMAGE" make e2e-test-eks E2E_TEST_TIMEOUT=120m
+  make e2e-verify-eks-clean
+)
 ```
 
-For full setup and operational details see [test/eks-config/README.md](eks-config/README.md).
+In Jenkins, EKS supports `fresh` and `upgrade` with `cluster`,
+`namespace-only` and `both`. EKS runs both scopes sequentially under one
+lock. See [EKS parameters, test order and cleanup](eks-config/README.md#running-eks-tests-via-jenkins).
+Standalone Make commands do not acquire the Jenkins lock.
 
 ## VAC Core E2E
 
@@ -184,9 +193,10 @@ go test -v -count=1 -timeout 6h ./test/e2e \
 ```
 
 In Jenkins, set `VERIFY_VAC=true` with `E2E_RUNTIME=eks` and
-`E2E_INSTALL_MODE=fresh`. After the EKS suite, `make e2e-test-eks-vac` applies
+`E2E_INSTALL_MODE=fresh`. For each selected scope, the VAC target applies
 the gp3 profiles in [eks-config/vac-profiles.yaml](eks-config/vac-profiles.yaml)
-and runs the cluster-scoped VAC suite into `test_results/e2e-eks-vac.xml`. The
+and runs `e2e-test-eks-vac` (cluster) or `e2e-test-eks-namespace-vac` (Helm).
+Their reports are `e2e-eks-vac.xml` and `e2e-eks-namespace-vac.xml`. The
 EKS cluster must run Kubernetes 1.34+ with the EBS CSI driver; it is off by
 default and not part of nightly builds.
 
@@ -330,8 +340,7 @@ chosen `LOCAL_E2E_IMG` before loading it.
 
 In Jenkins select `E2E_SCOPE=dynamic-drain`, `E2E_RUNTIME=minikube` and
 `E2E_INSTALL_MODE=fresh`. Existing JUnit/shard collection applies. Full cluster
-runs, including EKS, discover these tests automatically; namespace-only and
-focused EKS/upgrade restrictions are unchanged.
+runs, including EKS, discover these tests automatically; namespace-only runs omit these cluster tests.
 
 ### Dynamic HPA
 
@@ -361,7 +370,7 @@ The runnable production CPU example and prerequisites are in the
 Focused Make targets pin context/image like dynamic drain. In Jenkins select
 `E2E_SCOPE=dynamic-hpa`, `E2E_RUNTIME=minikube`,
 `E2E_INSTALL_MODE=fresh`. Full cluster runs also discover these tests;
-namespace-only and focused EKS/upgrade restrictions remain unchanged.
+namespace-only runs omit these cluster tests.
 
 Compilation and registration have been checked; the new E2E scenarios have
 **not yet been executed against a cluster**. Compile safely without running
@@ -420,7 +429,7 @@ go test -v -count=1 -timeout 45m ./test/e2e-helm
 
 | Variable | Default | Description |
 |---|---|---|
-| `E2E_DOCKER_IMAGE` | _(none)_ | Operator image (`repo:tag`). If set, loaded into minikube with `pullPolicy=Never`. |
+| `E2E_DOCKER_IMAGE` | _(none)_ | Operator image (`repo:tag`). Minikube preloads the image. EKS pulls the candidate from ECR. |
 | `E2E_MARKLOGIC_IMAGE_VERSION` | _(none)_ | MarkLogic server image used in all CRs. |
 
 ### Watched namespaces
