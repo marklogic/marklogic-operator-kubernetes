@@ -171,18 +171,28 @@ let $c := admin:get-configuration()
 let $g := admin:group-get-id($c, "dynamic")
 let $c := admin:taskserver-set-threads($c, $g, 1)
 return (admin:save-configuration($c), <drain-result host="{xdmp:host-name(xdmp:host())}" host-id="{xdmp:host()}"/>)`
-	_, err := s.eval(s.ctx, "http://"+s.bootstrapAddress()+":8000/v1/eval", configure, nil)
-	s.must(err)
-	s.waitIdle(2)
 	const threads = `xquery version "1.0-ml";
 import module namespace admin="http://marklogic.com/xdmp/admin" at "/MarkLogic/admin.xqy";
 <drain-result host="{xdmp:host-name(xdmp:host())}" host-id="{xdmp:host()}"
 threads="{admin:taskserver-get-threads(admin:get-configuration(), xdmp:group("dynamic"))}"/>`
-	result, err := s.eval(s.ctx, "http://"+s.bootstrapAddress()+":8000/v1/eval", threads, nil)
+	bootstrapEval := "http://" + s.bootstrapAddress() + ":8000/v1/eval"
+	_, err := s.eval(s.ctx, bootstrapEval, configure, nil)
 	s.must(err)
-	if result.Threads != "1" {
-		s.t.Fatal("fixture Task Server thread configuration was not applied")
-	}
+	// A single save was observed not to stick (PR-236 #6), so re-apply until the setting reads back.
+	s.eventually("fixture Task Server thread configuration applied", func() (bool, error) {
+		result, err := s.eval(s.ctx, bootstrapEval, threads, nil)
+		if err != nil {
+			return false, err
+		}
+		if result.Threads == "1" {
+			return true, nil
+		}
+		if _, err := s.eval(s.ctx, bootstrapEval, configure, nil); err != nil {
+			return false, err
+		}
+		return false, fmt.Errorf("Task Server threads read %q, want 1; configuration re-applied", result.Threads)
+	})
+	s.waitIdle(2)
 	s.eventually("dynamic App Services and online membership after cold configuration", func() (bool, error) {
 		result, err := s.eval(s.ctx, s.targetURL(), drainSleepQuery, map[string]any{"delay": 0})
 		if err != nil {
