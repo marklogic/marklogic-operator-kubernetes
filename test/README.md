@@ -442,6 +442,18 @@ scope.watchNamespaces=ml-ns-test,ml-ns-ednode,ml-ns-tls,ml-ns-tls-named,ml-ns-tl
 
 All test namespaces must appear in this list. The manager also receives a Role in the release namespace and read-only cluster access for storage validation.
 
+The HAProxy and log collection cases keep their watched namespaces and RBAC between
+tests. Setup and teardown wait up to three minutes for the previous workload to
+disappear. A Kubernetes API error or a timeout fails the case. Inspect the named
+resource and its owner before retrying. HAProxy also waits for its fixture PVC to
+disappear. The log collection cases share a PVC until namespace teardown.
+
+The cleanup regression tests run locally without a cluster.
+
+```bash
+go test ./test/utils -run '^TestCleanupWatchedWorkload$'
+```
+
 ### Run specific test types
 
 ```bash

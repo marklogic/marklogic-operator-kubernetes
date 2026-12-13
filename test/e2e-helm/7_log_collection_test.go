@@ -4,7 +4,6 @@ package e2ehelm
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +11,6 @@ import (
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
@@ -20,7 +18,6 @@ import (
 	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
-	e2eutils "sigs.k8s.io/e2e-framework/pkg/utils"
 )
 
 const (
@@ -28,77 +25,12 @@ const (
 	logGroupName = "lognode"
 )
 
-// cleanupLogNS deletes all MarklogicCluster CRs in logNS and waits for the
-// operator to remove their StatefulSets. The namespace itself (and the
-// Helm-installed Role/RoleBinding) is intentionally preserved so the operator
-// retains RBAC for subsequent tests. Deleting and recreating the namespace
-// would destroy the Helm-created RBAC, leaving the operator forbidden from
-// creating resources in the fresh namespace.
-func cleanupLogNS(ctx context.Context, t *testing.T, _ *envconf.Config) {
+func createLogCluster(ctx context.Context, t *testing.T, c *envconf.Config, cr *marklogicv1.MarklogicCluster) {
 	t.Helper()
-	// Best-effort finalizer cleanup avoids long-lived terminating CRs between tests.
-	_ = e2eutils.RunCommand(fmt.Sprintf(
-		"kubectl --request-timeout=20s patch marklogicclusters --all -n %s --type=merge -p '{\"metadata\":{\"finalizers\":[]}}' 2>/dev/null || true", logNS,
-	))
-	// Delete all MarklogicCluster CRs in the namespace.
-	if p := e2eutils.RunCommand(fmt.Sprintf(
-		"kubectl --request-timeout=20s delete marklogicclusters --all -n %s --ignore-not-found=true --wait=false", logNS,
-	)); p.Err() != nil {
-		t.Logf("Warning: could not delete MarklogicCluster CRs in %s: %s", logNS, p.Result())
-	}
-	// Wait for the operator to cascade-delete all StatefulSets and CRs.
-	deadline := time.Now().Add(2 * time.Minute)
-	for time.Now().Before(deadline) {
-		sts := e2eutils.RunCommand(fmt.Sprintf(
-			"kubectl --request-timeout=20s get statefulsets -n %s -o name --ignore-not-found=true 2>/dev/null", logNS,
-		))
-		crs := e2eutils.RunCommand(fmt.Sprintf(
-			"kubectl --request-timeout=20s get marklogicclusters -n %s -o name --ignore-not-found=true 2>/dev/null", logNS,
-		))
-		if strings.TrimSpace(sts.Result()) == "" && strings.TrimSpace(crs.Result()) == "" {
-			return
-		}
-		time.Sleep(3 * time.Second)
-	}
-	t.Logf("Warning: StatefulSets/CRs in %s may not be fully cleaned up before next test", logNS)
-}
-
-func createLogClusterWithRetry(ctx context.Context, t *testing.T, c *envconf.Config, cr *marklogicv1.MarklogicCluster) {
-	t.Helper()
+	cleanupWatchedWorkload(ctx, t, c, logNS)
 	client := c.Client()
-	marklogicv1.AddToScheme(client.Resources(logNS).GetScheme())
-
 	if err := client.Resources(logNS).Create(ctx, cr); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			_ = e2eutils.RunCommand(fmt.Sprintf(
-				"kubectl --request-timeout=20s patch marklogicclusters %s -n %s --type=merge -p '{\"metadata\":{\"finalizers\":[]}}' 2>/dev/null || true", cr.Name, logNS,
-			))
-			if p := e2eutils.RunCommand(fmt.Sprintf(
-				"kubectl --request-timeout=20s delete marklogicclusters %s -n %s --ignore-not-found=true --wait=false", cr.Name, logNS,
-			)); p.Err() != nil {
-				t.Logf("Warning: failed deleting stale MarklogicCluster %s/%s: %s", logNS, cr.Name, p.Result())
-			}
-
-			deadline := time.Now().Add(90 * time.Second)
-			for time.Now().Before(deadline) {
-				current := &marklogicv1.MarklogicCluster{}
-				getErr := client.Resources().Get(ctx, cr.Name, logNS, current)
-				if apierrors.IsNotFound(getErr) {
-					break
-				}
-				if getErr != nil {
-					t.Logf("Warning: failed while waiting for stale MarklogicCluster %s/%s deletion: %v", logNS, cr.Name, getErr)
-					break
-				}
-				time.Sleep(2 * time.Second)
-			}
-
-			if retryErr := client.Resources(logNS).Create(ctx, cr); retryErr != nil {
-				t.Fatalf("Failed to create MarklogicCluster %s/%s after deleting stale resource: %v", logNS, cr.Name, retryErr)
-			}
-		} else {
-			t.Fatalf("Failed to create MarklogicCluster: %v", err)
-		}
+		t.Fatalf("Failed to create MarklogicCluster %s/%s: %v", logNS, cr.Name, err)
 	}
 
 	if err := wait.For(
@@ -131,8 +63,7 @@ func TestLogCollectionDisabled(t *testing.T) {
 	}
 
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		cleanupLogNS(ctx, t, c)
-		createLogClusterWithRetry(ctx, t, c, cr)
+		createLogCluster(ctx, t, c, cr)
 		return ctx
 	})
 
@@ -166,9 +97,7 @@ func TestLogCollectionDisabled(t *testing.T) {
 	})
 
 	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		if err := c.Client().Resources(logNS).Delete(ctx, cr); err != nil {
-			t.Logf("Warning: failed to delete MarklogicCluster: %v", err)
-		}
+		cleanupWatchedWorkload(ctx, t, c, logNS)
 		return ctx
 	})
 
@@ -206,8 +135,7 @@ func TestLogCollectionPartialLogs(t *testing.T) {
 	}
 
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		cleanupLogNS(ctx, t, c)
-		createLogClusterWithRetry(ctx, t, c, cr)
+		createLogCluster(ctx, t, c, cr)
 		return ctx
 	})
 
@@ -247,9 +175,7 @@ func TestLogCollectionPartialLogs(t *testing.T) {
 	})
 
 	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		if err := c.Client().Resources(logNS).Delete(ctx, cr); err != nil {
-			t.Logf("Warning: failed to delete MarklogicCluster: %v", err)
-		}
+		cleanupWatchedWorkload(ctx, t, c, logNS)
 		return ctx
 	})
 
@@ -293,8 +219,7 @@ func TestLogCollectionCustomResources(t *testing.T) {
 	}
 
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		cleanupLogNS(ctx, t, c)
-		createLogClusterWithRetry(ctx, t, c, cr)
+		createLogCluster(ctx, t, c, cr)
 		return ctx
 	})
 
@@ -335,9 +260,7 @@ func TestLogCollectionCustomResources(t *testing.T) {
 	})
 
 	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		if err := c.Client().Resources(logNS).Delete(ctx, cr); err != nil {
-			t.Logf("Warning: failed to delete MarklogicCluster: %v", err)
-		}
+		cleanupWatchedWorkload(ctx, t, c, logNS)
 		return ctx
 	})
 
@@ -378,8 +301,7 @@ func TestLogCollectionCustomFilters(t *testing.T) {
 	}
 
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		cleanupLogNS(ctx, t, c)
-		createLogClusterWithRetry(ctx, t, c, cr)
+		createLogCluster(ctx, t, c, cr)
 		return ctx
 	})
 
@@ -407,9 +329,7 @@ func TestLogCollectionCustomFilters(t *testing.T) {
 	})
 
 	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		if err := c.Client().Resources(logNS).Delete(ctx, cr); err != nil {
-			t.Logf("Warning: failed to delete MarklogicCluster: %v", err)
-		}
+		cleanupWatchedWorkload(ctx, t, c, logNS)
 		return ctx
 	})
 

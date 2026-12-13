@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	testutils "github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -171,6 +172,17 @@ func logDiagnostics(t *testing.T, ns string) {
 		fmt.Sprintf("kubectl logs -n %s -l control-plane=controller-manager --tail=50 --prefix=true", helmNS),
 	)
 	t.Logf("Operator logs (last 50 lines):\n%s", p.Result())
+}
+
+func cleanupWatchedWorkload(ctx context.Context, t *testing.T, cfg *envconf.Config, namespace string) {
+	t.Helper()
+	resources := cfg.Client().Resources(namespace)
+	if err := marklogicv1.AddToScheme(resources.GetScheme()); err != nil {
+		t.Fatal(err)
+	}
+	if err := testutils.CleanupWatchedWorkload(ctx, resources.GetControllerRuntimeClient(), namespace); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestMain(m *testing.M) {
