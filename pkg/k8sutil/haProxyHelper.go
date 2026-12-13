@@ -162,8 +162,14 @@ func generateHAProxyConfig(ctx context.Context, cr *marklogicv1.MarklogicCluster
 					key = fmt.Sprintf("%d-%d", appServer.Port, targetPort)
 				}
 			} else {
-				pathWithoutSlashes := strings.ReplaceAll(appServer.Path, "/", "")
-				key = fmt.Sprintf("%d-%s-path", appServer.TargetPort, pathWithoutSlashes)
+				// Keep simple paths readable. Encode nested paths without losing
+				// separators and keep '~' out of HAProxy identifiers.
+				path := strings.TrimPrefix(appServer.Path, "/")
+				if strings.ContainsAny(path, "/~") {
+					key = fmt.Sprintf("%d-%x-encoded", targetPort, path)
+				} else {
+					key = fmt.Sprintf("%d-%s-path", targetPort, path)
+				}
 			}
 
 			backendName := "marklogic-" + key + "-backend"
@@ -229,22 +235,30 @@ frontend marklogic-pathbased-frontend
 		result += parseTemplateToString(`
   http-request set-header Host marklogic:{{ .PortNumber}}{{ if .ConsolePaths }} unless is_console{{ end }}
   http-request set-header Referer http://marklogic:{{ .PortNumber}}{{ if .ConsolePaths }} unless is_console{{ end }}`, data)
-		for _, key := range slices.Sorted(maps.Keys(config.BackendConfigMap)) {
-			backends := config.BackendConfigMap[key]
-			for _, babackend := range backends {
-				if !babackend.IsPathBased {
-					continue
-				}
-				data = &HAProxyTemplate{
-					PortNumber:       babackend.Port,
-					TargetPortNumber: babackend.TargetPort,
-					Path:             babackend.Path,
-					IsPathBased:      babackend.IsPathBased,
-					BackendName:      babackend.BackendName,
-				}
-				result += getFrontendForPathbased(data)
-
+		// Other applications need the console/admin/manage paths for links.
+		// If a port has multiple paths, only the selected backend knows which
+		// path applies. Never trust a caller-supplied value for that header.
+		headers := pathHeaders(config)
+		for _, header := range slices.Sorted(maps.Keys(headers)) {
+			path := headers[header]
+			if path == "" {
+				result += "\n  http-request del-header " + header
+			} else {
+				result += "\n  http-request set-header " + header + " " + path
 			}
+		}
+		// HAProxy takes the first match. A parent prefix must not shadow
+		// a more specific route. Emit one rule per shared backend.
+		var routes []BackendConfig
+		for _, key := range slices.Sorted(maps.Keys(config.BackendConfigMap)) {
+			if backends := config.BackendConfigMap[key]; len(backends) > 0 && backends[0].IsPathBased {
+				routes = append(routes, backends[0])
+			}
+		}
+		sort.SliceStable(routes, func(i, j int) bool { return len(routes[i].Path) > len(routes[j].Path) })
+		for _, route := range routes {
+			result += parseTemplateToString(`
+  use_backend {{.BackendName}} if { path {{.Path}} } || { path_beg {{.Path}}/ }`, route)
 		}
 	}
 	// front end configuration for non-path based routing
@@ -303,6 +317,7 @@ backend {{ .BackendName }}
   stick match req.cook(HostId)
   stick match req.cook(SessionID)
   default-server check`
+	headers := pathHeaders(config)
 	for _, key := range slices.Sorted(maps.Keys(backendConfigs)) {
 		backends := backendConfigs[key]
 		data := &HAProxyTemplate{
@@ -312,6 +327,9 @@ backend {{ .BackendName }}
 		}
 		currentTemplate := backendTemplate
 		if backends[0].IsPathBased {
+			if header := pathHeader(backends[0]); header != "" && headers[header] == "" {
+				currentTemplate += "\n  http-request set-header " + header + " {{.Path}}"
+			}
 			currentTemplate += `
   http-request replace-path {{.Path}}(/)?(.*) /\2`
 		}
@@ -356,20 +374,34 @@ func getBackendServerConfigs(data *HAProxyTemplate) string {
 	return parseTemplateToString(backend, data)
 }
 
-func getFrontendForPathbased(data *HAProxyTemplate) string {
-	frontend := `
-  use_backend {{.BackendName}} if { path {{.Path}} } || { path_beg {{.Path}}/ }`
-	if data.PortNumber == 8000 || data.TargetPortNumber == 8000 {
-		frontend += `
-  http-request set-header X-ML-QC-Path {{.Path}}`
-	} else if data.PortNumber == 8001 || data.TargetPortNumber == 8001 {
-		frontend += `
-  http-request set-header X-ML-ADM-Path {{.Path}}`
-	} else if data.PortNumber == 8002 || data.TargetPortNumber == 8002 {
-		frontend += `
-  http-request set-header X-ML-MNG-Path {{.Path}}`
+func pathHeader(backend BackendConfig) string {
+	switch {
+	case backend.Port == 8000 || backend.TargetPort == 8000:
+		return "X-ML-QC-Path"
+	case backend.Port == 8001 || backend.TargetPort == 8001:
+		return "X-ML-ADM-Path"
+	case backend.Port == 8002 || backend.TargetPort == 8002:
+		return "X-ML-MNG-Path"
 	}
-	return parseTemplateToString(frontend, data)
+	return ""
+}
+
+func pathHeaders(config *HAProxyConfig) map[string]string {
+	paths := map[string]string{}
+	for _, backends := range config.BackendConfigMap {
+		for _, backend := range backends {
+			header := pathHeader(backend)
+			if !backend.IsPathBased || header == "" {
+				continue
+			}
+			if old, ok := paths[header]; ok && old != backend.Path {
+				paths[header] = ""
+			} else {
+				paths[header] = backend.Path
+			}
+		}
+	}
+	return paths
 }
 
 func getBackendForTCP(data *HAProxyTemplate) string {
@@ -424,7 +456,6 @@ listen marklogic-TCP-{{.TcpName}}
 			SslCert:    getSSLConfig(cr.Spec.HAProxy.Tls),
 		}
 		result += parseTemplateToString(t, data)
-		name := tcpConfigSlice[0].GroupName
 		for _, tcpConfig := range tcpConfigSlice {
 			for i := 0; i < tcpConfig.Replicas; i++ {
 				if config.excluded(tcpConfig.GroupName, i) {
@@ -434,7 +465,7 @@ listen marklogic-TCP-{{.TcpName}}
 					PortNumber:  tcpConfig.TargetPort,
 					PodName:     tcpConfig.PodName,
 					Index:       i,
-					ServiceName: name,
+					ServiceName: tcpConfig.GroupName,
 					NSName:      cr.ObjectMeta.Namespace,
 					ClusterName: cr.Spec.ClusterDomain,
 				}

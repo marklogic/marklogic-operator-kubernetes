@@ -156,19 +156,14 @@ func (oc *OperatorContext) ReconcileDynamicGroupConfig() result.ReconcileResult 
 		return result.RequeueSoon(5)
 	}
 
-	useTLS := oc.MarklogicGroup.Spec.Tls != nil && oc.MarklogicGroup.Spec.Tls.EnableOnDefaultAppServers
-	// Dynamic reconcile connects to MarkLogic management endpoints that may be
-	// secured with operator-managed or self-signed certificates. Until a CA
-	// bundle is explicitly loaded into the client, keep TLS behavior consistent
-	// with that deployment model by skipping verification when TLS is enabled.
-	insecureSkipVerify := useTLS
-	adminClient := NewDynamicManagementClient(mlmanage.ClientOptions{
-		Host:               bootstrapHost,
-		Username:           adminUser,
-		Password:           adminPass,
-		UseTLS:             useTLS,
-		InsecureSkipVerify: insecureSkipVerify,
-	})
+	opts, err := oc.dynamicManagementOptions(adminUser, adminPass)
+	if err != nil {
+		if clusterOwnerTearingDown {
+			return oc.releaseDynamicFinalizersWithoutBootstrap()
+		}
+		return result.Error(err)
+	}
+	adminClient := NewDynamicManagementClient(opts)
 
 	hosts, err := adminClient.ListHostsStatus(oc.Ctx)
 	if err != nil {
@@ -247,16 +242,8 @@ func (oc *OperatorContext) ReconcileDynamicGroupConfig() result.ReconcileResult 
 		return result.Done()
 	}
 
-	groupClient := NewDynamicManagementClient(mlmanage.ClientOptions{
-		Host: bootstrapHost,
-		// Use bootstrap admin credentials for dynamic-host management APIs.
-		// Some MarkLogic versions reject manage-admin for dynamic-host-token
-		// issuance/removal even when group-level configuration calls succeed.
-		Username:           adminUser,
-		Password:           adminPass,
-		UseTLS:             useTLS,
-		InsecureSkipVerify: insecureSkipVerify,
-	})
+	// Token issuance and retirement require bootstrap admin credentials on some versions.
+	groupClient := NewDynamicManagementClient(opts)
 
 	groupName := resolvedMarkLogicGroupName(oc.MarklogicGroup)
 	if oc.MarklogicGroup.DeletionTimestamp != nil {
@@ -2208,6 +2195,17 @@ func (e *dynamicInitPreparationError) Unwrap() error { return e.error }
 
 func (oc *OperatorContext) dynamicInitDispatch(groupClient mlmanage.Client, pod corev1.Pod, fqdn string, hosts []marklogicv1.DynamicHostStatus, persist func() error) func(string) error {
 	return func(token string) error {
+		// Resolve the Pod's own TLS configuration before recording ownership.
+		// A missing CA must not leave a checkpoint for an unsent init.
+		joinClient := groupClient
+		group := oc.MarklogicGroup
+		if tls := group.Spec.Tls; tls != nil && tls.EnableOnDefaultAppServers {
+			opts, err := managementOptions(oc.Ctx, oc.drainReader(), group.Namespace, fqdn, "", "", tls, false)
+			if err != nil {
+				return &dynamicInitPreparationError{err}
+			}
+			joinClient = NewDynamicManagementClient(opts)
+		}
 		podIP := ""
 		if !isDynamicPVCBacked(oc.MarklogicGroup) {
 			current := &corev1.Pod{}
@@ -2229,7 +2227,7 @@ func (oc *OperatorContext) dynamicInitDispatch(groupClient mlmanage.Client, pod 
 			if err := persist(); err != nil {
 				return &dynamicInitPreparationError{err}
 			}
-			err := groupClient.JoinDynamicHost(oc.Ctx, fqdn, podIP, token)
+			err := joinClient.JoinDynamicHost(oc.Ctx, fqdn, podIP, token)
 			if isDynamicHostInitRejection(err) {
 				hosts[i].MemberPodUID = previousOwner
 			}

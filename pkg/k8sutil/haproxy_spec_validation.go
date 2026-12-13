@@ -66,6 +66,9 @@ func validateHAProxySpec(cr *marklogicv1.MarklogicCluster) error {
 		return nil
 	}
 	var p specProblems
+	if h.Enabled && h.ReplicaCount < 1 {
+		p.add("spec.haproxy.replicas", "must be at least 1 when HAProxy is enabled")
+	}
 	if cr.Spec.ClusterDomain != "" && (len(cr.Spec.ClusterDomain) > 253 || !dnsSubdomainPattern.MatchString(cr.Spec.ClusterDomain)) {
 		p.add("spec.clusterDomain", "must be a DNS domain name such as cluster.local")
 	}

@@ -1631,3 +1631,38 @@ func TestHAProxyReloaderRoleFromAnOlderOperatorIsUpdatedInPlace(t *testing.T) {
 		t.Fatalf("the existing Role was not brought up to date: %+v", role.Rules)
 	}
 }
+
+func TestHAProxyRejectsNonPositiveReplicas(t *testing.T) {
+	h := newReloadHarness(t)
+	cr := h.cc.MarklogicCluster
+	for _, n := range []int32{0, -1} {
+		cr.Spec.HAProxy.ReplicaCount = n
+		step := h.cc.ReconcileHAProxy()
+		if !step.Completed() {
+			t.Fatal("invalid configuration was accepted")
+		}
+		if _, err := step.Output(); err == nil || !strings.Contains(err.Error(), "spec.haproxy.replicas") {
+			t.Fatalf("replicas %d: %v", n, err)
+		}
+		if status := h.status(t); status == nil || status.Phase != "Failed" || !strings.Contains(status.Message, "spec.haproxy.replicas") {
+			t.Fatalf("unexpected status: %+v", status)
+		}
+	}
+	key := types.NamespacedName{Name: "marklogic-haproxy", Namespace: cr.Namespace}
+	if err := h.kube.Get(h.cc.Ctx, key, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("invalid replica count reached deployment: %v", err)
+	}
+	cr.Spec.HAProxy.ReplicaCount = 1
+	if step := h.cc.ReconcileHAProxy(); step.Completed() {
+		if _, err := step.Output(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deployment := &appsv1.Deployment{}
+	if err := h.kube.Get(h.cc.Ctx, key, deployment); err != nil {
+		t.Fatal(err)
+	}
+	if deployment.Spec.Replicas == nil || *deployment.Spec.Replicas != 1 {
+		t.Fatal("corrected replica count was not applied")
+	}
+}

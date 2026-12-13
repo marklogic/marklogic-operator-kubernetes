@@ -91,7 +91,7 @@ func newDrainScenario(ctx context.Context, t *testing.T, cfg *envconf.Config, mo
 	s := &drainScenario{ctx: ctx, t: t, ns: "ml-dynamic-drain-" + mode, persistent: persistent, client: cfg.Client(), kube: kube}
 	s.transport = &drainTransport{config: config, kube: kube, namespace: s.ns}
 	s.manage = mlmanage.NewClient(mlmanage.ClientOptions{
-		Host: s.bootstrapAddress(), Username: adminUsername, Password: adminPassword,
+		AllowBasicAuth: true, Host: s.bootstrapAddress(), Username: adminUsername, Password: adminPassword,
 		HTTPClient: &http.Client{Transport: drainObservationTransport{s.transport}, Timeout: 30 * time.Second},
 	})
 	return s

@@ -198,10 +198,16 @@ func TestGeneratedHAProxyServersKeepTheirAddressesAcrossReload(t *testing.T) {
 
 func TestGeneratedConfigurationPassesRealHAProxyValidation(t *testing.T) {
 	binary := testhaproxy.Binary(t)
+	t.Run("nested path traffic", func(t *testing.T) { testNestedPathTraffic(t, binary) })
+	waiting := newReloadHarness(t).cc.MarklogicCluster.DeepCopy()
+	waiting.Spec.MarkLogicGroups[0].Replicas = new(int32)
+	waiting.Spec.HAProxy.TcpPorts = &marklogicv1.Tcpports{Enabled: true, Ports: []marklogicv1.TcpPort{{Port: 7997}}}
 	for name, cr := range map[string]*marklogicv1.MarklogicCluster{
-		"default":              newReloadHarness(t).cc.MarklogicCluster.DeepCopy(),
-		"stats auth enabled":   clusterWithStatsAuth(t, "admin", "p@ss w0rd$x'\""),
-		"stats auth, bad name": clusterWithStatsAuth(t, "bad name", "x"),
+		"waiting for members":    waiting,
+		"multiple console paths": multiPathCluster(t),
+		"default":                newReloadHarness(t).cc.MarklogicCluster.DeepCopy(),
+		"stats auth enabled":     clusterWithStatsAuth(t, "admin", "p@ss w0rd$x'\""),
+		"stats auth, bad name":   clusterWithStatsAuth(t, "bad name", "x"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "haproxy.cfg")

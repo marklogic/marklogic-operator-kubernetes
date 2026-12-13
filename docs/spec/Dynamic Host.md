@@ -168,7 +168,7 @@ When HAProxy is enabled, dynamic groups should be able to receive the traffic cl
 
 Acceptance criteria:
 
-1.  If cluster-level HAProxy is enabled and a dynamic group is configured to participate in HAProxy, the generated HAProxy backend configuration includes that group's Pods for the HAProxy app server or TCP ports resolved for that group.
+1.  If cluster-level HAProxy is enabled and a dynamic group is configured to participate in HAProxy, the generated HAProxy backend configuration includes only ready, non-terminating Pods whose current UID matches the recorded joined member. This applies to HTTP and TCP, including after a cancelled retirement.
 2.  In v1, the primary HAProxy use case for dynamic groups is evaluator or application traffic, such as App-Services or other query-facing app servers that can benefit from burst capacity.
 3.  Admin and Manage traffic should continue to target static groups by default. Dynamic groups are not required to participate in those control-plane endpoints in v1.
 4.  Excluding a dynamic group from HAProxy must not affect that group's dynamic-host join, remove, or restart-recovery lifecycle.
@@ -722,10 +722,11 @@ The group controller must:
 
 When `spec.tls.enableOnDefaultAppServers=true` (or the equivalent group-level TLS setting), the operator's Management API client must use HTTPS for all bootstrap-cluster calls and for the join POST to each dynamic Pod. Behavior:
 
-1.  The client trusts the CA certificate referenced by the existing TLS configuration on the bootstrap group. If a custom CA is configured, the operator mounts and uses that CA.
+1.  The bootstrap client uses the bootstrap group’s effective TLS configuration. The join client uses the joining group’s TLS configuration when enabled. Each client reads `cacert.pem` from its configured CA Secret. A missing or invalid configured CA stops the request. The operator checks the joining CA before recording member ownership.
 2.  When TLS is enabled, the join URL becomes `https://{joining-host}:8001/admin/v1/init` (the secured Admin port) instead of `http://{joining-host}:8001/admin/v1/init`. The token request URL likewise becomes `https://{bootstrap-host}:8002/...`.
-3.  Server name verification uses the Pod FQDN computed from StatefulSet name, ordinal, namespace, and `spec.clusterDomain`. Certificates issued by the operator-managed CA must include this SAN.
-4.  Plain-text fallback is not permitted when TLS is enabled.
+3.  With a configured CA, server name verification uses the Pod FQDN computed from StatefulSet name, ordinal, namespace, and `spec.clusterDomain`. Certificates issued by the operator-managed CA must include this SAN.
+4.  Plain-text fallback is not permitted when TLS is enabled. For compatibility with self-signed servers, TLS without a CA Secret skips certificate verification.
+5.  The operator prefers Digest and permits Basic fallback for a bootstrap server configured for path-based routing. Basic over HTTP exposes credentials to observers. Use a trusted CA and TLS where possible.
 
 ### One-Time Group Configuration
 

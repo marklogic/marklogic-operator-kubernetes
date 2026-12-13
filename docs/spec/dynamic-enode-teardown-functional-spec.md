@@ -216,12 +216,11 @@ Busy work is normal waiting. An offline host, failed authentication,
 unavailable API or incomplete response is unknown, not idle.
 
 GET monitoring supports Basic and Digest challenges, including multiple
-challenges in one header. A supported Digest challenge is preferred; Basic is
-used if offered when no usable Digest challenge is available. Use the
-configured credential Secret and existing TLS policy. Basic over HTTP remains
-compatible, although TLS is recommended to protect credentials.
-Default-App-Server TLS retains existing self-signed-certificate compatibility;
-this feature does not introduce CA configuration or create application servers.
+challenges in one header. Prefer supported Digest challenges. Only the bootstrap
+group's path-based routing configuration permits Basic fallback. Use TLS with
+a trusted CA to protect Basic credentials. Verify the configured CA and server
+DNS identity when a CA Secret is specified. Self-signed compatibility without
+a configured CA does not authenticate the server.
 Insufficient Management API privileges block draining. Responses/errors are
 bounded and sanitized; query text and credentials are not persisted.
 
@@ -499,7 +498,7 @@ An event cannot substitute for a durable checkpoint.
 - Preserve uncertain membership/removal and exact reduction intent during migration.
 - Require compatible HAProxy UID/process reports; missing legacy evidence blocks.
 - Do not downgrade to an old operator during an active new-format operation.
-- Use configured credentials and existing Basic/Digest and TLS behavior.
+- Verify bootstrap authentication and CA settings before upgrading Basic-only deployments.
 - Bound response sizes and sanitize errors; never persist credentials or query text.
 - Do not erase active status or remove finalizers as a recovery shortcut.
 

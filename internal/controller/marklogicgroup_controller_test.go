@@ -656,8 +656,12 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			}
 			Expect(k8sClient.Create(ctx, legacyDynamicSecret)).Should(Succeed())
 
-			clusterController := true
-			clusterOwnerRef := metav1.OwnerReference{APIVersion: "marklogic.progress.com/v1", Kind: "MarklogicCluster", Name: clusterName, UID: types.UID("cluster-secret-owner-uid"), Controller: &clusterController}
+			parent := &marklogicv1.MarklogicCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: dynamicNamespace},
+				Spec:       marklogicv1.MarklogicClusterSpec{Image: imageName, Auth: &marklogicv1.AdminAuth{SecretName: &adminSecretName}, MarkLogicGroups: []*marklogicv1.MarklogicGroups{{Name: "bootstrap", IsBootstrap: true, Replicas: ptr.To(int32(1)), GroupConfig: &marklogicv1.GroupConfig{Name: "Default"}}}},
+			}
+			Expect(k8sClient.Create(ctx, parent)).Should(Succeed())
+			clusterOwnerRef := *metav1.NewControllerRef(parent, marklogicv1.GroupVersion.WithKind("MarklogicCluster"))
 			mlGroup := &marklogicv1.MarklogicGroup{
 				TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"},
 				ObjectMeta: metav1.ObjectMeta{
@@ -672,7 +676,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					ClusterDomain: "cluster.local",
 					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicOwnerRef", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
-					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
+					BootstrapHost: "bootstrap-0.bootstrap." + dynamicNamespace + ".svc.cluster.local",
 					SecretName:    adminSecretName,
 				},
 			}
@@ -696,7 +700,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				hasClusterOwner := false
 				hasGroupOwner := false
 				for _, ownerRef := range reconciledSecret.OwnerReferences {
-					if ownerRef.Kind == "MarklogicCluster" && ownerRef.Name == clusterName {
+					if ownerRef.Kind == "MarklogicCluster" && ownerRef.Name == clusterName && ownerRef.UID == parent.UID {
 						hasClusterOwner = true
 					}
 					if ownerRef.Kind == "MarklogicGroup" {

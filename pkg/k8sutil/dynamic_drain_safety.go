@@ -28,11 +28,11 @@ func (oc *OperatorContext) workloadObserver() (mlmanage.WorkloadClient, error) {
 	if factory == nil {
 		factory = mlmanage.NewWorkloadClient
 	}
-	useTLS := group.Spec.Tls != nil && group.Spec.Tls.EnableOnDefaultAppServers
-	return factory(mlmanage.ClientOptions{
-		Host: group.Spec.BootstrapHost, Username: user, Password: password,
-		UseTLS: useTLS, InsecureSkipVerify: useTLS,
-	}), nil
+	opts, err := oc.dynamicManagementOptions(user, password)
+	if err != nil {
+		return nil, err
+	}
+	return factory(opts), nil
 }
 
 func (p *drainPass) retirementAPI() (mlmanage.HostRetirementClient, error) {

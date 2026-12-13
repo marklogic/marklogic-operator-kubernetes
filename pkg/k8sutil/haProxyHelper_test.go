@@ -3,8 +3,18 @@
 package k8sutil
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 )
@@ -54,6 +64,124 @@ func TestGenerateBackendConfigDoesNotAccumulatePathRules(t *testing.T) {
 	for _, path := range []string{"/admin", "/manage"} {
 		if strings.Count(generated, "http-request replace-path "+path) != 1 {
 			t.Errorf("expected exactly one path rewrite for %s", path)
+		}
+	}
+}
+
+func multiPathCluster(t *testing.T) *marklogicv1.MarklogicCluster {
+	cr := newReloadHarness(t).cc.MarklogicCluster.DeepCopy()
+	*cr.Spec.HAProxy.PathBasedRouting = true
+	cr.Spec.HAProxy.FrontendPort = 8080
+	cr.Spec.HAProxy.AppServers = []marklogicv1.AppServers{{Port: 8000, Path: "/console"}, {Port: 8081, TargetPort: 8000, Path: "/other"}, {Port: 8002, Path: "/manage"}}
+	return cr
+}
+
+func TestHAProxyMultiplePathsUseSelectedBackendHeader(t *testing.T) {
+	cr := multiPathCluster(t)
+	for i := 0; i < 2; i++ {
+		cfg := render(cr)
+		frontend, _, _ := strings.Cut(cfg, "\nbackend ")
+		if strings.Contains(frontend, "set-header X-ML-QC-Path") || !strings.Contains(frontend, "del-header X-ML-QC-Path") || !strings.Contains(frontend, "set-header X-ML-MNG-Path /manage") {
+			t.Fatal("ambiguous path leaked across routes or unique cross-application path lost")
+		}
+		for _, path := range []string{"/console", "/other"} {
+			if strings.Count(cfg, "http-request set-header X-ML-QC-Path "+path+"\n  http-request replace-path "+path) != 1 {
+				t.Fatalf("missing path-specific header for %s", path)
+			}
+		}
+		apps := cr.Spec.HAProxy.AppServers
+		apps[0], apps[1] = apps[1], apps[0]
+	}
+}
+
+func nestedPathCluster(t *testing.T) *marklogicv1.MarklogicCluster {
+	t.Helper()
+	cr := multiPathCluster(t)
+	cr.Spec.HAProxy.AppServers = []marklogicv1.AppServers{
+		{Port: 8000, Path: "/team"},
+		{Port: 8081, TargetPort: 8000, Path: "/team/a"},
+		{Port: 8082, TargetPort: 8000, Path: "/teama"},
+		{Port: 8083, TargetPort: 8000, Path: "/team/~user"},
+	}
+	return cr
+}
+
+func TestNestedRoutesKeepDistinctBackendsAndPreferSpecificPaths(t *testing.T) {
+	cr := nestedPathCluster(t)
+	for i := 0; i < 2; i++ {
+		cfg := render(cr)
+		for _, app := range cr.Spec.HAProxy.AppServers {
+			if strings.Count(cfg, "http-request set-header X-ML-QC-Path "+app.Path+"\n") != 1 {
+				t.Errorf("expected a distinct backend for %s", app.Path)
+			}
+		}
+		if strings.Index(cfg, "if { path /team/a }") >= strings.Index(cfg, "if { path /team }") {
+			t.Error("parent route shadows child route")
+		}
+		apps := cr.Spec.HAProxy.AppServers
+		apps[1], apps[2] = apps[2], apps[1]
+	}
+}
+
+// Drive the generated frontend and backends through a real HAProxy process.
+// Replace only the listener and Kubernetes endpoints with local test addresses.
+func testNestedPathTraffic(t *testing.T, binary string) {
+	cr := nestedPathCluster(t)
+	for _, group := range cr.Spec.MarkLogicGroups {
+		group.Replicas = new(int32)
+	}
+	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%s %s", r.Header.Get("X-ML-QC-Path"), r.URL.RequestURI())
+	}))
+	defer echo.Close()
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "proxy.sock")
+	config := generateHAProxyConfig(t.Context(), cr)
+	frontend := strings.Replace(generateFrontendConfig(cr, config), "bind :8080", "bind "+socket, 1)
+	backends := strings.ReplaceAll(generateBackendConfig(cr, config), "default-server check", "server echo "+echo.Listener.Addr().String())
+	file := filepath.Join(dir, "proxy.cfg")
+	cfg := "defaults\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n" + frontend + "\n" + backends
+	if err := os.WriteFile(file, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "-db", "-f", file)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); _ = cmd.Wait() }()
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
+			if err == nil || ctx.Err() != nil {
+				return conn, err
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}}
+	defer transport.CloseIdleConnections()
+	client := http.Client{Transport: transport, Timeout: 5 * time.Second}
+	for _, app := range cr.Spec.HAProxy.AppServers {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://proxy"+app.Path+"/v1/eval?q=1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-ML-QC-Path", "/untrusted")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 || string(body) != app.Path+" /v1/eval?q=1" {
+			t.Fatalf("path %s got %d %q, err=%v", app.Path, resp.StatusCode, body, err)
 		}
 	}
 }

@@ -727,3 +727,60 @@ func TestErrorLogPrintsEachDistinctErrorOncePerCategory(t *testing.T) {
 		t.Fatalf("expected 5 lines, got %d:\n%s", len(lines), output)
 	}
 }
+
+func TestRecoveryAndRollbackThrottleFailedReloads(t *testing.T) {
+	r := Reloader{Dir: testDir(t), Binary: "false"}
+	ctx := context.Background()
+	w := &watcher{r: r, boot: &BootWatcher{}, steady: &steadyReporter{}}
+	if !w.recoverInterrupted(ctx) {
+		t.Fatal("startup was delayed")
+	}
+	for name, data := range map[string]string{"active.cfg": "bad", "committed.cfg": "original", bootIDFile: "boot-1"} {
+		if err := r.write(name, []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.checkRestart()
+	if w.recoverInterrupted(ctx) || w.recovery.backoff != idleBackoffStart {
+		t.Fatal("missing CLI during recovery must trigger backoff")
+	}
+	if w.recoverInterrupted(ctx) || w.recovery.backoff != idleBackoffStart {
+		t.Fatal("repeated the restore during the delay")
+	}
+	w.recovery.retryAt = time.Time{}
+	if w.recoverInterrupted(ctx) || w.recovery.backoff != 2*idleBackoffStart {
+		t.Fatal("retry delay did not grow")
+	}
+	if err := r.write(bootIDFile, []byte("boot-2")); err != nil {
+		t.Fatal(err)
+	}
+	w.checkRestart()
+	if w.recovery.backoff != 0 {
+		t.Fatal("restart must clear recovery delay")
+	}
+	if err := r.clearRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	if !w.recoverInterrupted(ctx) {
+		t.Fatal("restored configuration did not resume processing")
+	}
+	c := candidate{phase: "rollback", transaction: "one", previous: []byte("old")}
+	w.processTransaction(ctx, c)
+	if w.rollback.backoff != idleBackoffStart {
+		t.Fatal("failed rollback must back off")
+	}
+	w.processTransaction(ctx, c)
+	if w.rollback.backoff != idleBackoffStart {
+		t.Fatal("rollback was repeated during delay")
+	}
+	w.rollback.retryAt = time.Time{}
+	w.processTransaction(ctx, c)
+	if w.rollback.backoff != 2*idleBackoffStart {
+		t.Fatal("rollback retry did not back off")
+	}
+	c.transaction = "two"
+	w.processTransaction(ctx, c)
+	if w.rollback.failedID != "two:rollback" || w.rollback.backoff != idleBackoffStart {
+		t.Fatal("new transaction inherited old delay")
+	}
+}

@@ -8,11 +8,22 @@ the administrator guide in [docs/volume-attributes-class.md](../docs/volume-attr
 Run the VAC suite only on an exclusive, disposable cluster: the e2e harness
 cleans CRDs and namespaces, which is unsafe on shared or demo clusters.
 
+## Offline scope checks
+
+Run `python3 test/scripts/check-scope-examples.py` from the repository root with
+Helm on PATH. It checks the documented install flags against the local chart in
+both install and upgrade mode, including the watch list, manager RBAC and metrics settings.
+
+Run `make test-haproxy-integration` with Docker to exercise the actual HAProxy
+binary. Alongside reload and recovery tests, this sends HTTP requests through
+nested routes to a local echo server and checks the forwarded path, query
+string and trusted console path header. It requires no Kubernetes cluster.
+
 ## Test suites
 
 | Package | Description |
 |---|---|
-| `test/e2e-helm` | **Namespace-scoped tests (default).** Operator installed via `helm install` with `scope.type=namespace`. Validates that Role/RoleBinding per watched namespace is sufficient and no ClusterRole is present. |
+| `test/e2e-helm` | **Namespace-scoped tests (default).** Operator installed via `helm install` with `scope.type=namespace`. Validates that Role/RoleBinding per watched namespace is sufficient and no manager ClusterRole is present. A separate ClusterRole allows storage reads. |
 | `test/e2e` | Cluster-scoped tests. Operator deployed via `make deploy` (kustomize, ClusterRole/ClusterRoleBinding). |
 
 ---
@@ -414,18 +425,18 @@ go test -v -count=1 -timeout 45m ./test/e2e-helm
 
 ### Watched namespaces
 
-The Helm chart is installed with:
+The default watch list below is the resolved value. The test harness escapes commas when passing it to Helm.
 
 ```
 scope.watchNamespaces=ml-ns-test,ml-ns-ednode,ml-ns-tls,ml-ns-tls-named,ml-ns-tls-ednode,ml-ns-haproxy-path,ml-ns-haproxy,ml-ns-log,ml-ns-resize-a,ml-ns-resize-b,ml-ns-vac,ml-ns-object-storage
 ```
 
-All test namespaces must appear in this list. The operator has no RBAC outside these namespaces.
+All test namespaces must appear in this list. The manager also receives a Role in the release namespace and read-only cluster access for storage validation.
 
 ### Run specific test types
 
 ```bash
-# RBAC validation (ClusterRole absent, Role/RoleBinding present per namespace)
+# RBAC validation (manager ClusterRole absent, Role/RoleBinding present per namespace)
 go test -v ./test/e2e-helm -count=1 -args --labels="type=rbac"
 
 # Namespace-scoped cluster reconciliation

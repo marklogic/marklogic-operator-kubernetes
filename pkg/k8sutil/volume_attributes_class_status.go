@@ -443,7 +443,7 @@ func (cc *ClusterContext) observeVolumeAttributesClasses() (reconcile.Result, er
 			}
 		case child.UID == "" || !metav1.IsControlledBy(child, cluster) || child.DeletionTimestamp != nil:
 			status.Reason, status.Message = "ChildUnverified", "Group identity, ownership or lifecycle could not be verified"
-		case !volumeAttributesClassSelectionsMatch(desired, child):
+		case !volumeAttributesClassSelectionsMatch(cluster, cluster.Spec.MarkLogicGroups[index], desired, child):
 			status.Reason, status.Message = "ChildSpecNotConverged", "Group VAC selection or replica count does not yet match the latest cluster spec"
 		default:
 			condition := meta.FindStatusCondition(child.Status.Conditions, VolumeAttributesClassSyncedCondition)
@@ -480,7 +480,7 @@ func (cc *ClusterContext) observeVolumeAttributesClasses() (reconcile.Result, er
 	return reconcile.Result{RequeueAfter: 30 * time.Second}, patchVolumeAttributesClassProgress(cc.Ctx, cc.Client, reader, cluster, observation, cc.Recorder)
 }
 
-func volumeAttributesClassSelectionsMatch(desired, current *marklogicv1.MarklogicGroup) bool {
+func volumeAttributesClassSelectionsMatch(cluster *marklogicv1.MarklogicCluster, entry *marklogicv1.MarklogicGroups, desired, current *marklogicv1.MarklogicGroup) bool {
 	selections := func(group *marklogicv1.MarklogicGroup) map[string]string {
 		classes := map[string]string{}
 		for _, template := range selectedVolumeAttributesClassTemplates(group) {
@@ -494,7 +494,16 @@ func volumeAttributesClassSelectionsMatch(desired, current *marklogicv1.Marklogi
 		}
 		return 1
 	}
-	return desired.Spec.Name == current.Spec.Name && replicas(desired) == replicas(current) && reflect.DeepEqual(selections(desired), selections(current))
+	if desired.Spec.Name != current.Spec.Name || desired.Spec.IsDynamic != current.Spec.IsDynamic || !reflect.DeepEqual(selections(desired), selections(current)) {
+		return false
+	}
+	if dynamicAutoscalingEnabled(entry.Dynamic) || dynamicAutoscalingEnabled(current.Spec.Dynamic) {
+		// The parent only seeds replicas. Verify the handover before using the
+		// child's replica count for the per-PVC completion check.
+		_, err := dynamicGroupReplicaIntent(cluster, entry, current)
+		return err == nil
+	}
+	return replicas(desired) == replicas(current)
 }
 
 func volumeAttributesClassChildCompletionMatches(group *marklogicv1.MarklogicGroup, progress *marklogicv1.VolumeAttributesClassStatus) bool {

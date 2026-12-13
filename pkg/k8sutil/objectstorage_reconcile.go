@@ -163,7 +163,7 @@ func (cc *ClusterContext) applyPendingPuts(ctx context.Context, cluster *marklog
 }
 
 func (cc *ClusterContext) newBootstrapCredentialClient(ctx context.Context, cluster *marklogicv1.MarklogicCluster) (mlmanage.CredentialClient, error) {
-	host, useTLS, err := bootstrapManagementEndpoint(cluster)
+	host, _, err := bootstrapManagementEndpoint(cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -175,14 +175,12 @@ func (cc *ClusterContext) newBootstrapCredentialClient(ctx context.Context, clus
 	if factory == nil {
 		factory = defaultCredentialClientFactory
 	}
-	credentialClient := factory(mlmanage.ClientOptions{
-		Host:     host,
-		Username: username,
-		Password: password,
-		UseTLS:   useTLS,
-		// Follows the existing Management API transport behavior for operator-managed certificates.
-		InsecureSkipVerify: useTLS,
-	})
+	tls, allowBasic := bootstrapManagementSettings(cluster)
+	opts, err := managementOptions(ctx, cc.objectStorageReader(), cluster.Namespace, host, username, password, tls, allowBasic)
+	if err != nil {
+		return nil, err
+	}
+	credentialClient := factory(opts)
 	if err := credentialClient.CheckBootstrapReady(ctx, host); err != nil {
 		return nil, err
 	}

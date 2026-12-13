@@ -25,6 +25,7 @@ const (
 func generateDynamicDrainHAProxyData(ctx context.Context, reader client.Reader, cluster *marklogicv1.MarklogicCluster) (map[string]string, bool, error) {
 	effective := cluster.DeepCopy()
 	committed := false
+	excluded := map[string]map[int]bool{}
 	for _, entry := range effective.Spec.MarkLogicGroups {
 		if entry == nil {
 			continue
@@ -32,6 +33,9 @@ func generateDynamicDrainHAProxyData(ctx context.Context, reader client.Reader, 
 		group := &marklogicv1.MarklogicGroup{}
 		if err := reader.Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: entry.Name}, group); err != nil {
 			if apierrors.IsNotFound(err) && !dynamicAutoscalingEnabled(entry.Dynamic) {
+				if entry.IsDynamic {
+					entry.Replicas = new(int32)
+				}
 				continue
 			}
 			return nil, false, fmt.Errorf("reading group %s retirement exclusion: %w", entry.Name, err)
@@ -43,12 +47,31 @@ func generateDynamicDrainHAProxyData(ctx context.Context, reader client.Reader, 
 			}
 			entry.Replicas = &replicas
 		}
+		if entry.IsDynamic {
+			if !group.Spec.IsDynamic || !metav1.IsControlledBy(group, cluster) || group.Spec.Name != entry.Name || entry.Replicas == nil {
+				return nil, false, fmt.Errorf("group %s dynamic routing identity or replicas cannot be verified", entry.Name)
+			}
+			if serves, _ := haproxyServesGroup(cluster, entry.Name); serves {
+				blocked, err := unjoinedDynamicBackends(ctx, reader, group, *entry.Replicas)
+				if err != nil {
+					return nil, false, err
+				}
+				excluded[entry.Name] = blocked
+			}
+		}
 		if group.Status.Dynamic == nil || group.Status.Dynamic.Drain == nil {
 			continue
 		}
 		d := group.Status.Dynamic.Drain
 		if !metav1.IsControlledBy(group, cluster) {
 			return nil, false, fmt.Errorf("group %s retirement ownership cannot be verified", entry.Name)
+		}
+		if ordinal, found := DynamicDrainExcludedOrdinal(group); found {
+			if excluded[entry.Name] == nil {
+				excluded[entry.Name] = map[int]bool{}
+			}
+			excluded[entry.Name][int(ordinal)] = true
+			committed = true
 		}
 		if !legacyDynamicDrain(d) {
 			if d.Target.ClusterUID != "" && d.Target.ClusterUID != string(cluster.UID) {
@@ -69,12 +92,51 @@ func generateDynamicDrainHAProxyData(ctx context.Context, reader client.Reader, 
 			entry.Replicas = &limit
 		}
 	}
-	cc := &ClusterContext{Ctx: ctx, Client: nil, APIReader: reader, MarklogicCluster: cluster}
-	excluded, err := cc.dynamicDrainHAProxyExclusions()
-	if err != nil {
-		return nil, false, err
+	return generateHAProxyConfigMapDataExcluding(ctx, effective, excluded), committed, nil
+}
+
+func routableDynamicMember(host marklogicv1.DynamicHostStatus) bool {
+	if host.PodUID == "" || host.PodUID != host.MemberPodUID || host.PendingInit != nil {
+		return false
 	}
-	return generateHAProxyConfigMapDataExcluding(ctx, effective, excluded), committed || len(excluded) > 0, nil
+	switch host.State {
+	case dynamicHostStateJoined, dynamicHostStateRejoined, dynamicHostStateRetained:
+		return true
+	}
+	return false
+}
+
+// Headless DNS publishes unready Pods. Require both a joined member and a
+// live, ready Pod with the same UID before adding the ordinal to either frontend.
+func unjoinedDynamicBackends(ctx context.Context, reader client.Reader, group *marklogicv1.MarklogicGroup, replicas int32) (map[int]bool, error) {
+	blocked := map[int]bool{}
+	for ordinal := 0; ordinal < int(replicas); ordinal++ {
+		blocked[ordinal] = true
+	}
+	if group.Status.Dynamic == nil || group.DeletionTimestamp != nil || replicas == 0 {
+		return blocked, nil
+	}
+	members := map[string]string{}
+	for _, host := range group.Status.Dynamic.Hosts {
+		if routableDynamicMember(host) {
+			members[host.PodName] = host.PodUID
+		}
+	}
+	if len(members) == 0 {
+		return blocked, nil
+	}
+	pods := &corev1.PodList{}
+	if err := reader.List(ctx, pods, client.InNamespace(group.Namespace), client.MatchingLabels(getSelectorLabelsByComponent(group.Name, true))); err != nil {
+		return nil, fmt.Errorf("checking dynamic backend Pods for %s: %w", group.Name, err)
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		ordinal := podOrdinal(pod.Name)
+		if pod.UID != "" && members[pod.Name] == string(pod.UID) && pod.DeletionTimestamp == nil && isPodLocallyReady(pod) && pod.Name == fmt.Sprintf("%s-%d", group.Name, ordinal) {
+			delete(blocked, int(ordinal))
+		}
+	}
+	return blocked, nil
 }
 
 func (oc *OperatorContext) retirementClient() (mlmanage.HostRetirementClient, error) {
@@ -86,11 +148,11 @@ func (oc *OperatorContext) retirementClient() (mlmanage.HostRetirementClient, er
 	if factory == nil {
 		factory = mlmanage.NewHostRetirementClient
 	}
-	useTLS := oc.MarklogicGroup.Spec.Tls != nil && oc.MarklogicGroup.Spec.Tls.EnableOnDefaultAppServers
-	return factory(mlmanage.ClientOptions{
-		Host: oc.MarklogicGroup.Spec.BootstrapHost, Username: user, Password: password,
-		UseTLS: useTLS, InsecureSkipVerify: useTLS,
-	}), nil
+	opts, err := oc.dynamicManagementOptions(user, password)
+	if err != nil {
+		return nil, err
+	}
+	return factory(opts), nil
 }
 
 func (oc *OperatorContext) ensureDynamicRetirementPVCs(reader client.Reader, sts *appsv1.StatefulSet, pod *corev1.Pod) (bool, error) {

@@ -112,12 +112,7 @@ func (e *CredentialError) IsTransport() bool { return e.StatusCode == 0 }
 
 // NewCredentialClient returns a client sharing the Management API authentication and transport settings.
 func NewCredentialClient(opts ClientOptions) CredentialClient {
-	return &managementClient{
-		baseURL:    buildBaseURL(opts.Host, opts.UseTLS),
-		username:   opts.Username,
-		password:   opts.Password,
-		httpClient: buildHTTPClient(opts),
-	}
+	return newManagementClient(opts)
 }
 
 func (c *managementClient) CheckBootstrapReady(ctx context.Context, bootstrapHost string) error {

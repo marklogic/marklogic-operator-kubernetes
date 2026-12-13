@@ -5,10 +5,13 @@ package mlmanage
 import (
 	"context"
 	"crypto"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -537,7 +540,7 @@ func TestDoJSONAuthenticationChallenges(t *testing.T) {
 			}))
 			defer server.Close()
 
-			client := &managementClient{baseURL: server.URL, username: "user", password: "password", httpClient: server.Client()}
+			client := &managementClient{allowBasicAuth: true, baseURL: server.URL, username: "user", password: "password", httpClient: server.Client()}
 			_, _, err := client.doJSON(context.Background(), http.MethodPost, "/manage/v2/groups", nil, map[string]string{"group-name": "DynamicEval"}, http.StatusCreated)
 			if tt.reject {
 				if err == nil || !strings.Contains(err.Error(), "status 401") {
@@ -1185,5 +1188,101 @@ func TestJoinDynamicHostErrorsAfterSendIdentifyTheInitOperation(t *testing.T) {
 	client := &managementClient{baseURL: "http://management.example.test", httpClient: http.DefaultClient}
 	if err := client.JoinDynamicHost(context.Background(), "node-1.example.test", "not-an-ip", "token"); err == nil || strings.Contains(err.Error(), "/admin/v1/init") {
 		t.Fatalf("a request that was never sent must not look like an init outcome: %v", err)
+	}
+}
+
+func TestManagementAuthenticationRequiresExplicitBasic(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get("Authorization") != "" {
+			t.Error("unexpected authentication retry")
+		}
+		w.Header().Set("WWW-Authenticate", `Basic realm="public"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	opts := ClientOptions{Host: strings.TrimPrefix(server.URL, "http://"), Username: "user", Password: "test"}
+	for _, c := range []*managementClient{NewClient(opts).(*managementClient), NewCredentialClient(opts).(*managementClient), newWorkloadClient(opts).manage} {
+		resp, err := c.doRequestWithAuth(context.Background(), http.MethodGet, c.baseURL, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("got %d", resp.StatusCode)
+		}
+	}
+	if calls != 3 {
+		t.Fatalf("expected one request per client, got %d", calls)
+	}
+}
+
+func TestPinnedJoinVerifiesDNSNameAndConfiguredCA(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "example.com:8001" || r.TLS.ServerName != "example.com" {
+			t.Error("wrong join identity")
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	for _, tc := range []struct {
+		name  string
+		roots *x509.CertPool
+		ok    bool
+	}{
+		{"example.com", roots, true}, {"wrong.invalid", roots, false}, {"example.com", x509.NewCertPool(), false},
+	} {
+		c := newManagementClient(ClientOptions{Host: "bootstrap", UseTLS: true, RootCAs: tc.roots, InsecureSkipVerify: true})
+		tr := c.httpClient.Transport.(*http.Transport)
+		tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if address != "192.0.2.1:8001" {
+				return nil, fmt.Errorf("unexpected destination %s", address)
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+		}
+		err := c.JoinDynamicHost(context.Background(), tc.name, "192.0.2.1", "test")
+		var tlsErr *tls.CertificateVerificationError
+		if tc.ok && err != nil || !tc.ok && !errors.As(err, &tlsErr) {
+			t.Fatalf("host=%s success=%t error=%v", tc.name, tc.ok, err)
+		}
+		if tr.TLSClientConfig.ServerName != "" {
+			t.Fatal("join changed shared TLS settings")
+		}
+	}
+}
+
+func TestManagementSelfSignedBasicDoesNotFollowRedirects(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/manage/v2/groups" {
+			t.Error("management request followed a redirect")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		user, password, ok := r.BasicAuth()
+		if !ok {
+			w.Header().Set("WWW-Authenticate", `Basic realm="manage"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if user != "user" || password != "test" {
+			t.Error("unexpected credentials")
+		}
+		http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	c := newManagementClient(ClientOptions{
+		Host: strings.TrimPrefix(server.URL, "https://"), Username: "user", Password: "test",
+		UseTLS: true, InsecureSkipVerify: true, AllowBasicAuth: true,
+	})
+	resp, err := c.doRequestWithAuth(t.Context(), http.MethodPost, c.baseURL+"/manage/v2/groups", nil, []byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("got %d, expected the original redirect response", resp.StatusCode)
 	}
 }

@@ -179,6 +179,30 @@ func TestAutoscalingRoutingAndClusterSummary(t *testing.T) {
 	})
 	sibling.Status.Dynamic.DesiredReplicas = 2
 	reader := fake.NewClientBuilder().WithScheme(drainTestScheme(t)).WithObjects(group, sibling).Build()
+	initial, _, err := generateDynamicDrainHAProxyData(context.Background(), reader, cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(initial["haproxy.cfg"], ".ml.svc.") {
+		t.Fatal("unjoined groups must have no routes")
+	}
+	before := DynamicDrainWatchKey(group)
+	for _, g := range []*ml.MarklogicGroup{group, sibling} {
+		for i := 0; i < int(*g.Spec.Replicas); i++ {
+			pod := readyDynamicPod(fmt.Sprintf("%s-%d", g.Name, i))
+			pod.Labels = getSelectorLabelsByComponent(g.Name, true)
+			if err := reader.Create(context.Background(), pod); err != nil {
+				t.Fatal(err)
+			}
+			g.Status.Dynamic.Hosts = append(g.Status.Dynamic.Hosts, ml.DynamicHostStatus{PodName: pod.Name, PodUID: string(pod.UID), MemberPodUID: string(pod.UID), State: dynamicHostStateJoined})
+		}
+		if err := reader.Update(context.Background(), g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if before == DynamicDrainWatchKey(group) {
+		t.Fatal("join must wake the cluster controller")
+	}
 	data, _, err := generateDynamicDrainHAProxyData(context.Background(), reader, cluster)
 	if err != nil {
 		t.Fatal(err)
@@ -189,12 +213,28 @@ func TestAutoscalingRoutingAndClusterSummary(t *testing.T) {
 			t.Fatalf("autoscaled HTTP/TCP backend missing %s: %s", name, config)
 		}
 	}
+	if !strings.Contains(config, "other-1.other.ml.svc.") || strings.Contains(config, "other-1.dynamic.ml.svc.") {
+		t.Fatal("each TCP backend must use its own group service")
+	}
 	if strings.Contains(config, "dynamic-8000-3") || strings.Contains(config, "other-8000-2") || *entry.Replicas != 1 {
 		t.Fatal("routing exceeded child intent or changed parent seed")
 	}
 	condition, _ := dynamicScaleInBlockedCondition(cluster, []ml.MarklogicGroup{*group, *sibling})
 	if condition.Status != metav1.ConditionFalse {
 		t.Fatalf("stale parent seed must not mark HPA status unobserved: %+v", condition)
+	}
+	group.Status.Dynamic.Hosts[2].MemberPodUID = "previous"
+	group.Status.Dynamic.Hosts[1].State = dynamicHostStatePending
+	if err := reader.Update(context.Background(), group); err != nil {
+		t.Fatal(err)
+	}
+	filtered, _, err := generateDynamicDrainHAProxyData(context.Background(), reader, cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := filtered["haproxy.cfg"]
+	if strings.Contains(routes, "dynamic-1.dynamic.") || strings.Contains(routes, "dynamic-2.dynamic.") || !strings.Contains(routes, "dynamic-0.dynamic.") || !strings.Contains(routes, "other-1.other.") {
+		t.Fatal("replacement or pending pod was routed, or healthy members were excluded")
 	}
 	group.Spec.Dynamic = nil
 	if err := reader.Update(context.Background(), group); err != nil {
@@ -277,5 +317,55 @@ func TestAutoscalingDrainIgnoresParentSeedWithoutBypassingSafety(t *testing.T) {
 				h.runUntil(ml.DynamicDrainPhaseCompleted, 3)
 			})
 		}
+	}
+}
+
+func TestDynamicRoutingAfterCancellationRequiresCurrentReadyMember(t *testing.T) {
+	cluster := drainCluster(true)
+	cluster.Spec.HAProxy.PathBasedRouting = ptr.To(false)
+	cluster.Spec.HAProxy.AppServers = []ml.AppServers{{Port: 8000}}
+	cluster.Spec.HAProxy.TcpPorts = &ml.Tcpports{Enabled: true, Ports: []ml.TcpPort{{Port: 7997}}}
+	cluster.Spec.MarkLogicGroups[0].Replicas = ptr.To(int32(1))
+	for _, tc := range []struct {
+		name, state                     string
+		ready, replaced, draining, want bool
+	}{
+		{"cancel before join", dynamicHostStatePending, true, false, false, false},
+		{"active drain", dynamicHostStateJoined, true, false, true, false},
+		{"not ready", dynamicHostStateJoined, false, false, false, false},
+		{"same name replacement", dynamicHostStateJoined, true, true, false, false},
+		{"restored", dynamicHostStateJoined, true, false, false, true},
+		{"rejoined", dynamicHostStateRejoined, true, false, false, true},
+		{"retained PVC", dynamicHostStateRetained, true, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := readyDynamicPod("dynamic-0")
+			if !tc.ready {
+				pod.Status.Conditions = nil
+			}
+			uid := string(pod.UID)
+			if tc.replaced {
+				pod.UID = "replacement"
+			}
+			group := &ml.MarklogicGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: "dynamic", Namespace: cluster.Namespace, UID: "group", OwnerReferences: []metav1.OwnerReference{marklogicClusterAsOwner(cluster)}},
+				Spec:       ml.MarklogicGroupSpec{IsDynamic: true, Name: "dynamic", Replicas: ptr.To(int32(1))},
+			}
+			drain := &ml.DynamicDrainStatus{OperationID: "test", Phase: ml.DynamicDrainPhaseCancelled, Target: ml.DynamicDrainTarget{PodName: pod.Name}}
+			if tc.draining {
+				drain.Phase = ml.DynamicDrainPhaseDrainingHAProxy
+			}
+			group.Status.Dynamic = &ml.DynamicGroupStatus{Drain: drain, Hosts: []ml.DynamicHostStatus{{State: tc.state, PodName: pod.Name, PodUID: uid, MemberPodUID: uid}}}
+			reader := fake.NewClientBuilder().WithScheme(drainTestScheme(t)).WithObjects(group, pod).Build()
+			data, active, err := generateDynamicDrainHAProxyData(context.Background(), reader, cluster)
+			if err != nil || active != tc.draining {
+				t.Fatalf("active drain=%t err=%v", active, err)
+			}
+			for _, name := range []string{"dynamic-8000-0", "dynamic-7997-0"} {
+				if strings.Contains(data["haproxy.cfg"], name) != tc.want {
+					t.Errorf("backend %s: expected routed=%t", name, tc.want)
+				}
+			}
+		})
 	}
 }

@@ -26,7 +26,7 @@ This operator supports MarkLogic 11.1 or later.
 The MarkLogic Operator can be deployed in two modes:
 
 - **Cluster-Scoped (Default)**: Watches and manages MarkLogic resources across all namespaces in the cluster
-- **Namespace-Scoped**: Watches and manages MarkLogic resources only in a specific namespace
+- **Namespace-Scoped**: Watches and manages MarkLogic resources in selected namespaces
 
 For detailed information on scope configuration, see [Operator Scope Configuration](./docs/operator-scope-configuration.md).
 
@@ -39,35 +39,38 @@ helm repo add marklogic-operator https://marklogic.github.io/marklogic-operator-
 helm repo update
 ```
 
-2. Install or upgrade the Helm Chart for MarkLogic Operator: 
+2. For a new installation, choose one scope below. For an existing release, review [Upgrading from 1.3.x](#upgrading-from-13x) and the [object storage upgrade sequence](#configure-object-storage-credentials) first.
 
 **For cluster-scoped deployment (default - watches all namespaces):**
 ```sh
 helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-operator-system --create-namespace
 ```
 
-**For namespace-scoped deployment (watches only a specific namespace):**
+**For namespace-scoped deployment, choose one example.**
+
+Namespace scope requires `metrics.secure=false`. This exposes unauthenticated HTTP metrics on port 8080. Restrict access to trusted scrapers. Cluster scope defaults to authenticated HTTPS on port 8443. Create any additional watched namespaces first. Helm creates Roles and RoleBindings in those namespaces and the release namespace, which the manager always includes in its cache for leader election. Installation also requires cluster permissions for CRDs and storage read access.
+
 ```sh
 # Watch the same namespace where operator is deployed
-helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-prod --create-namespace --set scope.type=namespace
+helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-prod --create-namespace --set scope.type=namespace --set metrics.secure=false
 
 # Or watch a different namespace
-helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-operator-system --create-namespace --set scope.type=namespace --set scope.watchNamespaces=marklogic-prod
+helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-operator-system --create-namespace --set scope.type=namespace --set metrics.secure=false --set scope.watchNamespaces=marklogic-prod
 
 # Or watch multiple namespaces
-helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-operator-system --create-namespace --set scope.type=namespace --set scope.watchNamespaces="prod,staging,dev"
+helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-operator-system --create-namespace --set scope.type=namespace --set metrics.secure=false --set 'scope.watchNamespaces=prod\,staging\,dev'
 ```
 
 See [Operator Scope Configuration](./docs/operator-scope-configuration.md) for more deployment options and examples.
 
-3. Make sure the Marklogic Operator pod is running:
+3. Check the operator pod in the release namespace. Substitute `marklogic-prod` for the same-namespace example.
 ```sh
 kubectl get pods -n marklogic-operator-system 
 ```
 
 4. Use this command to verify CRDs are correctly installed:
 ```sh
-kubectl get crd -n marklogic-operator-system | grep 'marklogic'
+kubectl get crd | grep 'marklogic'
 ```
 
 ### Upgrading from 1.3.x
@@ -128,6 +131,10 @@ covers requirements, state transitions, checkpoints, recovery, diagnostics and
 validation boundaries.
 
 ### HAProxy configuration hot reload
+
+With HAProxy enabled, set `spec.haproxy.replicas` to at least one or omit it for the
+default of one. A non-positive value reports a failed reload and leaves any existing
+Deployment unchanged. Correct the replica count before retrying dynamic scale-in.
 
 HAProxy uses a pod-local sidecar for validated master-worker reloads by default;
 the operator does not require `pods/exec`, and no additional field is needed.
@@ -196,11 +203,28 @@ pod's entry in the `marklogic-haproxy-reload-status` ConfigMap. Reports include 
 identity and fresh, verified process observations; a missing or stale report is not
 proof that connections have finished.
 
+**Path-based routing.** More specific paths take precedence over their parent
+paths. When several paths share a console, admin or management port, the
+selected backend sets its corresponding path header. TCP listeners that span
+multiple groups resolve each Pod through its own group Service.
+
+**Dynamic scale-out.** HAProxy adds HTTP and TCP backends only for ready Pods
+whose current UID matches the recorded MarkLogic membership. A replacement Pod
+must establish membership before it can receive new traffic. Verify the group
+host records and the committed HAProxy configuration after scaling.
+
 **Dynamic scale-in.** A durable operation drains one highest-ordinal pod at a time,
 independently of busy lower ordinals. It verifies HAProxy exclusion and natural
 old-worker completion, then checks host-specific requests and queued/executing
-Task Server work through the bootstrap Management API on port 8002 using Basic
-or Digest authentication.
+Task Server work through the bootstrap Management API on port 8002.
+The operator prefers Digest. It accepts a Basic challenge only for a bootstrap
+server configured for path-based routing. Before upgrading a custom Basic-only
+server, confirm that configuration or enable Digest. Use TLS with a trusted CA
+to protect credentials. When TLS is enabled, the operator reads `cacert.pem`
+from the configured `caSecretName` and verifies the Pod DNS name, including
+when joining by Pod IP. An invalid or missing configured CA blocks the request.
+The bootstrap and joining servers can use separate CA Secrets. Without a
+configured CA, self-signed deployments still skip certificate verification.
 Fresh identity, workload and routing checks precede irreversible actions; unavailable
 evidence never means idle. EmptyDir membership is removed and absence confirmed;
 PVC-backed membership and PVC contents are retained, with `Retain` policies and
@@ -319,12 +343,12 @@ After fixing an external problem, such as MarkLogic privileges, retry a failed p
 **Install and upgrade:** the expanded `MarklogicCluster` schema must be established before an operator that reconciles `spec.objectStorage` starts, because an older schema prunes the new status fields.
 
 * **Fresh Helm install:** run `helm install` as usual; the chart creates its CRDs with the correct release ownership. Do not pre-apply a rendered CRD with `kubectl apply` on a fresh install: Helm then refuses to adopt it because the `meta.helm.sh/release-name` and `meta.helm.sh/release-namespace` annotations are missing.
-* **Helm upgrade of an existing release:** stop the old operator, apply the new CRD, wait until it is established, then upgrade (the upgrade restores the operator's replicas):
+* **Helm upgrade of an existing release:** Prepare a reviewed 1.4.0 values file that preserves the release scope, watch list, metrics settings, image overrides and other customizations. Use the same release name and namespace. Review field ownership conflicts before forcing any changes. Then stop the old operator, apply the new CRD, wait until it is established, then upgrade (the upgrade restores the operator's replicas):
 ```sh
 kubectl -n <operator-namespace> scale deployment <operator-deployment> --replicas=0
-helm template <release> <chart> -n <operator-namespace> --show-only templates/marklogiccluster-crd.yaml | kubectl apply --server-side --force-conflicts -f -
+helm template <release> <chart> -n <operator-namespace> -f reviewed-values.yaml --show-only templates/marklogiccluster-crd.yaml | kubectl apply --server-side --force-conflicts -f -
 kubectl wait --for=condition=Established crd/marklogicclusters.marklogic.progress.com --timeout=60s
-helm upgrade <release> <chart> -n <operator-namespace>
+helm upgrade <release> <chart> -n <operator-namespace> -f reviewed-values.yaml
 ```
 Server-side apply keeps the Helm ownership annotations already on the CRD.
 * **Kustomize:** apply the CRD layer, wait, then apply the manager layer:

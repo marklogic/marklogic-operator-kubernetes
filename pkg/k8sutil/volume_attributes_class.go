@@ -276,6 +276,11 @@ func (oc *OperatorContext) ReconcileVolumeAttributesClasses() (reconcile.Result,
 	}
 	for _, target := range targets {
 		attempted, err := oc.reconcileBoundVolumeAttributesClass(statefulSet, target.template, target.ordinal, target.claim)
+		// The progress observer reports missing classes and unsupported APIs.
+		// Keep the scheduled retry and preserve errors from other claims.
+		if failure, ok := err.(*volumeAttributesClassValidationError); ok && !attempted && volumeAttributesClassProvisioningFallback(failure) {
+			continue
+		}
 		if err != nil {
 			failures = append(failures, &volumeAttributesClassClaimError{name: target.claim.Name, err: err})
 		}

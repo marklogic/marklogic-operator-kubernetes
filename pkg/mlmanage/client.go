@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -50,7 +51,10 @@ type ClientOptions struct {
 	Password           string
 	UseTLS             bool
 	InsecureSkipVerify bool
-	HTTPClient         *http.Client
+	RootCAs            *x509.CertPool
+	// AllowBasicAuth is only for bootstrap servers configured for Basic authentication.
+	AllowBasicAuth bool
+	HTTPClient     *http.Client
 }
 
 type HostStatus struct {
@@ -101,18 +105,24 @@ type OAuthAppServerConfig struct {
 }
 
 type managementClient struct {
-	baseURL    string
-	username   string
-	password   string
-	httpClient *http.Client
+	allowBasicAuth bool
+	baseURL        string
+	username       string
+	password       string
+	httpClient     *http.Client
 }
 
 func NewClient(opts ClientOptions) Client {
+	return newManagementClient(opts)
+}
+
+func newManagementClient(opts ClientOptions) *managementClient {
 	return &managementClient{
-		baseURL:    buildBaseURL(opts.Host, opts.UseTLS),
-		username:   opts.Username,
-		password:   opts.Password,
-		httpClient: buildHTTPClient(opts),
+		allowBasicAuth: opts.AllowBasicAuth,
+		baseURL:        buildBaseURL(opts.Host, opts.UseTLS),
+		username:       opts.Username,
+		password:       opts.Password,
+		httpClient:     buildHTTPClient(opts),
 	}
 }
 
@@ -122,9 +132,10 @@ func buildHTTPClient(opts ClientOptions) *http.Client {
 	}
 	transport := &http.Transport{}
 	if opts.UseTLS {
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: opts.InsecureSkipVerify}
+		transport.TLSClientConfig = &tls.Config{RootCAs: opts.RootCAs, InsecureSkipVerify: opts.InsecureSkipVerify && opts.RootCAs == nil}
 	}
-	return &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	// Management credentials and join tokens are scoped to the requested endpoint.
+	return &http.Client{Timeout: 15 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func buildBaseURL(host string, useTLS bool) string {
@@ -437,6 +448,13 @@ func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP,
 	if podIP != "" {
 		req.Host = net.JoinHostPort(host, "8001")
 		pinnedClient := *httpClient
+		// Pin the connection to the observed Pod IP while authenticating its DNS identity.
+		if tr, ok := httpClient.Transport.(*http.Transport); ok && scheme == "https" && tr.TLSClientConfig != nil && !tr.TLSClientConfig.InsecureSkipVerify {
+			pinned := tr.Clone()
+			pinned.TLSClientConfig.ServerName = host
+			pinnedClient.Transport = pinned
+			defer pinned.CloseIdleConnections()
+		}
 		pinnedClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		httpClient = &pinnedClient
 	}
@@ -824,7 +842,7 @@ func (c *managementClient) doRequestWithAuth(ctx context.Context, method, endpoi
 			break
 		}
 	}
-	if digestHeader == "" && !basicOffered {
+	if digestHeader == "" && (!basicOffered || !c.allowBasicAuth) {
 		return resp, nil
 	}
 	if closeErr := resp.Body.Close(); closeErr != nil {
