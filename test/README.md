@@ -70,6 +70,13 @@ whose current context matches its profile. The focused object-storage target
 below creates this isolated kubeconfig automatically. The other targets,
 including `e2e-test-upgrade-*`, still require it to be prepared by the caller.
 
+For Jenkins Minikube fresh installs, `E2E_SCOPE=cluster` and `E2E_SCOPE=both`
+give the standard cluster suite a 120-minute Go test timeout to accommodate
+the HPA and drain scenarios. The Helm namespace suite keeps its 60-minute
+default, and focused and upgrade runs keep their existing timeouts. Local
+cluster runs default to 60 minutes; to reproduce the Jenkins cluster budget,
+run `make e2e-test-cluster E2E_TEST_TIMEOUT=120m`.
+
 `e2e-setup-minikube` and `e2e-cleanup-minikube` also accept `MINIKUBE_REUSE`
 (default: `false`). With `MINIKUBE_REUSE=true`, setup only starts the profile if
 it isn't already running (skipping delete/recreate), and cleanup leaves it

@@ -634,9 +634,11 @@ pipeline {
                     def istioGoTestOverride = goTestOverride("test/test_results/e2e-istio-${clusterMinikubeProfile}.xml")
                     def candidateOperatorImage = "${operatorRepo}:${VERSION}-candidate"
                     def operatorImage = params.E2E_INSTALL_MODE == 'upgrade' ? candidateOperatorImage : "${operatorRepo}:${VERSION}"
+                    // The full suite includes long-running HPA and drain scenarios at Minikube's default parallelism of one.
+                    def clusterTimeoutOverride = clusterScope == 'cluster' ? 'E2E_TEST_TIMEOUT=120m ' : ''
                     def clusterTestCommand = params.E2E_INSTALL_MODE == 'upgrade'
                         ? "make e2e-test-upgrade-cluster IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${candidateOperatorImage} MINIKUBE_PROFILE=${clusterMinikubeProfile} ${clusterUpgradeGoTestOverride}"
-                        : "make e2e-test-${clusterScope} IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${clusterMinikubeProfile} ${clusterGoTestOverride}"
+                        : "make e2e-test-${clusterScope} IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${clusterMinikubeProfile} ${clusterTimeoutOverride}${clusterGoTestOverride}"
                     def namespaceTestCommand = params.E2E_INSTALL_MODE == 'upgrade'
                         ? "make e2e-test-upgrade-helm-namespace IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${candidateOperatorImage} MINIKUBE_PROFILE=${namespaceMinikubeProfile} ${namespaceUpgradeGoTestOverride}"
                         : "make e2e-test-helm-namespace IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${namespaceMinikubeProfile} ${namespaceGoTestOverride}"
