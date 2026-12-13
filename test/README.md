@@ -72,10 +72,13 @@ including `e2e-test-upgrade-*`, still require it to be prepared by the caller.
 
 For Jenkins Minikube fresh installs, `E2E_SCOPE=cluster` and `E2E_SCOPE=both`
 give the standard cluster suite a 120-minute Go test timeout to accommodate
-the HPA and drain scenarios. The Helm namespace suite keeps its 60-minute
-default, and focused and upgrade runs keep their existing timeouts. Local
-cluster runs default to 60 minutes; to reproduce the Jenkins cluster budget,
-run `make e2e-test-cluster E2E_TEST_TIMEOUT=120m`.
+the HPA and drain scenarios. Jenkins cluster upgrade runs reuse that suite after
+upgrading, so they use `E2E_TEST_TIMEOUT=120m` for the reused suite and
+`E2E_UPGRADE_CLUSTER_TEST_TIMEOUT=150m` for the whole upgrade test. The Helm
+namespace suite and namespace upgrade run keep their 60- and 75-minute
+defaults, and focused runs keep their existing timeouts. Local cluster runs
+default to 60 minutes; to reproduce the Jenkins cluster budget, run
+`make e2e-test-cluster E2E_TEST_TIMEOUT=120m`.
 
 `e2e-setup-minikube` and `e2e-cleanup-minikube` also accept `MINIKUBE_REUSE`
 (default: `false`). With `MINIKUBE_REUSE=true`, setup only starts the profile if

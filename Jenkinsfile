@@ -636,8 +636,10 @@ pipeline {
                     def operatorImage = params.E2E_INSTALL_MODE == 'upgrade' ? candidateOperatorImage : "${operatorRepo}:${VERSION}"
                     // The full suite includes long-running HPA and drain scenarios at Minikube's default parallelism of one.
                     def clusterTimeoutOverride = clusterScope == 'cluster' ? 'E2E_TEST_TIMEOUT=120m ' : ''
+                    // The upgrade test reruns the full suite after upgrading, so its outer budget must exceed the inner one.
+                    def clusterUpgradeTimeoutOverride = 'E2E_TEST_TIMEOUT=120m E2E_UPGRADE_CLUSTER_TEST_TIMEOUT=150m '
                     def clusterTestCommand = params.E2E_INSTALL_MODE == 'upgrade'
-                        ? "make e2e-test-upgrade-cluster IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${candidateOperatorImage} MINIKUBE_PROFILE=${clusterMinikubeProfile} ${clusterUpgradeGoTestOverride}"
+                        ? "make e2e-test-upgrade-cluster IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${candidateOperatorImage} MINIKUBE_PROFILE=${clusterMinikubeProfile} ${clusterUpgradeTimeoutOverride}${clusterUpgradeGoTestOverride}"
                         : "make e2e-test-${clusterScope} IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${clusterMinikubeProfile} ${clusterTimeoutOverride}${clusterGoTestOverride}"
                     def namespaceTestCommand = params.E2E_INSTALL_MODE == 'upgrade'
                         ? "make e2e-test-upgrade-helm-namespace IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${candidateOperatorImage} MINIKUBE_PROFILE=${namespaceMinikubeProfile} ${namespaceUpgradeGoTestOverride}"
