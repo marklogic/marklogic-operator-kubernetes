@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Progress Software Corporation and/or its subsidiaries or affiliates. All Rights Reserved.
 """Read-only checks between operator installations on the dedicated Jenkins EKS cluster."""
 
+import json
 import re
 import subprocess
 import sys
@@ -17,11 +18,28 @@ non-istio-test loki grafana
 PREFIXES = ("ml-ns-", "mlop-upg-", "ml-upg-", "ml-dynamic-", "ml-resize-", "ml-vac",
             "ml-object-storage", "ml-cluster-test", "log-test")
 OPERATORS = ("marklogic-operator", "mlop-upg-")
+MANAGER = "marklogic-operator-controller-manager"
 
 
 def read(*args):
     # Jenkins still runs Python 3.6, before the text keyword was added.
     return subprocess.check_output(args, universal_newlines=True, timeout=45).strip()
+
+
+def operator_deployments():
+    # A namespace-scoped installation may use an arbitrary Helm release name.
+    # A dormant manager can restart as soon as this build scales up workers.
+    result = read("kubectl", "get", "deployments", "-A", "--field-selector=metadata.name=" + MANAGER,
+                  "-o", "json")
+    for deployment in json.loads(result)["items"]:
+        metadata = deployment["metadata"]
+        description = "deployment/{}/{}".format(metadata["namespace"], metadata["name"])
+        annotations = metadata.get("annotations") or {}
+        release = annotations.get("meta.helm.sh/release-name", "")
+        # Only log a plausible Helm name, never arbitrary annotations or pod configuration.
+        if re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,52}", release):
+            description += " (Helm release {})".format(release)
+        yield description
 
 
 def pending(expected):
@@ -41,10 +59,7 @@ def pending(expected):
     for name in read("kubectl", "get", "clusterroles,clusterrolebindings", "-o", "name").split():
         if name.split("/")[-1].startswith(OPERATORS):
             leftovers.append(name)
-    deployments = read("kubectl", "get", "deployments", "-A", "-o",
-                       "jsonpath={.items[*].metadata.name}").split()
-    if "marklogic-operator-controller-manager" in deployments:
-        leftovers.append("operator deployment")
+    leftovers.extend(operator_deployments())
     # Helm deliberately keeps these definitions. Empty CRDs may be adopted by the next release.
     for crd in CRDS:
         state = read("kubectl", "get", "crd", crd, "--ignore-not-found", "-o",

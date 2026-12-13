@@ -244,6 +244,10 @@ test namespaces, Helm releases, cluster RBAC and MarkLogic custom resources.
 Both preflight and upgrade cleanup explicitly request every release status
 across namespaces, including pending installs, upgrades and rollbacks.
 Jenkins logs the Helm version during preflight. A failed list operation stops the check.
+For a conflicting operator, the check reports its Deployment namespace, name
+and Helm release name when available. Zero ready replicas can mean the workers
+are idle. Scaling up may restart that operator. Confirm ownership before retiring
+an installation, or use a separate dedicated test cluster.
 Empty retained CRDs are allowed. If teardown takes more than five minutes,
 inspect the reported resources before retrying. A read error or dirty cluster
 blocks the next install. An ordinary test failure still fails the build, but

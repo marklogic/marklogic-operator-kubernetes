@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Progress Software Corporation and/or its subsidiaries or affiliates. All Rights Reserved.
 """Offline tests. Only the optional Helm flag check invokes a CLI, with --help."""
+import json
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,10 @@ class BoundaryTest(unittest.TestCase):
                 return "expected"
             if args[:3] == ("kubectl", "get", "crd"):
                 return data.get("definition", args[3])
+            if args[:3] == ("kubectl", "get", "deployments"):
+                self.assertIn("--field-selector=metadata.name=marklogic-operator-controller-manager", args)
+                self.assertIn("-A", args)
+                return json.dumps({"items": data.get("deployments", [])})
             return data.get(args[2] if args[0] == "kubectl" else "helm", "")
 
         with patch.object(guard, "read", side_effect=fake):
@@ -72,7 +77,6 @@ class BoundaryTest(unittest.TestCase):
             ("namespaces", "namespace/ml-ns-test"),
             ("namespaces", "namespace/mlop-upg-cluster-1234"),
             ("helm", "mlop-upg-ns-1234"),
-            ("deployments", "marklogic-operator-controller-manager"),
             ("clusterroles,clusterrolebindings", "clusterrole/marklogic-operator-manager-role"),
             ("definition", "terminating"),
             (guard.CRDS[0], "marklogiccluster/example"),
@@ -80,6 +84,25 @@ class BoundaryTest(unittest.TestCase):
         ]:
             with self.subTest(key=key, value=value):
                 self.assertTrue(self.inspect({key: value}))
+
+    def test_dormant_operators_block_even_with_custom_release_names(self):
+        manager = "marklogic-operator-controller-manager"
+        deployments = [
+            {"metadata": {"name": manager, "namespace": "demo-system",
+                          "annotations": {"meta.helm.sh/release-name": "custom-demo",
+                                          "other": "private"}}, "spec": {"replicas": 1}, "status": {}},
+            {"metadata": {"name": manager, "namespace": "another-system",
+                          "annotations": {"meta.helm.sh/release-name": "invalid\nprivate"}},
+             "spec": {"replicas": 0}},
+            {"metadata": {"name": manager, "namespace": "manual"}},
+        ]
+        self.assertEqual(self.inspect({"deployments": deployments, "helm": "custom-demo"}), [
+            "deployment/demo-system/" + manager + " (Helm release custom-demo)",
+            "deployment/another-system/" + manager,
+            "deployment/manual/" + manager,
+        ])
+        with patch.object(guard, "read", return_value="{}"), self.assertRaises(KeyError):
+            list(guard.operator_deployments())
 
     def test_unexpected_context_and_api_failure(self):
         with patch.object(guard, "read", return_value="wrong") as read:
