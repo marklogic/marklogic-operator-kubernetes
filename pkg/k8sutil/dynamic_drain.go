@@ -254,6 +254,26 @@ func (p *drainPass) start() result.ReconcileResult {
 
 // advance processes one step of an active operation.
 func (p *drainPass) advance() result.ReconcileResult {
+	if cp := p.next.Checkpoint; p.reductionAuthorized() &&
+		(cp.ReplicasFrom < 1 || cp.ReplicasFrom != p.next.HeldReplicas || cp.ReplicasTo != cp.ReplicasFrom-1) {
+		p.next.TrafficRestoreAuthorized = false
+		return p.block(drainFailure{component: drainComponentKubernetes, reason: drainReasonStatusIncomplete,
+			message: "the recorded authorization does not reduce the held replicas by one"}, marklogicv1.DynamicDrainPhaseDeletingPod)
+	}
+	// An earlier controller could start cancelling a retained target after
+	// authorizing its reduction. Reinstate exclusion before rechecking it.
+	if p.reductionAuthorized() && (p.next.Phase == marklogicv1.DynamicDrainPhaseCancelling ||
+		p.next.ResumePhase == marklogicv1.DynamicDrainPhaseCancelling) {
+		p.next.TrafficRestoreAuthorized = false
+		if p.next.Phase == marklogicv1.DynamicDrainPhaseBlocked {
+			// Keep the block and any requirement for explicit retry.
+			p.next.ResumePhase = marklogicv1.DynamicDrainPhaseDeletingPod
+			return p.persist(time.Second)
+		}
+		p.next.ResumePhase, p.next.NextRetryAt, p.next.LastError = "", nil, nil
+		p.transition(marklogicv1.DynamicDrainPhaseDeletingPod, "", "revalidating the original authorized reduction")
+		return p.persist(time.Second)
+	}
 	if step, handled := p.checkUnplannedTermination(); handled {
 		return step
 	}
@@ -302,11 +322,14 @@ func (p *drainPass) deadlinePassed() bool {
 	return p.next.Deadline != nil && !time.Now().Before(p.next.Deadline.Time)
 }
 
-// retirementCommitted is true once an irreversible step has been taken for the target: its
-// membership removal was requested, the replica reduction was applied, or an external
-// deletion committed the operation to identity-bound cleanup rather than compensation.
+// A persisted reduction authorization binds the target even before the
+// StatefulSet patch. Fresh work can still invalidate the authorization.
 func (p *drainPass) retirementCommitted() bool {
-	return p.next.UnplannedTermination || (p.next.Checkpoint != nil && p.next.Checkpoint.RemovalRequested) || p.membershipRemoved() || p.reductionApplied()
+	return p.next.UnplannedTermination || (p.next.Checkpoint != nil && p.next.Checkpoint.RemovalRequested) || p.membershipRemoved() || p.reductionAuthorized()
+}
+
+func (p *drainPass) reductionAuthorized() bool {
+	return p.next.Checkpoint != nil && p.next.Checkpoint.AuthorizedAt != nil
 }
 
 // membershipRemoved is true once the target's host was confirmed removed from the cluster, after
@@ -327,7 +350,7 @@ func (p *drainPass) targetTerminating() bool {
 // the outcome is observed.
 func (p *drainPass) reductionApplied() bool {
 	checkpoint := p.next.Checkpoint
-	return checkpoint != nil && checkpoint.AuthorizedAt != nil && p.sts != nil &&
+	return p.reductionAuthorized() && p.sts != nil &&
 		string(p.sts.UID) == p.next.Target.StatefulSetUID && statefulSetReplicas(p.sts) == checkpoint.ReplicasTo
 }
 
@@ -395,7 +418,16 @@ func (p *drainPass) checkCancellation() (result.ReconcileResult, bool) {
 	p.transition(marklogicv1.DynamicDrainPhaseCancelling, "", "desired replicas no longer require this target; verifying the host before restoring traffic")
 	p.next.ResumePhase = ""
 	p.event(corev1.EventTypeNormal, drainReasonCancelling, fmt.Sprintf("desired replicas raised to %d; cancelling the scale-in", p.desired))
-	return p.persist(time.Second), true
+	return p.beginCancellation(), true
+}
+
+// Cancellation or an explicit retry may be the first observation of a
+// returning PVC Pod. Verify and record it before it can start terminating.
+func (p *drainPass) beginCancellation() result.ReconcileResult {
+	if p.next.Target.PodUID == "" && p.findPod(p.next.Target.PodName) != nil {
+		return p.cancelling(false)
+	}
+	return p.persist(time.Second)
 }
 
 // External deletion forfeits graceful-drain guarantees, but must not strand the
@@ -408,6 +440,7 @@ func (p *drainPass) checkUnplannedTermination() (result.ReconcileResult, bool) {
 	if pod == nil || pod.DeletionTimestamp == nil {
 		return result.Continue(), false
 	}
+	p.next.TrafficRestoreAuthorized = false
 	if p.next.Target.PodUID == "" || string(pod.UID) != p.next.Target.PodUID ||
 		p.sts == nil || p.next.Target.StatefulSetUID != string(p.sts.UID) {
 		// Never fall through to normal retry discovery for a replacement
@@ -911,30 +944,42 @@ func (p *drainPass) cancelling(recovering bool) result.ReconcileResult {
 		p.next.TrafficRestoreAuthorized = false
 		return p.block(drainFailure{component: drainComponentMarkLogic, reason: drainReasonCancellationFailed, message: message}, marklogicv1.DynamicDrainPhaseCancelling)
 	}
-	if !p.next.TrafficRestoreAuthorized && target.HostID == "" {
-		if _, found := p.targetMember(); !found {
-			// The target never joined MarkLogic, so nothing was retired and no route has to be
-			// restored. Keeping the operation open would block the join path that admits it.
-			retirement, err := p.retirementAPI()
-			if err != nil {
-				return fail(sanitizeDrainError(err))
-			}
-			present, err := retirement.HostPresent(p.oc.Ctx, p.groupName, target.Hostname, "")
-			if err != nil {
-				return fail(sanitizeDrainError(err))
-			}
-			if !present {
-				p.recovered(recovering)
-				completed := metav1.NewTime(p.now)
-				p.next.CompletedAt = &completed
-				p.transition(marklogicv1.DynamicDrainPhaseCancelled, "", "scale-in cancelled before the target joined MarkLogic; the host joins normally")
-				p.event(corev1.EventTypeNormal, drainReasonCancelled, "cancelled before the target joined; no compensation was needed")
-				return p.persist(time.Second)
-			}
+	member, found, err := verifiedGroupHostForPod(target.PodName, target.Hostname, p.members)
+	if err != nil {
+		return fail(sanitizeDrainError(err))
+	}
+	if !p.next.TrafficRestoreAuthorized && target.HostID == "" && !found {
+		// The target never joined MarkLogic, so nothing was retired and no route has to be
+		// restored. Keeping the operation open would block the join path that admits it.
+		retirement, err := p.retirementAPI()
+		if err != nil {
+			return fail(sanitizeDrainError(err))
+		}
+		present, err := retirement.HostPresent(p.oc.Ctx, p.groupName, target.Hostname, "")
+		if err != nil {
+			return fail(sanitizeDrainError(err))
+		}
+		if !present {
+			p.recovered(recovering)
+			completed := metav1.NewTime(p.now)
+			p.next.CompletedAt = &completed
+			p.transition(marklogicv1.DynamicDrainPhaseCancelled, "", "scale-in cancelled before the target joined MarkLogic; the host joins normally")
+			p.event(corev1.EventTypeNormal, drainReasonCancelled, "cancelled before the target joined; no compensation was needed")
+			return p.persist(time.Second)
 		}
 	}
-	if err := p.verifyCancellationTarget(); err != nil {
+	if !found || strings.TrimSpace(member.HostID) == "" || (target.HostID != "" && member.HostID != target.HostID) {
+		return fail("target membership is not established or changed; traffic stays excluded")
+	}
+	if err := p.verifyCancellationTarget(member.HostID); err != nil {
 		return fail(sanitizeDrainError(err))
+	}
+	if target.PodUID == "" {
+		// Persist the first binding separately. Only a subsequent pass
+		// confirming this same UID may lift the routing exclusion.
+		p.recovered(recovering)
+		p.next.Message = "retained host bound to its returning pod; verifying before restoring traffic"
+		return p.persist(time.Second)
 	}
 	if !p.next.TrafficRestoreAuthorized {
 		p.recovered(recovering)
@@ -1077,12 +1122,14 @@ func (p *drainPass) consumeRetryToken() (result.ReconcileResult, bool) {
 	p.next.LastHandledRetryToken = value
 	p.next.StartedAt, p.next.Deadline, p.next.TimeoutSeconds = &now, &deadline, int32(p.timeout/time.Second)
 	p.next.RetryCount, p.next.NextRetryAt, p.next.LastError = 0, nil, nil
-	if p.next.Reason == drainReasonIdentityChanged && !p.retirementCommitted() && !p.targetTerminating() {
+	if p.next.Reason == drainReasonIdentityChanged && p.targetRequired() && !p.retirementCommitted() && !p.targetTerminating() {
 		p.rediscoverTarget()
 	}
 	resume := marklogicv1.DynamicDrainPhaseDrainingHAProxy
 	switch {
-	case p.reductionApplied():
+	case p.reductionAuthorized():
+		// Recheck the original from/to pair, including a possibly applied
+		// patch. Retrying never transfers this permission to another Pod.
 		resume = marklogicv1.DynamicDrainPhaseDeletingPod
 	case p.membershipRemoved():
 		// The removed host cannot receive work; only the reduction must be authorized again.
@@ -1095,12 +1142,15 @@ func (p *drainPass) consumeRetryToken() (result.ReconcileResult, bool) {
 		// Drain evidence and authorization from the previous attempt are discarded.
 		p.next.Checkpoint = nil
 	}
-	if p.next.ResumePhase == marklogicv1.DynamicDrainPhaseCancelling {
+	if p.next.ResumePhase == marklogicv1.DynamicDrainPhaseCancelling && !p.retirementCommitted() {
 		resume = marklogicv1.DynamicDrainPhaseCancelling
 	}
 	p.next.ResumePhase = ""
 	p.transition(resume, "", fmt.Sprintf("attempt %d started by explicit retry", p.next.Attempt))
 	p.event(corev1.EventTypeNormal, drainReasonRetryRequested, fmt.Sprintf("attempt %d started with deadline %s", p.next.Attempt, deadline.UTC().Format(time.RFC3339)))
+	if resume == marklogicv1.DynamicDrainPhaseCancelling {
+		return p.beginCancellation(), true
+	}
 	return p.persist(time.Second), true
 }
 

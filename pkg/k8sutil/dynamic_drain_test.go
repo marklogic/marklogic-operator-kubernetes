@@ -1007,17 +1007,21 @@ func jsonMarshal(value any) (string, error) {
 
 func TestDynamicDrainPVCRetryRestartsDrainAfterIdentityChange(t *testing.T) {
 	h := newDrainHarness(t, 2, 1, true)
-	h.runUntil(marklogicv1.DynamicDrainPhaseDeletingPod, 6)
-	// The pod is replaced before the reduction is applied.
+	// Rediscovery is only permitted before the reduction is authorized.
+	h.runUntil(marklogicv1.DynamicDrainPhaseRetiringHost, 6)
+	if cp := h.drain().Checkpoint; cp == nil || cp.AuthorizedAt != nil || cp.RemovalRequested {
+		t.Fatalf("expected an uncommitted PVC drain: %+v", cp)
+	}
 	h.deletePod("dynamic-1")
 	replacement := readyDynamicPod("dynamic-1")
 	replacement.UID = "dynamic-1-new"
 	if err := h.client.Create(context.Background(), replacement); err != nil {
 		t.Fatal(err)
 	}
-	h.updateDrain(func(d *marklogicv1.DynamicDrainStatus) {
-		d.Phase, d.ResumePhase, d.Reason = marklogicv1.DynamicDrainPhaseBlocked, marklogicv1.DynamicDrainPhaseDeletingPod, drainReasonIdentityChanged
-	})
+	h.pass()
+	if h.drain().Reason != drainReasonIdentityChanged {
+		t.Fatal("expected identity change before retry")
+	}
 	h.ml.requests = 1
 	group := h.group()
 	group.Annotations = map[string]string{DynamicDrainRetryAnnotation: h.drain().OperationID + "/1"}
@@ -1028,7 +1032,8 @@ func TestDynamicDrainPVCRetryRestartsDrainAfterIdentityChange(t *testing.T) {
 		h.pass()
 	}
 	drain := h.drain()
-	if drain.Phase != marklogicv1.DynamicDrainPhaseWaitingForWork || drain.Checkpoint != nil || h.replicas() != 2 {
+	if drain.Phase != marklogicv1.DynamicDrainPhaseWaitingForWork || drain.Target.PodUID != string(replacement.UID) ||
+		drain.Checkpoint != nil || h.replicas() != 2 {
 		t.Fatalf("a retained host's new identity must be drained again before deletion: %+v replicas %d", drain, h.replicas())
 	}
 }

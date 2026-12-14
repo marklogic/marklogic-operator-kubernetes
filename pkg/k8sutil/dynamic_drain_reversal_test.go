@@ -3,7 +3,9 @@
 package k8sutil
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -280,5 +282,332 @@ func TestDynamicDrainReversalWaitsForOtherFinalizers(t *testing.T) {
 				t.Fatalf("capacity or retirement replay mismatch: replicas=%d removed=%v", h.replicas(), h.ml.removed)
 			}
 		})
+	}
+}
+
+// Retire a PVC host, grow the StatefulSet, and request another reduction
+// before the StatefulSet controller has recreated the retained ordinal.
+func retainedReversalHarness(t *testing.T) (*drainHarness, func(), func(int32), *corev1.Pod) {
+	t.Helper()
+	h, step, resize := reversalHarness(t, true)
+	key := client.ObjectKey{Namespace: drainTestNamespace, Name: "dynamic-1"}
+	pod := &corev1.Pod{}
+	if err := h.client.Get(t.Context(), key, pod); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10 && h.replicas() != 1; i++ {
+		step()
+	}
+	if h.replicas() != 1 || h.drain().Checkpoint.MembershipAction != membershipActionRetain {
+		t.Fatalf("PVC reduction was not authorized: %+v", h.drain())
+	}
+	if err := h.client.Delete(t.Context(), pod); err != nil {
+		t.Fatal(err)
+	}
+	step()
+	step()
+	if h.drain().Phase != marklogicv1.DynamicDrainPhaseCompleted || len(h.ml.members) != 2 {
+		t.Fatalf("retained membership missing: %+v", h.drain())
+	}
+	resize(2)
+	step()
+	if h.replicas() != 2 {
+		t.Fatal("expected scale-up before Pod creation")
+	}
+	resize(1)
+	step()
+	if d := h.drain(); d.Phase != marklogicv1.DynamicDrainPhasePending || d.Target.PodUID != "" || d.Target.HostID != "1001" {
+		t.Fatalf("expected a pending retained target without a Pod: %+v", d)
+	}
+	restored := readyDynamicPod(key.Name)
+	restored.UID = "restored-1"
+	restored.OwnerReferences = pod.OwnerReferences
+	return h, step, resize, restored
+}
+
+func TestDynamicDrainReversalBeforePodCreation(t *testing.T) {
+	for _, desired := range []int32{2, 3} {
+		for _, mode := range []string{"normal", "late", "retry", "conflict", "terminate", "terminate after retry"} {
+			t.Run(fmt.Sprintf("desired=%d/%s", desired, mode), func(t *testing.T) {
+				h, step, resize, pod := retainedReversalHarness(t)
+				retry := mode == "retry" || mode == "terminate after retry"
+				terminate := mode == "terminate" || mode == "terminate after retry"
+				resize(desired)
+				if mode == "late" || retry {
+					step()
+				}
+				if retry {
+					step()
+					d := h.drain()
+					if d.Reason != drainReasonCancellationFailed || d.Target.PodUID != "" {
+						t.Fatalf("absent Pod must not be authorized: %+v", d)
+					}
+					requestReversalRetry(t, h)
+				}
+				if err := h.client.Create(t.Context(), pod); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "conflict" {
+					h.failNext = func(obj client.Object) error {
+						if g, ok := obj.(*marklogicv1.MarklogicGroup); ok && dynamicDrainRecord(g).Target.PodUID != "" {
+							h.failNext = nil
+							return apierrors.NewConflict(marklogicv1.GroupVersion.WithResource("marklogicgroups").GroupResource(), g.Name, errors.New("stale binding"))
+						}
+						return nil
+					}
+					step()
+					if h.failNext != nil || h.drain().Target.PodUID != "" || reversalTargetRouted(t, h) {
+						t.Fatal("failed binding update must not restore traffic")
+					}
+				}
+				step()
+				if d := h.drain(); d.Target.PodUID != string(pod.UID) || d.TrafficRestoreAuthorized || h.replicas() != 2 || reversalTargetRouted(t, h) || retry && d.Attempt != 2 {
+					t.Fatalf("first binding must be persisted before routing or growth: %+v", d)
+				}
+				if terminate {
+					if err := h.client.Delete(t.Context(), pod); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for range 8 {
+					if dynamicDrainTerminal(h.drain().Phase) {
+						break
+					}
+					step()
+				}
+				d := h.drain()
+				t.Logf("phase=%s reason=%s uid=%q host=%q attempt=%d replicas=%d", d.Phase, d.Reason, d.Target.PodUID, d.Target.HostID, d.Attempt, h.replicas())
+				if d.Target.PodUID != string(pod.UID) || d.Target.HostID != "1001" || len(h.ml.removed) != 0 || len(h.ml.members) != 2 {
+					t.Fatal("retained member was not bound to its returning Pod")
+				}
+				if terminate {
+					if d.Phase != marklogicv1.DynamicDrainPhaseCompleted || !d.UnplannedTermination || h.replicas() != 1 ||
+						!apierrors.IsNotFound(h.client.Get(t.Context(), client.ObjectKeyFromObject(pod), pod)) {
+						t.Fatalf("termination did not finish: %+v", d)
+					}
+				} else if d.Phase != marklogicv1.DynamicDrainPhaseCancelled || !d.TrafficRestoreAuthorized || !reversalTargetRouted(t, h) {
+					t.Fatalf("failed to cancel or consume retry: %+v", d)
+				}
+				step()
+				if h.replicas() != desired {
+					t.Fatalf("replicas=%d, want %d", h.replicas(), desired)
+				}
+			})
+		}
+	}
+}
+
+func reversalTargetRouted(t *testing.T, h *drainHarness) bool {
+	t.Helper()
+	cluster := drainCluster(true)
+	cluster.Spec.ClusterDomain = "cluster.local"
+	cluster.Spec.Image = "marklogic:12.0"
+	cluster.Spec.HAProxy = &marklogicv1.HAProxy{Enabled: true, ReplicaCount: 1, FrontendPort: 80, AppServers: []marklogicv1.AppServers{{Name: "app", Port: 8000, Path: "/console"}}}
+	cluster.Spec.MarkLogicGroups[0].Replicas = h.group().Spec.Replicas
+	cluster.Spec.MarkLogicGroups[0].HAProxy = &marklogicv1.HAProxyGroup{Enabled: true}
+	cfg, _, err := generateDynamicDrainHAProxyData(t.Context(), h.client, cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Contains(cfg["haproxy.cfg"], drainPodFQDN("dynamic-1")+":8000")
+}
+
+func TestDynamicDrainReversalRejectsUnverifiedTarget(t *testing.T) {
+	for _, mode := range []string{"terminating", "unready", "offline", "wrong owner", "other group", "other parent", "other StatefulSet",
+		"storage change", "missing host", "different host", "same short name", "duplicate", "ambiguous without ID", "different UID after binding"} {
+		t.Run(mode, func(t *testing.T) {
+			h, step, resize, pod := retainedReversalHarness(t)
+			resize(2)
+			switch mode {
+			case "unready":
+				pod.Status.Phase = corev1.PodPending
+			case "offline":
+				h.ml.online = false
+			case "wrong owner":
+				pod.OwnerReferences[0].UID = "other"
+			case "missing host":
+				h.ml.members = h.ml.members[:1]
+			case "different host":
+				h.ml.members[1].HostID = "2001"
+			case "same short name":
+				h.ml.members[1].Name = "dynamic-1.dynamic.other.svc.cluster.local"
+			case "duplicate":
+				h.ml.members = append(h.ml.members, h.ml.members[1])
+			case "ambiguous without ID":
+				h.ml.members[1].Name = "dynamic-1"
+				h.ml.members = append(h.ml.members, h.ml.members[1])
+				h.updateDrain(func(d *marklogicv1.DynamicDrainStatus) { d.Target.HostID = "" })
+			case "other group":
+				h.updateDrain(func(d *marklogicv1.DynamicDrainStatus) { d.Target.GroupUID = "other" })
+			case "other parent":
+				h.updateDrain(func(d *marklogicv1.DynamicDrainStatus) { d.Target.ClusterName = "other" })
+			case "other StatefulSet":
+				h.updateDrain(func(d *marklogicv1.DynamicDrainStatus) { d.Target.StatefulSetUID = "other" })
+			case "storage change":
+				h.updateDrain(func(d *marklogicv1.DynamicDrainStatus) { d.Target.PVCBacked = false })
+			case "different UID after binding":
+				if err := h.client.Create(t.Context(), pod.DeepCopy()); err != nil {
+					t.Fatal(err)
+				}
+				step()
+				if h.drain().Target.PodUID != string(pod.UID) {
+					t.Fatal("expected a persisted binding")
+				}
+				h.deletePod(pod.Name)
+				pod.UID = "different"
+			}
+			target := h.drain().Target
+			if err := h.client.Create(t.Context(), pod); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "terminating" {
+				if err := h.client.Delete(t.Context(), pod); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				step()
+			}
+			requestReversalRetry(t, h)
+			for range 3 {
+				step()
+			}
+			d := h.drain()
+			if d.Phase != marklogicv1.DynamicDrainPhaseBlocked || d.Target != target || d.TrafficRestoreAuthorized ||
+				d.UnplannedTermination || h.replicas() != 2 || len(h.ml.removed) != 0 || reversalTargetRouted(t, h) {
+				t.Fatalf("unverified identity was accepted: %+v", d)
+			}
+			if err := h.client.Get(t.Context(), client.ObjectKeyFromObject(pod), pod); err != nil || !controllerutil.ContainsFinalizer(pod, dynamicHostCleanupFinalizer) {
+				t.Fatalf("unverified Pod lost protection: %v", err)
+			}
+		})
+	}
+}
+
+func TestDynamicDrainReversalAfterPVCAuthorization(t *testing.T) {
+	// A request that stays at 1 and either reversal must honor the same
+	// authorization and fresh safety checks.
+	for _, desired := range []int32{1, 2, 3} {
+		for _, mode := range []string{"healthy", "new work", "UID changed", "host changed", "expired", "interrupted cancellation",
+			"invalid reduction", "duplicate host", "blocked cancellation"} {
+			t.Run(fmt.Sprintf("desired=%d/%s", desired, mode), func(t *testing.T) {
+				h, step, resize := reversalHarness(t, true)
+				for i := 0; i < 9 && h.drain().Phase != marklogicv1.DynamicDrainPhaseDeletingPod; i++ {
+					step()
+				}
+				original := h.drain()
+				cp := original.Checkpoint
+				if cp == nil || cp.AuthorizedAt == nil || cp.ReplicasFrom != 2 || cp.ReplicasTo != 1 || cp.RemovalRequested ||
+					cp.MembershipAction != membershipActionRetain || h.replicas() != 2 {
+					t.Fatalf("missing PVC authorization: %+v", original)
+				}
+				switch mode {
+				case "UID changed":
+					h.deletePod(original.Target.PodName)
+					replacement := readyDynamicPod(original.Target.PodName)
+					replacement.UID = "other"
+					if err := h.client.Create(t.Context(), replacement); err != nil {
+						t.Fatal(err)
+					}
+				case "host changed":
+					h.ml.members[1].HostID = "other"
+				case "new work":
+					h.ml.requests = 1
+				case "expired":
+					h.updateDrain(func(d *marklogicv1.DynamicDrainStatus) {
+						d.Deadline = &metav1.Time{Time: time.Now().Add(-time.Minute)}
+					})
+				case "invalid reduction":
+					h.updateDrain(func(d *marklogicv1.DynamicDrainStatus) { d.Checkpoint.ReplicasTo = 0 })
+				case "duplicate host":
+					h.ml.members = append(h.ml.members, h.ml.members[1])
+				case "blocked cancellation":
+					h.updateDrain(func(d *marklogicv1.DynamicDrainStatus) {
+						d.Phase, d.ResumePhase = marklogicv1.DynamicDrainPhaseBlocked, marklogicv1.DynamicDrainPhaseCancelling
+						d.Reason = drainReasonIdentityChanged
+					})
+				case "interrupted cancellation":
+					// A prior controller persisted cancellation despite the authorization.
+					h.updateDrain(func(d *marklogicv1.DynamicDrainStatus) {
+						d.Phase = marklogicv1.DynamicDrainPhaseCancelling
+						d.TrafficRestoreAuthorized = true
+					})
+				}
+				if mode == "UID changed" || mode == "host changed" {
+					step()
+					resize(desired)
+				} else {
+					resize(desired)
+					step()
+				}
+				d := h.drain()
+				t.Logf("first phase=%s reason=%s replicas=%d", d.Phase, d.Reason, h.replicas())
+				if mode == "invalid reduction" || mode == "duplicate host" || mode == "blocked cancellation" {
+					step()
+					if d = h.drain(); d.Phase != marklogicv1.DynamicDrainPhaseBlocked || d.Target != original.Target ||
+						d.TrafficRestoreAuthorized || h.replicas() != 2 || len(h.ml.removed) != 0 {
+						t.Fatalf("invalid or blocked reduction applied: replicas=%d phase=%s", h.replicas(), d.Phase)
+					}
+					return
+				}
+				if mode == "new work" {
+					if d.Phase != marklogicv1.DynamicDrainPhaseWaitingForWork || d.Checkpoint == nil || d.Checkpoint.AuthorizedAt != nil ||
+						d.Checkpoint.ReplicasFrom != 0 || d.Checkpoint.ReplicasTo != 0 || h.replicas() != 2 {
+						t.Fatalf("fresh work must revoke permission to reduce: %+v", d)
+					}
+					return
+				}
+				if mode == "expired" || mode == "UID changed" || mode == "host changed" {
+					if d.Phase != marklogicv1.DynamicDrainPhaseBlocked || h.replicas() != 2 {
+						t.Fatalf("expected a blocked reduction: %+v", d)
+					}
+					requestReversalRetry(t, h)
+					step()
+					d = h.drain()
+					if d.Attempt != 2 || d.Target != original.Target || d.Checkpoint == nil || !d.Checkpoint.AuthorizedAt.Equal(cp.AuthorizedAt) ||
+						d.Checkpoint.ReplicasFrom != 2 || d.Checkpoint.ReplicasTo != 1 || d.TrafficRestoreAuthorized || h.replicas() != 2 {
+						t.Fatalf("retry changed the authorized target or reduction: %+v", d)
+					}
+					if mode != "expired" {
+						step()
+						d = h.drain()
+						if d.Reason != drainReasonIdentityChanged || d.Target != original.Target || h.replicas() != 2 ||
+							d.TrafficRestoreAuthorized || len(h.ml.removed) != 0 {
+							t.Fatalf("identity drift was not blocked after retry: %+v", d)
+						}
+						return
+					}
+				}
+				if h.replicas() == 2 {
+					step()
+				}
+				if d := h.drain(); d.Phase != marklogicv1.DynamicDrainPhaseDeletingPod || d.TrafficRestoreAuthorized ||
+					d.Target != original.Target || h.replicas() != 1 {
+					t.Fatalf("authorized PVC reduction abandoned: %+v", d)
+				}
+				pod := readyDynamicPod(original.Target.PodName)
+				if err := h.client.Delete(t.Context(), pod); err != nil {
+					t.Fatal(err)
+				}
+				step()
+				step()
+				if h.drain().Phase != marklogicv1.DynamicDrainPhaseCompleted || h.replicas() != 1 || len(h.ml.removed) != 0 {
+					t.Fatalf("planned retirement failed: %+v", h.drain())
+				}
+				step()
+				if h.replicas() != desired {
+					t.Fatal("growth has not resumed after completion")
+				}
+			})
+		}
+	}
+}
+
+func requestReversalRetry(t *testing.T, h *drainHarness) {
+	t.Helper()
+	g := h.group()
+	g.Annotations = map[string]string{DynamicDrainRetryAnnotation: h.drain().OperationID + "/restore"}
+	if err := h.client.Update(t.Context(), g); err != nil {
+		t.Fatal(err)
 	}
 }

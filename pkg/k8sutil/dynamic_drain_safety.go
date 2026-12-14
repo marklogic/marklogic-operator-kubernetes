@@ -55,16 +55,14 @@ func (p *drainPass) freshActionWithMode(terminating bool) (bool, *drainFailure) 
 		return false, &drainFailure{component: drainComponentKubernetes, reason: reason, message: message}
 	}
 	target := p.next.Target
-	if p.mustRemoveMembership() {
-		// HostPresent checks the selected target. A second row with the
-		// same name or ID must also prevent authorizing a removal.
-		id, err := liveDynamicRemovalID(p.oc.MarklogicGroup, target.PodName, p.members)
-		if err != nil {
-			return fail(drainReasonIdentityChanged, err.Error())
-		}
-		if id != "" && id != target.HostID {
-			return fail(drainReasonIdentityChanged, "listed member differs from the recorded drain target")
-		}
+	// HostPresent checks the selected target. A second row with the
+	// same name or ID must prevent a reduction even when retaining PVCs.
+	id, err := liveDynamicRemovalID(p.oc.MarklogicGroup, target.PodName, p.members)
+	if err != nil {
+		return fail(drainReasonIdentityChanged, err.Error())
+	}
+	if id != "" && id != target.HostID {
+		return fail(drainReasonIdentityChanged, "listed member differs from the recorded drain target")
 	}
 	retirement, err := p.retirementAPI()
 	if err != nil {
@@ -137,29 +135,8 @@ func (p *drainPass) freshActionWithMode(terminating bool) (bool, *drainFailure) 
 		(!terminating && (pod.DeletionTimestamp != nil || (pod.Status.Phase != corev1.PodRunning && !unjoined))) {
 		return fail(drainReasonIdentityChanged, "target pod identity, ownership or running state changed")
 	}
-	parent, err := p.oc.owningCluster()
-	if err != nil {
+	if err := p.verifyDrainParent(group); err != nil {
 		return fail(drainReasonIdentityChanged, sanitizeDrainError(err))
-	}
-	if parent == nil {
-		if target.ClusterUID != "" {
-			return fail(drainReasonIdentityChanged, "parent cluster ownership disappeared")
-		}
-	} else {
-		if string(parent.UID) != target.ClusterUID || parent.Name != target.ClusterName || parent.DeletionTimestamp != nil {
-			return fail(drainReasonIdentityChanged, "parent cluster identity changed")
-		}
-		matches := false
-		for _, entry := range parent.Spec.MarkLogicGroups {
-			if entry != nil && entry.Name == group.Spec.Name {
-				replicas, err := dynamicGroupReplicaIntent(parent, entry, group)
-				matches = err == nil && replicas == desiredDynamicReplicas(group)
-				break
-			}
-		}
-		if !matches {
-			return fail(drainReasonIdentityChanged, "parent and group replica intent do not match")
-		}
 	}
 	retained, err := p.oc.ensureDynamicRetirementPVCs(p.oc.drainReader(), sts, pod)
 	if err != nil {
@@ -196,29 +173,74 @@ func (p *drainPass) actionFailure(failure *drainFailure, resume marklogicv1.Dyna
 	return p.block(*failure, resume)
 }
 
-func (p *drainPass) verifyCancellationTarget() error {
+func (p *drainPass) verifyDrainParent(group *marklogicv1.MarklogicGroup) error {
+	target := p.next.Target
+	parent, err := p.oc.owningCluster()
+	if err != nil {
+		return err
+	}
+	if parent == nil {
+		if target.ClusterUID != "" {
+			return fmt.Errorf("parent cluster ownership disappeared")
+		}
+		return nil
+	}
+	if string(parent.UID) != target.ClusterUID || parent.Name != target.ClusterName || parent.DeletionTimestamp != nil {
+		return fmt.Errorf("parent cluster identity changed")
+	}
+	for _, entry := range parent.Spec.MarkLogicGroups {
+		if entry != nil && entry.Name == group.Spec.Name {
+			replicas, err := dynamicGroupReplicaIntent(parent, entry, group)
+			if err == nil && replicas == desiredDynamicReplicas(group) {
+				return nil
+			}
+			break
+		}
+	}
+	return fmt.Errorf("parent and group replica intent do not match")
+}
+
+func (p *drainPass) verifyCancellationTarget(hostID string) error {
 	ctx, cancel := context.WithTimeout(p.oc.Ctx, 30*time.Second)
 	defer cancel()
+	target := p.next.Target
 	group := &marklogicv1.MarklogicGroup{}
 	if err := p.oc.drainReader().Get(ctx, client.ObjectKeyFromObject(p.oc.MarklogicGroup), group); err != nil {
 		return err
 	}
-	if string(group.UID) != p.next.Target.GroupUID || group.Generation != p.oc.MarklogicGroup.Generation || group.DeletionTimestamp != nil {
+	if string(group.UID) != target.GroupUID || group.Generation != p.oc.MarklogicGroup.Generation || group.DeletionTimestamp != nil ||
+		target.GroupName != resolvedMarkLogicGroupName(group) || target.PVCBacked != isDynamicPVCBacked(group) ||
+		target.Hostname != dynamicPodFQDN(group, target.PodName) || validateDrainRecord(p.prev, dynamicDrainRecord(group)) != nil {
 		return fmt.Errorf("group changed before route restoration")
 	}
-	sts := &appsv1.StatefulSet{}
-	if err := p.oc.drainReader().Get(ctx, client.ObjectKeyFromObject(p.sts), sts); err != nil {
+	if err := p.verifyDrainParent(group); err != nil {
 		return err
 	}
-	if string(sts.UID) != p.next.Target.StatefulSetUID || !metav1.IsControlledBy(sts, group) || sts.DeletionTimestamp != nil {
+	sts := &appsv1.StatefulSet{}
+	if err := p.oc.drainReader().Get(ctx, client.ObjectKey{Namespace: group.Namespace, Name: group.Spec.Name}, sts); err != nil {
+		return err
+	}
+	if string(sts.UID) != target.StatefulSetUID || !metav1.IsControlledBy(sts, group) || sts.DeletionTimestamp != nil {
 		return fmt.Errorf("StatefulSet changed before route restoration")
+	}
+	if target.PodUID == "" {
+		// A retained registration may precede its Pod. Only bind that
+		// registration, never a replacement for a previously bound UID.
+		pod := p.findPod(target.PodName)
+		if !target.PVCBacked || target.HostID == "" || p.retirementCommitted() || p.next.TrafficRestoreAuthorized ||
+			sts.Spec.Replicas == nil || *sts.Spec.Replicas != p.next.HeldReplicas ||
+			target.Ordinal != statefulSetOrdinalStart(sts)+*sts.Spec.Replicas-1 || target.PodName != fmt.Sprintf("%s-%d", sts.Name, target.Ordinal) ||
+			pod == nil || pod.UID == "" || pod.DeletionTimestamp != nil || !metav1.IsControlledBy(pod, sts) || !isPodLocallyReady(pod) {
+			return fmt.Errorf("the retained target has no verified ready pod; traffic stays excluded")
+		}
+		target.PodUID = string(pod.UID)
 	}
 	verifyPod := func() error {
 		pod := &corev1.Pod{}
 		if err := p.oc.drainReader().Get(ctx, client.ObjectKey{Namespace: group.Namespace, Name: p.next.Target.PodName}, pod); err != nil {
 			return err
 		}
-		if string(pod.UID) != p.next.Target.PodUID || !metav1.IsControlledBy(pod, sts) ||
+		if string(pod.UID) != target.PodUID || !metav1.IsControlledBy(pod, sts) ||
 			pod.DeletionTimestamp != nil || !isPodLocallyReady(pod) {
 			return fmt.Errorf("the target is not the same ready pod; traffic stays excluded")
 		}
@@ -227,32 +249,29 @@ func (p *drainPass) verifyCancellationTarget() error {
 	if err := verifyPod(); err != nil {
 		return err
 	}
-	if p.next.Target.HostID == "" {
-		member, found := p.targetMember()
-		if !found || member.HostID == "" {
-			return fmt.Errorf("target membership is not established; traffic stays excluded")
-		}
-		p.next.Target.HostID = member.HostID
-	}
 	retirement, err := p.retirementAPI()
 	if err != nil {
 		return err
 	}
-	present, err := retirement.HostPresent(ctx, p.groupName, p.next.Target.Hostname, p.next.Target.HostID)
+	present, err := retirement.HostPresent(ctx, p.groupName, target.Hostname, hostID)
 	if err != nil {
 		return err
 	}
 	if !present {
 		return fmt.Errorf("target membership is not confirmed; traffic stays excluded")
 	}
-	online, err := p.client.GetHostOnline(ctx, p.next.Target.HostID)
+	online, err := p.client.GetHostOnline(ctx, hostID)
 	if err != nil {
 		return err
 	}
 	if !online {
 		return fmt.Errorf("target is not confirmed online; traffic stays excluded")
 	}
-	return verifyPod()
+	if err := verifyPod(); err != nil {
+		return err
+	}
+	p.next.Target.PodUID, p.next.Target.HostID = target.PodUID, hostID
+	return nil
 }
 
 func validateDrainRecord(record *marklogicv1.DynamicDrainStatus, actual *marklogicv1.DynamicDrainStatus) error {
