@@ -317,6 +317,9 @@ The fresh cluster suite checks the CRDs and their instances through the Kubernet
 before deploying and before removing the operator. A terminating definition, remaining
 instances or a failed query blocks teardown until resolved. The suite records the UIDs
 of its namespace and each exclusively created ClusterRole and ClusterRoleBinding.
+It checks the namespace, RBAC and CRDs again after creating the RBAC and
+before running kubectl apply. If a create response was lost or lacked a UID,
+the suite leaves the unverified object for inspection and reports the error.
 Even if deployment fails partway through, cleanup verifies the install marker
 and uses UID and resource version preconditions before deleting confirmed RBAC.
 It leaves empty CRDs in place for the

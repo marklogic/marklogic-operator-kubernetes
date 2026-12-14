@@ -303,7 +303,8 @@ func (run *EKSClusterInstall) prepareDeployment(ctx context.Context, c client.Cl
 	if err != nil {
 		return nil, err
 	}
-	if _, err := checkFreshCRDs(ctx, c, target, 3*time.Minute); err != nil {
+	initial, err := checkFreshCRDs(ctx, c, target, 3*time.Minute)
+	if err != nil {
 		return nil, err
 	}
 	if err := CheckEKSNamespace(ctx, c, run.namespace); err != nil {
@@ -320,17 +321,60 @@ func (run *EKSClusterInstall) prepareDeployment(ctx context.Context, c client.Cl
 		if apierrors.IsAlreadyExists(err) {
 			return nil, err
 		}
-		// Record each response immediately. On a lost response only the
-		// installation marker can establish whether this create succeeded.
+		// Keep ambiguous creates for diagnostics, never for deletion. A
+		// replacement can copy the marker but cannot inherit the original UID.
 		run.rbac = append(run.rbac, obj)
 		if err != nil {
+			obj.SetUID("")
 			return nil, fmt.Errorf("creating RBAC %s: %w", obj.GetName(), err)
 		}
-		if obj.GetUID() == "" || obj.GetAnnotations()[installUID] != string(run.namespace.UID) {
+		if obj.GetUID() == "" || obj.GetResourceVersion() == "" || obj.GetAnnotations()[installUID] != string(run.namespace.UID) {
+			obj.SetUID("")
 			return nil, fmt.Errorf("unverified RBAC resource %s", obj.GetName())
 		}
 	}
+	// Creation can take multiple API round trips. Recheck the original
+	// identities before handing any YAML to the name-based apply command.
+	current, err := checkFreshCRDs(ctx, c, target, 3*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	if len(initial) != len(current) {
+		return nil, fmt.Errorf("CRD set changed while creating EKS RBAC")
+	}
+	for name, d := range initial {
+		if now := current[name]; now == nil || now.UID != d.UID || now.ResourceVersion != d.ResourceVersion {
+			return nil, fmt.Errorf("CRD %s changed while creating EKS RBAC", name)
+		}
+	}
+	for _, obj := range run.rbac {
+		live, err := run.verifiedRBAC(ctx, c, obj)
+		if err != nil {
+			return nil, err
+		}
+		if live.GetResourceVersion() != obj.GetResourceVersion() || live.GetDeletionTimestamp() != nil {
+			return nil, fmt.Errorf("RBAC %s changed before deployment", obj.GetName())
+		}
+	}
+	if err := CheckEKSNamespace(ctx, c, run.namespace); err != nil {
+		return nil, err
+	}
 	return manifest, nil
+}
+
+func (run *EKSClusterInstall) verifiedRBAC(ctx context.Context, c client.Reader, obj client.Object) (client.Object, error) {
+	live := obj.DeepCopyObject().(client.Object)
+	live.SetAnnotations(nil)
+	live.SetUID("")
+	live.SetResourceVersion("")
+	if err := c.Get(ctx, client.ObjectKeyFromObject(obj), live); err != nil {
+		return nil, err
+	}
+	if obj.GetUID() == "" || live.GetUID() != obj.GetUID() || live.GetResourceVersion() == "" ||
+		live.GetAnnotations()[installUID] != string(run.namespace.UID) {
+		return nil, fmt.Errorf("keeping unverified RBAC %s", obj.GetName())
+	}
+	return live, nil
 }
 
 // CheckEKSNamespace guards commands that accept a namespace name but no UID.
@@ -369,22 +413,14 @@ func (run *EKSClusterInstall) Cleanup(ctx context.Context, c client.Client) erro
 	}
 	var errs []error
 	for i := len(run.rbac) - 1; i >= 0; i-- {
-		obj := run.rbac[i]
-		live := obj.DeepCopyObject().(client.Object)
-		live.SetAnnotations(nil)
-		live.SetUID("")
-		live.SetResourceVersion("")
-		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), live); err != nil {
+		live, err := run.verifiedRBAC(ctx, c, run.rbac[i])
+		if err != nil {
 			if !apierrors.IsNotFound(err) {
 				errs = append(errs, err)
 			}
 			continue
 		}
 		uid, rv := live.GetUID(), live.GetResourceVersion()
-		if uid == "" || rv == "" || (obj.GetUID() != "" && uid != obj.GetUID()) || live.GetAnnotations()[installUID] != string(run.namespace.UID) {
-			errs = append(errs, fmt.Errorf("keeping unverified RBAC %s", obj.GetName()))
-			continue
-		}
 		errs = append(errs, client.IgnoreNotFound(c.Delete(ctx, live, client.Preconditions{UID: &uid, ResourceVersion: &rv})))
 	}
 	return errors.Join(append(errs, DeleteEKSNamespace(ctx, c, run.namespace))...)

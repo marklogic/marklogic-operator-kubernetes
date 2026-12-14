@@ -329,10 +329,21 @@ func TestEKSClusterInstallCleanup(t *testing.T) {
 					return err
 				}
 				if creates == 2 && (scenario == "lost response" || scenario == "missing UID") {
-					obj.SetUID("")
 					if scenario == "lost response" {
+						// A same-name replacement can copy the installation marker.
+						if err := c.Delete(ctx, obj); err != nil {
+							return err
+						}
+						other := obj.DeepCopyObject().(client.Object)
+						other.SetUID("replacement")
+						other.SetResourceVersion("")
+						if err := c.Create(ctx, other); err != nil {
+							return err
+						}
+						obj.SetUID("")
 						return errors.New("response lost")
 					}
+					obj.SetUID("")
 				}
 				return nil
 			}})
@@ -381,15 +392,80 @@ func TestEKSClusterInstallCleanup(t *testing.T) {
 				},
 			})
 			keepFirst := scenario == "replacement" || scenario == "changed marker" || scenario == "cleanup read failure"
-			if err := run.Cleanup(ctx, cleanupClient); (err != nil) != keepFirst {
+			ambiguous := scenario == "lost response" || scenario == "missing UID"
+			if err := run.Cleanup(ctx, cleanupClient); (err != nil) != (keepFirst || ambiguous) {
 				t.Fatalf("unexpected cleanup: %v", err)
 			}
 			for i, obj := range append(roles, ns) {
 				err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj)
-				keep := i == 0 && keepFirst || i == 1 && scenario == "racing role"
+				keep := i == 0 && keepFirst || i == 1 && (scenario == "racing role" || ambiguous)
 				if (keep && err != nil) || (!keep && !apierrors.IsNotFound(err)) {
 					t.Fatalf("unexpected cleanup result %s: %v", obj.GetName(), err)
 				}
+			}
+		})
+	}
+}
+
+func TestEKSRechecksAfterRBAC(t *testing.T) {
+	for _, change := range []string{"namespace", "new CRDs", "foreign CRDs", "updated CRD", "replaced RBAC"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			defs := retainedCRDs()
+			c := clusterClient(t)
+			if change == "updated CRD" {
+				c = clusterClient(t, defs[0], defs[1])
+			}
+			var run EKSClusterInstall
+			if err := run.Start(ctx, c, "marklogic-operator-system"); err != nil {
+				t.Fatal(err)
+			}
+			creates := 0
+			inject := interceptor.NewClient(c, interceptor.Funcs{Create: func(ctx context.Context, w client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if err := w.Create(ctx, obj, opts...); err != nil {
+					return err
+				}
+				creates++
+				if creates != len(clusterRBAC()) {
+					return nil
+				}
+				switch change {
+				case "namespace", "replaced RBAC":
+					if change == "namespace" {
+						obj = run.namespace
+					}
+					replacement := obj.DeepCopyObject().(client.Object)
+					if err := w.Delete(ctx, replacement); err != nil {
+						t.Fatal(err)
+					}
+					replacement.SetUID("replacement")
+					replacement.SetResourceVersion("")
+					if err := w.Create(ctx, replacement); err != nil {
+						t.Fatal(err)
+					}
+				case "new CRDs", "foreign CRDs":
+					for _, d := range defs {
+						if change == "foreign CRDs" {
+							d.Annotations[releaseName] = "foreign"
+						}
+						if err := w.Create(ctx, d); err != nil {
+							t.Fatal(err)
+						}
+					}
+				case "updated CRD":
+					if err := w.Get(ctx, client.ObjectKeyFromObject(defs[0]), defs[0]); err != nil {
+						t.Fatal(err)
+					}
+					defs[0].Annotations["concurrent"] = "update"
+					if err := w.Update(ctx, defs[0]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return nil
+			}})
+			manifest, err := run.prepareDeployment(ctx, inject, renderedInstall(t))
+			if creates != len(clusterRBAC()) || err == nil || len(manifest) != 0 {
+				t.Fatalf("unsafe manifest after %s: creates=%d err=%v", change, creates, err)
 			}
 		})
 	}
