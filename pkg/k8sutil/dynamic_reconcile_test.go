@@ -2107,6 +2107,9 @@ func TestDynamicInitDispatchRecovery(t *testing.T) {
 		{"TLS negotiation", "protocol version", false},
 		{"untrusted certificate", "certificate", false},
 		{"lost response", "EOF", true},
+		{"malformed token response", "token-expired", true},
+		{"malformed status header", "/admin/v1/init returned status 500", true},
+		{"malformed auth header", "/admin/v1/init returned status 401", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts atomic.Int32
@@ -2122,6 +2125,22 @@ func TestDynamicInitDispatchRecovery(t *testing.T) {
 				if err != nil {
 					t.Error(err)
 					return
+				}
+				// A transport diagnostic quoting malformed data cannot
+				// confirm that MarkLogic rejected the request.
+				var invalid string
+				switch tc.name {
+				case "malformed token response":
+					invalid = "token-expired\r\n\r\n"
+				case "malformed status header":
+					invalid = "HTTP/1.1 200 OK\r\n/admin/v1/init returned status 500 token expired\r\n\r\n"
+				case "malformed auth header":
+					invalid = "HTTP/1.1 200 OK\r\n/admin/v1/init returned status 401 token expired\r\n\r\n"
+				}
+				if invalid != "" {
+					if _, err := io.WriteString(conn, invalid); err != nil {
+						t.Error(err)
+					}
 				}
 				conn.Close()
 			}))
@@ -2821,6 +2840,62 @@ func TestDynamicInitReentryWaitsForMembership(t *testing.T) {
 			s := h.group().Status.Dynamic
 			if calls != 1 || s.ReadyReplicas != 1 || !routableDynamicMember(s.Hosts[0]) || s.Hosts[0].PendingInit != nil {
 				t.Fatalf("late success did not converge: calls=%d status=%+v", calls, s)
+			}
+		})
+	}
+}
+
+func TestDynamicInitCheckpointFailureCannotRefreshMarkLogicToken(t *testing.T) {
+	for _, tc := range []struct {
+		name, owner string
+		committed   bool
+	}{
+		{"first join", "", false},
+		{"restart", "dynamic-0-uid", false},
+		{"replacement", "previous", false},
+		{"checkpoint committed but reply lost", "previous", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDrainHarness(t, 1, 1, false)
+			if tc.owner != "" {
+				setDynamicHostRecords(t, h, marklogicv1.DynamicHostStatus{
+					PodName: "dynamic-0", PodUID: tc.owner, MemberPodUID: tc.owner, Hostname: drainPodFQDN("dynamic-0"),
+					HostID: "1000", State: dynamicHostStateJoined,
+				})
+			}
+			h.ml.members = nil
+			tokens, calls, writes := 0, 0, 0
+			h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) { tokens++; return "fixture", nil }
+			h.ml.joinFn = func(_, _ string) error {
+				calls++
+				return errors.New("dynamic host init POST /admin/v1/init: EOF")
+			}
+			denied := apierrors.NewUnauthorized("Kubernetes access token has expired")
+			base := h.client
+			h.client = interceptor.NewClient(base, interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					writes++
+					if tc.committed {
+						if err := c.SubResource(sub).Patch(ctx, obj, patch, opts...); err != nil {
+							return err
+						}
+					}
+					return denied
+				},
+			})
+			if err := runRecoveryLifecycleForTest(h); !errors.Is(err, denied) || calls != 0 || tokens != 1 || writes != 1 {
+				t.Fatalf("Kubernetes status failure retried as an init: writes=%d calls=%d tokens=%d err=%v", writes, calls, tokens, err)
+			}
+			h.client = base
+			if err := runRecoveryLifecycleForTest(h); err != nil {
+				t.Fatal(err)
+			}
+			wantCalls := 1
+			if tc.committed {
+				wantCalls = 0
+			}
+			if calls != wantCalls || tokens != 1+wantCalls || h.group().Status.Dynamic.Hosts[0].PendingInit == nil || dynamicPodMarkedDeleted(t, h, "dynamic-0-uid") {
+				t.Fatalf("unexpected reentry after status failure: calls=%d tokens=%d", calls, tokens)
 			}
 		})
 	}

@@ -952,7 +952,7 @@ func isDynamicHostInitError(err error) bool {
 // isDynamicHostInitRejection reports that MarkLogic answered the init call with an error status, as
 // opposed to a timeout or transport failure where the outcome is unknown.
 func isDynamicHostInitRejection(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "/admin/v1/init returned status")
+	return err != nil && !mlmanage.IsDynamicInitRequestError(err) && strings.Contains(err.Error(), "/admin/v1/init returned status")
 }
 
 const dynamicInitOutcomeUnknownMessage = "init outcome unknown; rechecking membership"
@@ -1560,7 +1560,10 @@ func isPermanentAuthError(err error) bool {
 }
 
 func isTokenExpiredError(err error) bool {
-	if err == nil || mlmanage.IsDynamicInitNotSent(err) || mlmanage.IsCertificateVerificationError(err) {
+	// Kubernetes credentials and malformed HTTP responses can also
+	// mention expired tokens. Neither authorizes another init attempt.
+	var preparationErr *dynamicInitPreparationError
+	if err == nil || errors.As(err, &preparationErr) || mlmanage.IsDynamicInitRequestError(err) || mlmanage.IsCertificateVerificationError(err) {
 		return false
 	}
 	message := strings.ToLower(err.Error())
@@ -1584,7 +1587,7 @@ func isNoSuchClusterManagementError(err error) bool {
 }
 
 func statusCodeFromError(err error) (int, bool) {
-	if err == nil {
+	if err == nil || mlmanage.IsDynamicInitRequestError(err) {
 		return 0, false
 	}
 	statusMatch := statusCodeRegex.FindStringSubmatch(strings.ToLower(err.Error()))

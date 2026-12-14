@@ -429,6 +429,13 @@ type dynamicInitError struct {
 
 func (e *dynamicInitError) Unwrap() error { return e.error }
 
+// IsDynamicInitRequestError identifies a failure to build or complete the
+// request. A diagnostic quoting invalid HTTP data cannot establish rejection.
+func IsDynamicInitRequestError(err error) bool {
+	var initErr *dynamicInitError
+	return errors.As(err, &initErr)
+}
+
 func IsDynamicInitNotSent(err error) bool {
 	var initErr *dynamicInitError
 	if errors.As(err, &initErr) {
