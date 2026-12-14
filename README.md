@@ -264,7 +264,7 @@ pod's entry in the `marklogic-haproxy-reload-status` ConfigMap. Reports include 
 identity and fresh, verified process observations; a missing or stale report is not
 proof that connections have finished.
 
-**Path-based routing.** Prefixes match whole path segments. `/team` and
+**Path-based routing.** Public prefixes match whole path segments. `/team` and
 `/team/` both match `/team/child` and exclude `/teamx`. The root prefix
 `/` keeps the original request path. More specific paths take precedence
 over their parent paths. When several paths share a console, admin or
@@ -276,11 +276,19 @@ multiple groups resolve each Pod through its own group Service.
 matching HTTP listener after group overrides. A nonempty group `appServers`
 list replaces the inherited list. A path listener must match the path and
 target port. A direct listener must match the public port and target port.
-If both match, the cluster routing mode selects the listener. A group-only
-app does not automatically get an Ingress rule. On a shared frontend, a
-public `/team` prefix can still reach a group route such as `/team/b`.
-Keep internal routes outside public prefixes and check access controls
-before enabling the Ingress. Each path listener needs a nonempty path.
+If both match exactly, the cluster routing mode selects the listener.
+When a path matches only after adding or removing a trailing slash, an
+existing direct listener keeps the rule.
+
+A group-only app does not automatically get an Ingress rule. On a shared
+frontend, a public `/team` prefix can still reach a group route such as
+`/team/b`. For compatibility, a group-only `/team/b/` under that prefix
+keeps its existing match on `/team/b/`. It does not take over requests for
+`/team/b` or `/team/b/child`. To serve the whole subtree, publish the child
+prefix explicitly. Keep internal routes outside public prefixes and check
+access controls before enabling the Ingress.
+
+Each path listener needs a nonempty path.
 A generated prefix must resolve to one backend for its host. When no matching
 listener exists, correct the group overrides or remove the stale public rule.
 Enabling HAProxy with no active listeners also fails validation. The last

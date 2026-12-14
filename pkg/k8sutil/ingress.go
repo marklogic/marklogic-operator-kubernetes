@@ -4,6 +4,7 @@ package k8sutil
 
 import (
 	"fmt"
+	"strings"
 
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -15,13 +16,75 @@ import (
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/result"
 )
 
+// A path differing only by a trailing slash can fill a missing listener.
+// It must not redirect an existing direct rule onto the shared frontend.
+func (config *HAProxyConfig) ingressPort(proxy *marklogicv1.HAProxy, app marklogicv1.AppServers) (int32, bool) {
+	_, direct := config.FrontEndConfigMap[listenerKey(app.Port, app.TargetPort)]
+	preferPath := proxy.PathBasedRouting != nil && *proxy.PathBasedRouting
+	if config.IsPathBased && config.pathTargets[routePrefix(app.Path)] == appTargetPort(app) &&
+		(!direct || preferPath && config.exactPaths[app.Path]) {
+		return proxy.FrontendPort, true
+	}
+	return app.Port, direct
+}
+
+// Only Prefix rules that actually use the shared listener can forward
+// descendant paths to a group. Other Services and direct ports cannot.
+func (config *HAProxyConfig) sharedIngressPaths(proxy *marklogicv1.HAProxy) map[string]bool {
+	if !config.IsPathBased || !proxy.Ingress.Enabled {
+		return nil
+	}
+	paths := make(map[string]bool)
+	for _, app := range proxy.AppServers {
+		if port, ok := config.ingressPort(proxy, app); ok && port == proxy.FrontendPort {
+			paths[app.Path] = true
+		}
+	}
+	for _, rule := range proxy.Ingress.AdditionalHosts {
+		if rule.HTTP == nil {
+			continue
+		}
+		for _, path := range rule.HTTP.Paths {
+			svc := path.Backend.Service
+			if path.PathType != nil && *path.PathType == networkingv1.PathTypePrefix &&
+				svc != nil && svc.Name == "marklogic-haproxy" &&
+				(svc.Port.Name == "frontend" || svc.Port.Number == proxy.FrontendPort) {
+				paths[path.Path] = true
+			}
+		}
+	}
+	return paths
+}
+
+func (config *HAProxyConfig) backendPath(path string, published map[string]bool) string {
+	prefix := routePrefix(path)
+	if prefix == path || len(published) == 0 {
+		return prefix
+	}
+	// Keep distinct pools when one of two existing spellings is group-only.
+	if config.exactPaths[prefix] && published[prefix] != published[path] {
+		return path
+	}
+	if published[path] || published[prefix] {
+		return prefix
+	}
+	// A group-only "/team/b/" below public "/team" used to match the
+	// literal path, but not "/team/b" or "/team/b/child". Normalizing it
+	// would divert those requests away from the parent.
+	for parent := range published {
+		if parent == "/" || strings.HasPrefix(prefix, routePrefix(parent)+"/") {
+			return path
+		}
+	}
+	return prefix
+}
+
 // Cluster apps determine which Ingress rules are generated. On a shared
 // listener a Prefix can also match more specific group paths.
 func ingressRules(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]networkingv1.IngressRule, error) {
 	if config.pathError != nil {
 		return nil, config.pathError
 	}
-	preferPath := proxy.PathBasedRouting != nil && *proxy.PathBasedRouting
 	pathType := networkingv1.PathTypePrefix
 	var ingressRules []networkingv1.IngressRule
 	published := make(map[string]int32)
@@ -29,19 +92,10 @@ func ingressRules(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]networki
 		if appServer.Path == "" {
 			return nil, fmt.Errorf("spec.haproxy.appServers[%d].path is required for Prefix ingress routing", i)
 		}
-		target := appServer.TargetPort
-		if target == 0 {
-			target = appServer.Port
-		}
-		_, direct := config.FrontEndConfigMap[listenerKey(appServer.Port, appServer.TargetPort)]
 		prefix := routePrefix(appServer.Path)
-		path := config.IsPathBased && config.pathTargets[prefix] == int(target)
-		port := appServer.Port
-		switch {
-		case path && (preferPath || !direct):
-			port = proxy.FrontendPort
-		case !direct:
-			return nil, fmt.Errorf("spec.haproxy.appServers[%d] has no matching HTTP listener for Ingress path %q, port %d and targetPort %d", i, appServer.Path, appServer.Port, target)
+		port, ok := config.ingressPort(proxy, appServer)
+		if !ok {
+			return nil, fmt.Errorf("spec.haproxy.appServers[%d] has no matching HTTP listener for Ingress path %q, port %d and targetPort %d", i, appServer.Path, appServer.Port, appTargetPort(appServer))
 		}
 		if previous, exists := published[prefix]; exists {
 			if previous != port {

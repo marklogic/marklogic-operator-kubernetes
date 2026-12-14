@@ -150,6 +150,10 @@ func testNestedPathTraffic(t *testing.T, binary string, root bool) {
 		group.Replicas = new(int32)
 		group.HAProxy = &marklogicv1.HAProxyGroup{Enabled: true, PathBasedRouting: boolPtr(true)}
 	}
+	other := cr.Spec.MarkLogicGroups[0].DeepCopy()
+	other.Name = "other"
+	other.HAProxy.AppServers = []marklogicv1.AppServers{{Port: 18050, TargetPort: 8000, Path: "/team/internal/"}}
+	cr.Spec.MarkLogicGroups = append(cr.Spec.MarkLogicGroups, other)
 	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Seen-Host", r.Host)
 		w.Header().Set("Seen-Referer", r.Referer())
@@ -233,6 +237,9 @@ func testNestedPathTraffic(t *testing.T, binary string, root bool) {
 		check(prefix+"/v1/eval?q=1", prefix+" /v1/eval?q=1", 200, true)
 	}
 	check("/team/manage/child?q=1", " /child?q=1", 200, false)
+	check("/team/internal", "/team /internal", 200, true)
+	check("/team/internal/child?q=1", "/team /internal/child?q=1", 200, true)
+	check("/team/internal/", "/team/internal/ /", 200, true)
 	if root {
 		check("/", "/ /", 200, true)
 		check("/child?q=1", "/ /child?q=1", 200, true)
