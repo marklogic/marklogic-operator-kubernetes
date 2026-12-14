@@ -200,6 +200,82 @@ func TestIngressRejectsConflictingPrefixes(t *testing.T) {
 	}
 }
 
+func TestPathListenersValidateEveryGroupBeforePooling(t *testing.T) {
+	for _, order := range []string{"root first", "empty first", "same group", "same group empty first", "inherited empty path"} {
+		for _, ingress := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/ingress=%t", order, ingress), func(t *testing.T) {
+				cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
+				proxy := cr.Spec.HAProxy
+				root := marklogicv1.AppServers{Name: "app", Port: 18000, TargetPort: 8000, Path: "/"}
+				missing := marklogicv1.AppServers{Name: "other", Port: 8000}
+				proxy.PathBasedRouting = boolPtr(true)
+				proxy.AppServers = []marklogicv1.AppServers{root}
+				proxy.Ingress.Enabled = ingress
+				a := cr.Spec.MarkLogicGroups[0]
+				b := a.DeepCopy()
+				b.Name = "other"
+				a.HAProxy = &marklogicv1.HAProxyGroup{Enabled: true}
+				b.HAProxy = &marklogicv1.HAProxyGroup{Enabled: true, AppServers: []marklogicv1.AppServers{missing}}
+				cr.Spec.MarkLogicGroups = []*marklogicv1.MarklogicGroups{a, b}
+				switch order {
+				case "empty first":
+					cr.Spec.MarkLogicGroups[0], cr.Spec.MarkLogicGroups[1] = b, a
+				case "same group":
+					b.HAProxy.AppServers = []marklogicv1.AppServers{root, missing}
+				case "same group empty first":
+					b.HAProxy.AppServers = []marklogicv1.AppServers{missing, root}
+				case "inherited empty path":
+					proxy.AppServers = []marklogicv1.AppServers{missing}
+					a.HAProxy.AppServers = []marklogicv1.AppServers{root}
+					b.HAProxy.AppServers = nil
+				}
+				if err := validateHAProxySpec(cr); err == nil || !strings.Contains(err.Error(), "path") || !strings.Contains(err.Error(), "other") {
+					t.Fatalf("missing path was pooled with the root listener: %v", err)
+				}
+				config := effectiveHAProxyListeners(cr)
+				if _, err := ingressRules(proxy, config); err == nil {
+					t.Fatal("an invalid listener produced Ingress rules")
+				}
+				if _, err := haproxyServicePorts(proxy, config); err == nil {
+					t.Fatal("an invalid listener produced Service ports")
+				}
+			})
+		}
+	}
+}
+
+func TestPathListenersKeepExplicitPoolsAndDirectPorts(t *testing.T) {
+	cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
+	proxy := cr.Spec.HAProxy
+	proxy.FrontendPort = 8080
+	root := marklogicv1.AppServers{Name: "app", Port: 18000, TargetPort: 8000, Path: "/"}
+	proxy.AppServers = []marklogicv1.AppServers{root}
+	proxy.PathBasedRouting = boolPtr(true)
+	a := cr.Spec.MarkLogicGroups[0]
+	a.HAProxy = &marklogicv1.HAProxyGroup{Enabled: true}
+	b := a.DeepCopy()
+	b.Name = "other"
+	b.HAProxy.AppServers = []marklogicv1.AppServers{root, root}
+	cr.Spec.MarkLogicGroups = []*marklogicv1.MarklogicGroups{a, b}
+	if err := validateHAProxySpec(cr); err != nil {
+		t.Fatal(err)
+	}
+	config := effectiveHAProxyListeners(cr)
+	if len(config.BackendConfigMap) != 1 || len(config.BackendConfigMap["8000--path"]) != 2 {
+		t.Fatalf("expected a single root pool with both groups exactly once: %v", config.BackendConfigMap)
+	}
+	b.HAProxy.AppServers = []marklogicv1.AppServers{{Name: "direct", Port: 8000}}
+	b.HAProxy.PathBasedRouting = boolPtr(false)
+	if err := validateHAProxySpec(cr); err != nil {
+		t.Fatalf("direct listener does not need a path: %v", err)
+	}
+	b.HAProxy.PathBasedRouting = boolPtr(true)
+	b.HAProxy.Enabled = false
+	if err := validateHAProxySpec(cr); err != nil {
+		t.Fatalf("disabled listener should not contribute a path: %v", err)
+	}
+}
+
 func TestAllDirectGroupsDoNotBindAnUnusedPathPort(t *testing.T) {
 	cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
 	proxy := cr.Spec.HAProxy

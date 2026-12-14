@@ -4,8 +4,6 @@ package k8sutil
 
 import (
 	"fmt"
-	"maps"
-	"slices"
 
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -17,30 +15,11 @@ import (
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/result"
 )
 
-func pathListenerTargets(config *HAProxyConfig) (map[string]int, error) {
-	pathTargets := make(map[string]int)
-	for _, key := range slices.Sorted(maps.Keys(config.BackendConfigMap)) {
-		route := config.BackendConfigMap[key][0]
-		if !route.IsPathBased {
-			continue
-		}
-		if route.Path == "" {
-			return nil, fmt.Errorf("spec.haproxy path-based listener for group %q on port %d requires an appServer path", route.GroupName, route.Port)
-		}
-		if target, exists := pathTargets[route.Path]; exists && target != route.TargetPort {
-			return nil, fmt.Errorf("spec.haproxy path %q has conflicting targets %d and %d", route.Path, target, route.TargetPort)
-		}
-		pathTargets[route.Path] = route.TargetPort
-	}
-	return pathTargets, nil
-}
-
 // Cluster apps determine which Ingress rules are generated. On a shared
 // listener a Prefix can also match more specific group paths.
 func ingressRules(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]networkingv1.IngressRule, error) {
-	pathTargets, err := pathListenerTargets(config)
-	if err != nil {
-		return nil, err
+	if config.pathError != nil {
+		return nil, config.pathError
 	}
 	preferPath := proxy.PathBasedRouting != nil && *proxy.PathBasedRouting
 	pathType := networkingv1.PathTypePrefix
@@ -56,7 +35,7 @@ func ingressRules(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]networki
 		}
 		_, direct := config.FrontEndConfigMap[listenerKey(appServer.Port, appServer.TargetPort)]
 		prefix := routePrefix(appServer.Path)
-		path := config.IsPathBased && pathTargets[prefix] == int(target)
+		path := config.IsPathBased && config.pathTargets[prefix] == int(target)
 		port := appServer.Port
 		switch {
 		case path && (preferPath || !direct):

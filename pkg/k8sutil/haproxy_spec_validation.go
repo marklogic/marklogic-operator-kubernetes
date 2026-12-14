@@ -116,8 +116,7 @@ func validateHAProxySpec(cr *marklogicv1.MarklogicCluster) error {
 				_, err := ingressRules(h, config)
 				return err
 			}
-			_, err := pathListenerTargets(config)
-			return err
+			return config.pathError
 		}
 		return nil
 	}

@@ -200,6 +200,9 @@ func (cc *ClusterContext) createHAProxyDeploymentDef(meta metav1.ObjectMeta) *ap
 // The Service targets HAProxy's bind ports. Only HAProxy uses the app server
 // and TCP targetPorts when opening connections to MarkLogic.
 func haproxyServicePorts(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]corev1.ServicePort, error) {
+	if config.pathError != nil {
+		return nil, config.pathError
+	}
 	if len(config.BackendConfigMap) == 0 && len(config.TCPConfigMap) == 0 && !proxy.Stats.Enabled {
 		return nil, fmt.Errorf("spec.haproxy has no enabled listeners")
 	}

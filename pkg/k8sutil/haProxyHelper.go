@@ -46,6 +46,10 @@ type HAProxyConfig struct {
 	FrontEndConfigMap map[string]FrontEndConfig
 	BackendConfigMap  map[string][]BackendConfig
 	TCPConfigMap      map[string][]TCPConfig
+	// Validate effective paths before merging backends. An empty path
+	// and the root path would otherwise produce the same backend key.
+	pathTargets map[string]int
+	pathError   error
 	// Excluded lists, per group, pod ordinals that must not receive traffic even though they
 	// are within the group's replica count, such as a dynamic host whose retirement is underway.
 	Excluded map[string]map[int]bool
@@ -108,7 +112,7 @@ func routePrefix(path string) string {
 }
 
 func effectiveHAProxyListeners(cr *marklogicv1.MarklogicCluster) *HAProxyConfig {
-	config := &HAProxyConfig{}
+	config := &HAProxyConfig{pathTargets: make(map[string]int)}
 	frontendMap := make(map[string]FrontEndConfig)
 	backendMap := make(map[string][]BackendConfig)
 	tcpMap := make(map[string][]TCPConfig)
@@ -161,7 +165,7 @@ func effectiveHAProxyListeners(cr *marklogicv1.MarklogicCluster) *HAProxyConfig 
 			appServers = defaultAppServer
 		}
 		seen := make(map[string]bool)
-		for _, appServer := range appServers {
+		for i, appServer := range appServers {
 			targetPort := int(appServer.TargetPort)
 			if appServer.TargetPort == 0 {
 				targetPort = int(appServer.Port)
@@ -170,8 +174,15 @@ func effectiveHAProxyListeners(cr *marklogicv1.MarklogicCluster) *HAProxyConfig 
 			if !groupPathBased {
 				key = listenerKey(appServer.Port, appServer.TargetPort)
 			} else {
+				if !haproxyPathPattern.MatchString(appServer.Path) {
+					return &HAProxyConfig{pathError: fmt.Errorf("spec.haproxy path-based listener for group %q requires a valid appServers[%d].path on port %d", group.Name, i, appServer.Port)}
+				}
 				config.IsPathBased = true
 				appServer.Path = routePrefix(appServer.Path)
+				if target, exists := config.pathTargets[appServer.Path]; exists && target != targetPort {
+					return &HAProxyConfig{pathError: fmt.Errorf("spec.haproxy path %q has conflicting targets %d and %d", appServer.Path, target, targetPort)}
+				}
+				config.pathTargets[appServer.Path] = targetPort
 				// Keep simple paths readable. Encode nested paths without losing
 				// separators and keep '~' out of HAProxy identifiers.
 				path := strings.TrimPrefix(appServer.Path, "/")
