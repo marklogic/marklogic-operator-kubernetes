@@ -3,8 +3,14 @@
 package utils
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"os"
+	"os/exec"
 	"time"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
@@ -14,22 +20,18 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // WaitForEmptyMarkLogicCRDs accepts missing definitions and retained, empty ones.
 // Never remove a CR, strip finalizers or interpret CLI diagnostics as state.
 func WaitForEmptyMarkLogicCRDs(ctx context.Context, reader client.Reader, timeout time.Duration) error {
-	_, err := emptyMarkLogicCRDs(ctx, reader, timeout)
-	return err
-}
-
-func emptyMarkLogicCRDs(ctx context.Context, reader client.Reader, timeout time.Duration) ([]*apiextensionsv1.CustomResourceDefinition, error) {
-	var empty []*apiextensionsv1.CustomResourceDefinition
 	var pending string
 	err := wait.PollUntilContextTimeout(ctx, 2*time.Second, timeout, true, func(ctx context.Context) (bool, error) {
-		empty = empty[:0]
 		for _, resource := range []struct {
 			name string
 			list client.ObjectList
@@ -50,42 +52,102 @@ func emptyMarkLogicCRDs(ctx context.Context, reader client.Reader, timeout time.
 				return false, nil
 			}
 			if err := reader.List(ctx, resource.list, client.Limit(1)); err != nil {
+				// A failed deployment can reach cleanup before API discovery
+				// publishes the new resource. Never treat that as an empty list.
+				if meta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
+					pending += " API is not yet discoverable"
+					return false, nil
+				}
 				return false, err
 			}
 			if meta.LenList(resource.list) > 0 {
 				pending += " still has instances"
 				return false, nil
 			}
-			empty = append(empty, crd)
 		}
 		return true, nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("checking MarkLogic CRDs (%s), refusing automatic cleanup: %w", pending, err)
+		return fmt.Errorf("checking MarkLogic CRDs (%s), refusing automatic cleanup: %w", pending, err)
 	}
-	return empty, nil
+	return nil
 }
 
-// AdoptEmptyMarkLogicCRDs is only for a fresh Helm suite on the dedicated
-// test cluster. Check both definitions before changing either of them.
-func AdoptEmptyMarkLogicCRDs(ctx context.Context, c client.Client, release, namespace string, timeout time.Duration) error {
-	definitions, err := emptyMarkLogicCRDs(ctx, c, timeout)
+// Read the unstructured object so a newer API field cannot get lost during
+// comparison with the exact chart the suite is about to install.
+func liveMarkLogicCRDs(ctx context.Context, c client.Reader) (MarkLogicCRDs, error) {
+	return ReadMarkLogicCRDs(func(name string) ([]byte, error) {
+		d := &unstructured.Unstructured{}
+		d.SetGroupVersionKind(apiextensionsv1.SchemeGroupVersion.WithKind("CustomResourceDefinition"))
+		if err := c.Get(ctx, client.ObjectKey{Name: name}, d); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		return d.MarshalJSON()
+	})
+}
+
+func checkFreshCRDs(ctx context.Context, c client.Reader, expected MarkLogicCRDs, timeout time.Duration) (MarkLogicCRDs, error) {
+	defs, err := liveMarkLogicCRDs(ctx, c)
+	if err != nil || len(defs) == 0 {
+		return defs, err
+	}
+	if !defs.Matches(expected) {
+		return nil, fmt.Errorf("retained CRDs do not match the fresh installation")
+	}
+	if err := defs.CheckOwners(); err != nil {
+		return nil, err
+	}
+	if err := WaitForEmptyMarkLogicCRDs(ctx, c, timeout); err != nil {
+		return nil, err
+	}
+	// Waiting for instances to disappear can take minutes. Neither a
+	// no-op handoff nor the subsequent Kustomize apply has a patch that
+	// would otherwise catch a replacement during that interval.
+	current, err := liveMarkLogicCRDs(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	for name, d := range defs {
+		if now := current[name]; now == nil || now.UID != d.UID || now.ResourceVersion != d.ResourceVersion {
+			return nil, fmt.Errorf("CRD %s changed while checking instances", name)
+		}
+	}
+	return defs, nil
+}
+
+// AdoptEmptyMarkLogicCRDs hands a known, empty pair to the fresh Helm suite.
+// A clean cluster needs no handoff. A previous chart with a different schema
+// must be upgraded explicitly before a fresh install.
+func AdoptEmptyMarkLogicCRDs(ctx context.Context, c client.Client, release, namespace string, expected MarkLogicCRDs, timeout time.Duration) error {
+	read := func() (MarkLogicCRDs, error) { return liveMarkLogicCRDs(ctx, c) }
+	defs, err := checkFreshCRDs(ctx, c, expected, timeout)
+	if err != nil || len(defs) == 0 {
+		return err
+	}
+	owner := types.NamespacedName{Name: release, Namespace: namespace}
+	err = defs.Adopt(owner, func(name string, patch []byte) (string, error) {
+		d := &apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		if err := c.Patch(ctx, d, client.RawPatch(types.MergePatchType, patch)); err != nil {
+			return "", err
+		}
+		return d.ResourceVersion, nil
+	}, read)
 	if err != nil {
 		return err
 	}
-	for _, crd := range definitions {
-		original := crd.DeepCopy()
-		if crd.Labels == nil {
-			crd.Labels = map[string]string{}
-		}
-		if crd.Annotations == nil {
-			crd.Annotations = map[string]string{}
-		}
-		crd.Labels["app.kubernetes.io/managed-by"] = "Helm"
-		crd.Annotations["meta.helm.sh/release-name"] = release
-		crd.Annotations["meta.helm.sh/release-namespace"] = namespace
-		if err := c.Patch(ctx, crd, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
-			return fmt.Errorf("adopting empty CRD %s: %w", crd.Name, err)
+	live, err := checkFreshCRDs(ctx, c, expected, timeout)
+	if err != nil {
+		return err
+	}
+	if len(live) == 0 {
+		return fmt.Errorf("CRDs disappeared during adoption")
+	}
+	for name, d := range live {
+		if d.UID != defs[name].UID || d.Owner() != owner || d.Labels[managedBy] != "Helm" {
+			return fmt.Errorf("CRD %s identity changed during adoption", name)
 		}
 	}
 	return nil
@@ -95,8 +157,9 @@ func AdoptEmptyMarkLogicCRDs(ctx context.Context, c client.Client, release, name
 // and the cluster-scoped RBAC in config/default. Helm retains empty CRDs across
 // suites, so deleting the entire Kustomize manifest is unsafe on persistent EKS.
 type EKSClusterInstall struct {
-	namespace *corev1.Namespace
-	rbac      []client.Object
+	namespace    *corev1.Namespace
+	rbac         []client.Object
+	applyStarted bool
 }
 
 func clusterRBAC() []client.Object {
@@ -130,32 +193,199 @@ func (run *EKSClusterInstall) Start(ctx context.Context, c client.Client, namesp
 	return nil
 }
 
-// Record the installed objects once. A later same-name replacement must survive cleanup.
-func (run *EKSClusterInstall) RecordRBAC(ctx context.Context, c client.Reader) error {
-	resources := clusterRBAC()
-	for _, obj := range resources {
-		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
-			return err
+const installUID = "e2e.marklogic.progress.com/install-uid"
+
+// Deploy renders once, after the existing server dry-run. Create the five
+// shared RBAC objects exclusively so a concurrent install cannot be adopted.
+// Keep the normal kubectl field manager for the rest of the manifest.
+func (run *EKSClusterInstall) Deploy(ctx context.Context, c client.Client) error {
+	// A make prerequisite may print diagnostics on stdout. Keep them out of YAML.
+	file, err := os.CreateTemp("", "marklogic-eks-*.yaml")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+	cmd := exec.CommandContext(ctx, "make", "deploy", "E2E_RUNTIME=eks", "EKS_RENDER_ONLY=true")
+	cmd.Env = append(os.Environ(), "EKS_RENDER_FILE="+file.Name())
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("rendering EKS deployment: %w", err)
+	}
+	raw, err := io.ReadAll(file)
+	if err != nil {
+		return err
+	}
+	manifest, err := run.prepareDeployment(ctx, c, raw)
+	if err != nil {
+		return err
+	}
+	run.applyStarted = true
+	kubectl := os.Getenv("KUBECTL")
+	if kubectl == "" {
+		kubectl = "kubectl"
+	}
+	cmd = exec.CommandContext(ctx, kubectl, "apply", "--server-side", "-f", "-")
+	cmd.Stdin = bytes.NewReader(manifest)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	return cmd.Run()
+}
+
+// Preserve the original YAML for kubectl. Reject unexpected or missing
+// cluster-scoped resources before the first RBAC create.
+func splitDeployment(raw []byte, namespace string) ([]byte, []client.Object, MarkLogicCRDs, error) {
+	expected := map[string]client.Object{}
+	for _, obj := range clusterRBAC() {
+		expected[obj.GetName()] = obj
+	}
+	reader := yaml.NewYAMLReader(bufio.NewReader(bytes.NewReader(raw)))
+	var manifest, crds bytes.Buffer
+	var resources []client.Object
+	for {
+		doc, err := reader.Read()
+		if err == io.EOF {
+			break
 		}
-		if obj.GetUID() == "" || obj.GetDeletionTimestamp() != nil {
-			return fmt.Errorf("unverified RBAC resource %s", obj.GetName())
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		doc = bytes.TrimPrefix(doc, []byte("---\n"))
+		var meta metav1.PartialObjectMetadata
+		if err := yaml.Unmarshal(doc, &meta); err != nil {
+			return nil, nil, nil, err
+		}
+		switch meta.Kind {
+		case "ClusterRole", "ClusterRoleBinding":
+			obj := expected[meta.Name]
+			if obj == nil || meta.APIVersion != rbacv1.SchemeGroupVersion.String() || meta.Namespace != "" {
+				return nil, nil, nil, fmt.Errorf("unexpected cluster RBAC %s", meta.Name)
+			}
+			_, role := obj.(*rbacv1.ClusterRole)
+			if role != (meta.Kind == "ClusterRole") {
+				return nil, nil, nil, fmt.Errorf("unexpected kind for %s", meta.Name)
+			}
+			if err := yaml.Unmarshal(doc, obj); err != nil {
+				return nil, nil, nil, err
+			}
+			resources = append(resources, obj)
+			delete(expected, meta.Name)
+			continue
+		case "CustomResourceDefinition":
+			crds.WriteString("---\n")
+			crds.Write(doc)
+		case "Namespace":
+			if meta.Name != namespace {
+				return nil, nil, nil, fmt.Errorf("unexpected EKS namespace %s", meta.Name)
+			}
+		default:
+			if meta.Namespace != namespace {
+				return nil, nil, nil, fmt.Errorf("unexpected EKS deployment object %s/%s", meta.Kind, meta.Name)
+			}
+		}
+		manifest.WriteString("---\n")
+		manifest.Write(doc)
+	}
+	if len(expected) != 0 {
+		return nil, nil, nil, fmt.Errorf("missing cluster RBAC in EKS deployment")
+	}
+	target, err := DecodeMarkLogicCRDs(crds.String())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return manifest.Bytes(), resources, target, nil
+}
+
+func (run *EKSClusterInstall) prepareDeployment(ctx context.Context, c client.Client, raw []byte) ([]byte, error) {
+	if run.namespace == nil || run.namespace.UID == "" {
+		return nil, fmt.Errorf("missing EKS installation namespace UID")
+	}
+	manifest, resources, target, err := splitDeployment(raw, run.namespace.Name)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := checkFreshCRDs(ctx, c, target, 3*time.Minute); err != nil {
+		return nil, err
+	}
+	if err := CheckEKSNamespace(ctx, c, run.namespace); err != nil {
+		return nil, err
+	}
+	for _, obj := range resources {
+		annotations := obj.GetAnnotations()
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		annotations[installUID] = string(run.namespace.UID)
+		obj.SetAnnotations(annotations)
+		err := c.Create(ctx, obj)
+		if apierrors.IsAlreadyExists(err) {
+			return nil, err
+		}
+		// Record each response immediately. On a lost response only the
+		// installation marker can establish whether this create succeeded.
+		run.rbac = append(run.rbac, obj)
+		if err != nil {
+			return nil, fmt.Errorf("creating RBAC %s: %w", obj.GetName(), err)
+		}
+		if obj.GetUID() == "" || obj.GetAnnotations()[installUID] != string(run.namespace.UID) {
+			return nil, fmt.Errorf("unverified RBAC resource %s", obj.GetName())
 		}
 	}
-	run.rbac = resources
+	return manifest, nil
+}
+
+// CheckEKSNamespace guards commands that accept a namespace name but no UID.
+func CheckEKSNamespace(ctx context.Context, c client.Reader, ns *corev1.Namespace) error {
+	if ns == nil || ns.UID == "" {
+		return fmt.Errorf("missing EKS installation namespace UID")
+	}
+	current := &corev1.Namespace{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(ns), current); err != nil {
+		return err
+	}
+	if current.UID != ns.UID || current.DeletionTimestamp != nil {
+		return fmt.Errorf("namespace %s changed during EKS setup", ns.Name)
+	}
 	return nil
+}
+
+// DeleteEKSNamespace only removes the namespace returned by the create call.
+func DeleteEKSNamespace(ctx context.Context, c client.Client, ns *corev1.Namespace) error {
+	if ns == nil || ns.UID == "" {
+		return fmt.Errorf("refusing to delete namespace without a UID")
+	}
+	return deleteFixture(ctx, c, ns)
 }
 
 func (run *EKSClusterInstall) Cleanup(ctx context.Context, c client.Client) error {
 	if run.namespace == nil {
 		return nil
 	}
-	for _, obj := range append(run.rbac, run.namespace) {
-		if obj.GetUID() == "" {
-			return fmt.Errorf("refusing to delete %s without a UID", obj.GetName())
-		}
-		if err := deleteFixture(ctx, c, obj); err != nil {
+	// Only the actual apply can have started a manager. A preflight
+	// rejection must not depend on another installation's CRs disappearing.
+	if run.applyStarted {
+		if err := WaitForEmptyMarkLogicCRDs(ctx, c, 3*time.Minute); err != nil {
 			return err
 		}
 	}
-	return nil
+	var errs []error
+	for i := len(run.rbac) - 1; i >= 0; i-- {
+		obj := run.rbac[i]
+		live := obj.DeepCopyObject().(client.Object)
+		live.SetAnnotations(nil)
+		live.SetUID("")
+		live.SetResourceVersion("")
+		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), live); err != nil {
+			if !apierrors.IsNotFound(err) {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		uid, rv := live.GetUID(), live.GetResourceVersion()
+		if uid == "" || rv == "" || (obj.GetUID() != "" && uid != obj.GetUID()) || live.GetAnnotations()[installUID] != string(run.namespace.UID) {
+			errs = append(errs, fmt.Errorf("keeping unverified RBAC %s", obj.GetName()))
+			continue
+		}
+		errs = append(errs, client.IgnoreNotFound(c.Delete(ctx, live, client.Preconditions{UID: &uid, ResourceVersion: &rv})))
+	}
+	return errors.Join(append(errs, DeleteEKSNamespace(ctx, c, run.namespace))...)
 }

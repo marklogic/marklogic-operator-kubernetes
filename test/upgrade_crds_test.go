@@ -7,61 +7,24 @@ package upgradee2e
 import (
 	"encoding/json"
 	"fmt"
-	"io"
-	"reflect"
 	"strings"
 
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	testutils "github.com/marklogic/marklogic-operator-kubernetes/test/utils"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/version"
-	"k8s.io/apimachinery/pkg/util/yaml"
 )
-
-const (
-	managedBy        = "app.kubernetes.io/managed-by"
-	releaseName      = "meta.helm.sh/release-name"
-	releaseNamespace = "meta.helm.sh/release-namespace"
-)
-
-// Keep the full spec, including fields unknown to this version of the Go client.
-type upgradeCRD struct {
-	metav1.TypeMeta   `json:",inline"`
-	metav1.ObjectMeta `json:"metadata"`
-	Spec              map[string]any                                 `json:"spec"`
-	Status            apiextensionsv1.CustomResourceDefinitionStatus `json:"status"`
-}
-
-type upgradeCRDs map[string]*upgradeCRD
 
 type upgradeCRDPlan struct {
 	owner                releaseRef
-	source, target, live upgradeCRDs
+	source, target, live testutils.MarkLogicCRDs
 	helmFlags            []string
 }
 
-func (d *upgradeCRD) owner() releaseRef {
-	return releaseRef{d.Annotations[releaseName], d.Annotations[releaseNamespace]}
+func (p *upgradeCRDPlan) ownerKey() types.NamespacedName {
+	return types.NamespacedName{Name: p.owner.name, Namespace: p.owner.namespace}
 }
 
-func (d *upgradeCRD) validate(name string) error {
-	versions, _ := d.Spec["versions"].([]any)
-	if d.APIVersion != "apiextensions.k8s.io/v1" || d.Kind != "CustomResourceDefinition" || d.Name != name ||
-		d.Annotations["helm.sh/resource-policy"] != "keep" || d.Spec["group"] != "marklogic.progress.com" ||
-		d.Spec["scope"] != "Namespaced" || len(versions) != 1 {
-		return fmt.Errorf("invalid or unprotected CRD %s", name)
-	}
-	version, _ := versions[0].(map[string]any)
-	if version["name"] != "v1" || version["served"] != true || version["storage"] != true {
-		return fmt.Errorf("unexpected API version for %s", name)
-	}
-	// The API server defaults this one field on both published charts.
-	if reflect.DeepEqual(d.Spec["conversion"], map[string]any{"strategy": "None"}) {
-		delete(d.Spec, "conversion")
-	}
-	return nil
-}
-
-func (r *upgradeRunner) renderUpgradeCRDs(owner releaseRef, chart, version string) (upgradeCRDs, error) {
+func (r *upgradeRunner) renderUpgradeCRDs(owner releaseRef, chart, version string) (testutils.MarkLogicCRDs, error) {
 	args := []string{"template", owner.name, chart, "--namespace", owner.namespace,
 		"--show-only", "templates/marklogiccluster-crd.yaml", "--show-only", "templates/marklogicgroup-crd.yaml"}
 	if version != "" {
@@ -71,103 +34,14 @@ func (r *upgradeRunner) renderUpgradeCRDs(owner releaseRef, chart, version strin
 	if err != nil {
 		return nil, fmt.Errorf("render CRDs for %s: %w", chart, err)
 	}
-	decoder := yaml.NewYAMLOrJSONDecoder(strings.NewReader(out), 4096)
-	defs := upgradeCRDs{}
-	for {
-		var d upgradeCRD
-		if err := decoder.Decode(&d); err == io.EOF {
-			break
-		} else if err != nil {
-			return nil, fmt.Errorf("decode CRDs for %s: %w", chart, err)
-		}
-		if defs[d.Name] != nil {
-			return nil, fmt.Errorf("duplicate CRD in %s", chart)
-		}
-		defs[d.Name] = &d
-	}
-	for _, name := range marklogicCRDs {
-		if defs[name] == nil {
-			return nil, fmt.Errorf("missing CRD %s in %s", name, chart)
-		}
-		if err := defs[name].validate(name); err != nil {
-			return nil, err
-		}
-	}
-	if len(defs) != len(marklogicCRDs) {
-		return nil, fmt.Errorf("unexpected extra manifests in CRD templates for %s", chart)
-	}
-	return defs, nil
+	return testutils.DecodeMarkLogicCRDs(out)
 }
 
-func (r *upgradeRunner) liveUpgradeCRDs() (upgradeCRDs, error) {
-	defs := upgradeCRDs{}
-	for _, name := range marklogicCRDs {
+func (r *upgradeRunner) liveUpgradeCRDs() (testutils.MarkLogicCRDs, error) {
+	return testutils.ReadMarkLogicCRDs(func(name string) ([]byte, error) {
 		out, err := r.execute(nil, false, "kubectl", "get", "crd", name, "--ignore-not-found", "--show-managed-fields", "-o", "json")
-		if err != nil {
-			return nil, fmt.Errorf("read CRD %s: %w", name, err)
-		}
-		if strings.TrimSpace(out) == "" {
-			continue
-		}
-		var d upgradeCRD
-		if err := json.Unmarshal([]byte(out), &d); err != nil {
-			return nil, fmt.Errorf("decode CRD %s: %w", name, err)
-		}
-		if err := d.validate(name); err != nil {
-			return nil, err
-		}
-		ready := map[apiextensionsv1.CustomResourceDefinitionConditionType]bool{}
-		for _, c := range d.Status.Conditions {
-			ready[c.Type] = c.Status == apiextensionsv1.ConditionTrue
-		}
-		if d.UID == "" || d.ResourceVersion == "" || d.DeletionTimestamp != nil || len(d.Finalizers) != 0 ||
-			len(d.OwnerReferences) != 0 || !ready[apiextensionsv1.Established] || !ready[apiextensionsv1.NamesAccepted] ||
-			!reflect.DeepEqual(d.Status.StoredVersions, []string{"v1"}) {
-			return nil, fmt.Errorf("unsafe or unready CRD %s", name)
-		}
-		defs[name] = &d
-	}
-	if len(defs) != 0 && len(defs) != len(marklogicCRDs) {
-		return nil, fmt.Errorf("incomplete MarkLogic CRD pair")
-	}
-	return defs, nil
-}
-
-func (defs upgradeCRDs) matches(expected upgradeCRDs) bool {
-	for _, name := range marklogicCRDs {
-		if defs[name] == nil || expected[name] == nil || !reflect.DeepEqual(defs[name].Spec, expected[name].Spec) {
-			return false
-		}
-	}
-	return true
-}
-
-func (d *upgradeCRD) knownOwner() bool {
-	owner := d.owner()
-	kustomize := false
-	for _, field := range d.ManagedFields {
-		if field.FieldsV1 == nil {
-			continue
-		}
-		var fields struct {
-			Spec map[string]json.RawMessage `json:"f:spec"`
-		}
-		if json.Unmarshal(field.FieldsV1.Raw, &fields) != nil {
-			return false
-		}
-		if fields.Spec["f:versions"] == nil || field.Manager == "helm" {
-			continue
-		}
-		if field.Manager != "kubectl" || field.Operation != metav1.ManagedFieldsOperationApply {
-			return false
-		}
-		kustomize = true
-	}
-	if owner == (releaseRef{}) && d.Labels[managedBy] == "" {
-		return kustomize
-	}
-	return d.Labels[managedBy] == "Helm" && (owner == (releaseRef{"marklogic-operator", "marklogic-operator-system"}) ||
-		(owner.name == owner.namespace && matchesUpgradeReleaseName(owner.name, "")))
+		return []byte(strings.TrimSpace(out)), err
+	})
 }
 
 // The dedicated test cluster may retain the previous suite's empty definitions.
@@ -184,14 +58,11 @@ func (r *upgradeRunner) prepareUpgradeCRDs(release, namespace string) (*upgradeC
 	if p.live, err = r.liveUpgradeCRDs(); err != nil || len(p.live) == 0 {
 		return p, err
 	}
-	if !p.live.matches(p.source) && !p.live.matches(p.target) {
+	if !p.live.Matches(p.source) && !p.live.Matches(p.target) {
 		return nil, fmt.Errorf("retained CRDs do not match a single source or target chart")
 	}
-	for _, name := range marklogicCRDs {
-		d := p.live[name]
-		if !d.knownOwner() || d.owner() != p.live[marklogicCRDs[0]].owner() {
-			return nil, fmt.Errorf("unrecognized or inconsistent CRD ownership for %s", name)
-		}
+	if err := p.live.CheckOwners(); err != nil {
+		return nil, err
 	}
 	if err := r.checkEmptyUpgradeCRDs(); err != nil {
 		return nil, err
@@ -230,29 +101,6 @@ func (r *upgradeRunner) checkEmptyUpgradeCRDs() error {
 	return nil
 }
 
-// Patch only the three ownership keys, conditioned on the exact object read.
-// A nil value in a merge patch removes a key that was absent before adoption.
-func (r *upgradeRunner) patchCRDOwner(d *upgradeCRD, rv string, owner releaseRef) (string, error) {
-	var manager, release, namespace any
-	if owner.name != "" {
-		manager, release, namespace = "Helm", owner.name, owner.namespace
-	}
-	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
-		"uid": d.UID, "resourceVersion": rv,
-		"labels":      map[string]any{managedBy: manager},
-		"annotations": map[string]any{releaseName: release, releaseNamespace: namespace},
-	}})
-	if err != nil {
-		return "", err
-	}
-	out, err := r.execute(nil, false, "kubectl", "patch", "crd", d.Name, "--type=merge", "-p", string(patch),
-		"-o", "jsonpath={.metadata.resourceVersion}")
-	if err != nil || strings.TrimSpace(out) == "" {
-		return "", fmt.Errorf("could not confirm CRD ownership patch for %s; inspect both definitions", d.Name)
-	}
-	return strings.TrimSpace(out), nil
-}
-
 func (r *upgradeRunner) adoptUpgradeCRDs(p *upgradeCRDPlan) error {
 	if len(p.live) == 0 {
 		return nil
@@ -260,28 +108,13 @@ func (r *upgradeRunner) adoptUpgradeCRDs(p *upgradeCRDPlan) error {
 	if err := r.checkEmptyUpgradeCRDs(); err != nil {
 		return err
 	}
-	first, second := p.live[marklogicCRDs[0]], p.live[marklogicCRDs[1]]
-	rv, err := r.patchCRDOwner(first, first.ResourceVersion, p.owner)
-	if err != nil {
-		return err
-	}
-	if _, err := r.patchCRDOwner(second, second.ResourceVersion, p.owner); err != nil {
-		// A timeout can also mean a successful write. Only restore the first
-		// object when the second still has its old owner and neither UID changed.
-		live, readErr := r.liveUpgradeCRDs()
-		if readErr == nil && live.matches(p.live) && live[first.Name].UID == first.UID &&
-			live[first.Name].ResourceVersion == rv && live[first.Name].owner() == p.owner &&
-			live[second.Name].UID == second.UID && live[second.Name].owner() == second.owner() {
-			if _, rollbackErr := r.patchCRDOwner(first, rv, first.owner()); rollbackErr != nil {
-				return fmt.Errorf("%w; rollback failed: %v", err, rollbackErr)
-			}
-		}
-		return err
-	}
-	return nil
+	return p.live.Adopt(p.ownerKey(), func(name string, patch []byte) (string, error) {
+		out, err := r.execute(nil, false, "kubectl", "patch", "crd", name, "--type=merge", "-p", string(patch), "-o", "jsonpath={.metadata.resourceVersion}")
+		return strings.TrimSpace(out), err
+	}, r.liveUpgradeCRDs)
 }
 
-func (r *upgradeRunner) verifyUpgradeCRDs(p *upgradeCRDPlan, expected upgradeCRDs) error {
+func (r *upgradeRunner) verifyUpgradeCRDs(p *upgradeCRDPlan, expected testutils.MarkLogicCRDs) error {
 	live, err := r.liveUpgradeCRDs()
 	if err != nil {
 		return err
@@ -289,11 +122,11 @@ func (r *upgradeRunner) verifyUpgradeCRDs(p *upgradeCRDPlan, expected upgradeCRD
 	if len(expected) == 0 && len(live) == 0 {
 		return nil
 	}
-	if !live.matches(expected) {
+	if !live.Matches(expected) {
 		return fmt.Errorf("live MarkLogic CRDs do not match the rendered chart")
 	}
 	for name, d := range live {
-		if d.owner() != p.owner || !d.knownOwner() || (p.live[name] != nil && p.live[name].UID != d.UID) {
+		if d.Owner() != p.ownerKey() || !d.KnownOwner() || (p.live[name] != nil && p.live[name].UID != d.UID) {
 			return fmt.Errorf("CRD %s ownership or UID changed", name)
 		}
 	}

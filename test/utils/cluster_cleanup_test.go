@@ -3,8 +3,11 @@
 package utils
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +17,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -30,7 +34,7 @@ func clusterClient(t *testing.T, objects ...client.Object) client.WithWatch {
 			t.Fatal(err)
 		}
 	}
-	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+	return fake.NewClientBuilder().WithScheme(scheme).WithReturnManagedFields().WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			if obj.GetUID() == "" {
 				obj.SetUID(types.UID("uid-" + obj.GetName()))
@@ -43,7 +47,7 @@ func clusterClient(t *testing.T, objects ...client.Object) client.WithWatch {
 func TestEmptyMarkLogicCRDs(t *testing.T) {
 	ctx := context.Background()
 	for _, kind := range []string{"marklogicgroups", "marklogicclusters"} {
-		for _, scenario := range []string{"absent", "retained", "terminating", "in use", "get failed", "list failed"} {
+		for _, scenario := range []string{"absent", "retained", "terminating", "in use", "get failed", "list failed", "not discoverable"} {
 			t.Run(kind+"/"+scenario, func(t *testing.T) {
 				d := &apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: kind + ".marklogic.progress.com", Finalizers: []string{"example.com/hold"}}}
 				c := clusterClient(t)
@@ -72,8 +76,11 @@ func TestEmptyMarkLogicCRDs(t *testing.T) {
 					faults.Get = func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 						return errors.New("get failed")
 					}
-				case "list failed":
+				case "list failed", "not discoverable":
 					faults.List = func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+						if scenario == "not discoverable" {
+							return &meta.NoKindMatchError{}
+						}
 						return errors.New("list failed")
 					}
 				}
@@ -95,130 +102,351 @@ func TestEmptyMarkLogicCRDs(t *testing.T) {
 	}
 }
 
-func TestEKSClusterInstallCleanup(t *testing.T) {
-	ctx := context.Background()
-	const namespace = "marklogic-operator-system"
-	for _, scenario := range []string{"existing namespace", "existing role", "setup failed", "success", "replaced role"} {
+func retainedCRDs() []*apiextensionsv1.CustomResourceDefinition {
+	var defs []*apiextensionsv1.CustomResourceDefinition
+	for i, name := range marklogicCRDs {
+		kind := []string{"MarklogicCluster", "MarklogicGroup"}[i]
+		d := &apiextensionsv1.CustomResourceDefinition{
+			TypeMeta: metav1.TypeMeta{APIVersion: "apiextensions.k8s.io/v1", Kind: "CustomResourceDefinition"},
+			ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID("uid-" + name),
+				Annotations: map[string]string{"helm.sh/resource-policy": "keep", releaseName: "mlop-upg-cluster-old", releaseNamespace: "mlop-upg-cluster-old", "untouched": "yes"},
+				Labels:      map[string]string{managedBy: "Helm"}},
+			Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+				Group: "marklogic.progress.com", Scope: apiextensionsv1.NamespaceScoped,
+				Names:    apiextensionsv1.CustomResourceDefinitionNames{Kind: kind, Plural: strings.Split(name, ".")[0]},
+				Versions: []apiextensionsv1.CustomResourceDefinitionVersion{{Name: "v1", Served: true, Storage: true}},
+			},
+			Status: apiextensionsv1.CustomResourceDefinitionStatus{StoredVersions: []string{"v1"}, Conditions: []apiextensionsv1.CustomResourceDefinitionCondition{
+				{Type: apiextensionsv1.NamesAccepted, Status: apiextensionsv1.ConditionTrue},
+				{Type: apiextensionsv1.Established, Status: apiextensionsv1.ConditionTrue},
+			}},
+		}
+		defs = append(defs, d)
+	}
+	return defs
+}
+
+func renderedCRDs(t *testing.T) string {
+	t.Helper()
+	var b strings.Builder
+	for _, d := range retainedCRDs() {
+		data, err := json.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&b, "---\n%s\n", data)
+	}
+	return b.String()
+}
+
+func TestAdoptEmptyMarkLogicCRDs(t *testing.T) {
+	target, err := DecodeMarkLogicCRDs(renderedCRDs(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for scenario, wantPatches := range map[string]int{
+		"absent": 0, "single": 0, "foreign": 0, "mixed owners": 0, "unknown manager": 0, "wrong schema": 0,
+		"unready": 0, "busy second": 0, "empty": 2, "kustomize": 2, "first conflict": 1, "first lost response": 1,
+		"second conflict": 3, "kustomize conflict": 3, "second lost response": 2, "changed before rollback": 2,
+	} {
 		t.Run(scenario, func(t *testing.T) {
-			var run EKSClusterInstall
-			c := clusterClient(t)
-			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
-			roles := clusterRBAC()
-			var existing client.Object
+			ctx := context.Background()
+			defs := retainedCRDs()
 			switch scenario {
-			case "existing namespace":
-				existing = ns
-			case "existing role":
-				existing = roles[0]
+			case "absent":
+				defs = nil
+			case "single":
+				defs = defs[:1]
+			case "foreign":
+				for _, d := range defs {
+					d.Annotations[releaseName] = "foreign"
+				}
+			case "mixed owners":
+				defs[1].Annotations[releaseName] = "marklogic-operator"
+				defs[1].Annotations[releaseNamespace] = "marklogic-operator-system"
+			case "wrong schema":
+				defs[1].Spec.Versions[0].Deprecated = true
+			case "unready":
+				defs[1].Status.Conditions = nil
+			case "kustomize", "kustomize conflict", "unknown manager":
+				for _, d := range defs {
+					d.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "kubectl", Operation: metav1.ManagedFieldsOperationApply, FieldsType: "FieldsV1", APIVersion: "apiextensions.k8s.io/v1", FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:versions":{}}}`)}}}
+					if scenario == "unknown manager" {
+						d.ManagedFields[0].Manager = "someone"
+						continue
+					}
+					delete(d.Annotations, releaseName)
+					delete(d.Annotations, releaseNamespace)
+					d.Labels = nil
+				}
 			}
-			if existing != nil {
-				if err := c.Create(ctx, existing); err != nil {
+			var objects []client.Object
+			for _, d := range defs {
+				objects = append(objects, d)
+			}
+			c := clusterClient(t, objects...)
+			if scenario == "busy second" {
+				if err := c.Create(ctx, &marklogicv1.MarklogicGroup{ObjectMeta: metav1.ObjectMeta{Name: "outside", Namespace: "other"}}); err != nil {
 					t.Fatal(err)
 				}
-				if err := run.Start(ctx, c, namespace); err == nil {
-					t.Fatal("accepted existing install")
-				}
-				if err := run.Cleanup(ctx, c); err != nil {
-					t.Fatal(err)
-				}
-				if err := c.Get(ctx, client.ObjectKeyFromObject(existing), existing); err != nil {
-					t.Fatal("removed existing object")
-				}
-				return
 			}
-			if err := run.Start(ctx, c, namespace); err != nil {
-				t.Fatal(err)
-			}
-			if scenario != "setup failed" {
-				for _, role := range roles {
-					if err := c.Create(ctx, role); err != nil {
+			patches := 0
+			guarded := interceptor.NewClient(c, interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+				patches++
+				body, err := p.Data(obj)
+				var patch map[string]metav1.ObjectMeta
+				if err != nil || json.Unmarshal(body, &patch) != nil || len(patch) != 1 || patch["metadata"].UID != types.UID("uid-"+obj.GetName()) || patch["metadata"].ResourceVersion == "" {
+					t.Fatal("missing metadata-only identity preconditions")
+				}
+				if scenario == "first conflict" && patches == 1 || (scenario == "second conflict" || scenario == "kustomize conflict") && patches == 2 {
+					return errors.New("conflict")
+				}
+				if scenario == "changed before rollback" && patches == 2 {
+					d := &apiextensionsv1.CustomResourceDefinition{}
+					if err := c.Get(ctx, client.ObjectKey{Name: defs[0].Name}, d); err != nil {
 						t.Fatal(err)
 					}
+					d.Annotations["concurrent"] = "other"
+					if err := c.Update(ctx, d); err != nil {
+						t.Fatal(err)
+					}
+					return errors.New("conflict")
 				}
-				if err := run.RecordRBAC(ctx, c); err != nil {
-					t.Fatal(err)
+				if err := c.Patch(ctx, obj, p, opts...); err != nil {
+					return err
+				}
+				if scenario == "first lost response" && patches == 1 || scenario == "second lost response" && patches == 2 {
+					return errors.New("lost response")
+				}
+				return nil
+			}})
+			err := AdoptEmptyMarkLogicCRDs(ctx, guarded, "marklogic-operator", "marklogic-operator-system", target, 100*time.Millisecond)
+			wantOK := scenario == "absent" || scenario == "empty" || scenario == "kustomize"
+			if (err == nil) != wantOK || patches != wantPatches {
+				t.Fatalf("patches=%d want %d, adoption result: %v", patches, wantPatches, err)
+			}
+			if scenario == "first lost response" {
+				if err := AdoptEmptyMarkLogicCRDs(ctx, guarded, "marklogic-operator", "marklogic-operator-system", target, 100*time.Millisecond); err == nil || patches != 1 {
+					t.Fatal("retried adoption after an ambiguous partial write")
 				}
 			}
-			if scenario == "replaced role" {
-				replacement := roles[0]
-				if err := c.Delete(ctx, replacement); err != nil {
+			for i, d := range defs {
+				got := &apiextensionsv1.CustomResourceDefinition{}
+				if err := c.Get(ctx, client.ObjectKeyFromObject(d), got); err != nil {
 					t.Fatal(err)
 				}
-				replacement.SetUID("new")
-				replacement.SetResourceVersion("")
-				if err := c.Create(ctx, replacement); err != nil {
-					t.Fatal(err)
+				want := d.Annotations[releaseName]
+				if wantOK || scenario == "second lost response" || i == 0 && (scenario == "first lost response" || scenario == "changed before rollback") {
+					want = "marklogic-operator"
 				}
-				var guarded bool
-				guardedClient := interceptor.NewClient(c, interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-					options := (&client.DeleteOptions{}).ApplyOptions(opts)
-					guarded = options.Preconditions != nil && options.Preconditions.UID != nil && *options.Preconditions.UID == obj.GetUID() && obj.GetUID() != "new"
-					return errors.New("precondition failed")
-				}})
-				if err := run.Cleanup(ctx, guardedClient); err == nil || !guarded {
-					t.Fatalf("missing UID guard: %v", err)
-				}
-				return
-			}
-			if err := run.Cleanup(ctx, c); err != nil {
-				t.Fatal(err)
-			}
-			for _, obj := range append(roles, ns) {
-				if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); !apierrors.IsNotFound(err) {
-					t.Fatalf("cleanup left %s: %v", obj.GetName(), err)
+				if got.UID != d.UID || got.Annotations["untouched"] != "yes" || got.Annotations["helm.sh/resource-policy"] != "keep" || got.Annotations[releaseName] != want {
+					t.Fatalf("unexpected CRD identity: %s %v", got.UID, got.Annotations)
 				}
 			}
 		})
 	}
 }
 
-func TestAdoptEmptyMarkLogicCRDs(t *testing.T) {
-	for _, scenario := range []string{"fresh", "empty", "busy second definition", "concurrent update"} {
+func renderedInstall(t *testing.T) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	b.WriteString(renderedCRDs(t))
+	for _, obj := range clusterRBAC() {
+		kind := "ClusterRole"
+		if _, binding := obj.(*rbacv1.ClusterRoleBinding); binding {
+			kind += "Binding"
+		}
+		fmt.Fprintf(&b, "---\napiVersion: rbac.authorization.k8s.io/v1\nkind: %s\nmetadata:\n  name: %s\n", kind, obj.GetName())
+	}
+	b.WriteString("---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: manager\n  namespace: marklogic-operator-system\n")
+	return b.Bytes()
+}
+
+func TestEKSClusterInstallCleanup(t *testing.T) {
+	ctx := context.Background()
+	const namespace = "marklogic-operator-system"
+	for _, scenario := range []string{"existing namespace", "existing role", "racing role", "failed second create", "lost response", "missing UID", "success", "replacement", "cleanup read failure", "changed marker"} {
 		t.Run(scenario, func(t *testing.T) {
-			ctx := context.Background()
+			var run EKSClusterInstall
 			c := clusterClient(t)
-			var definitions []*apiextensionsv1.CustomResourceDefinition
-			if scenario != "fresh" {
-				for _, name := range []string{"marklogicclusters", "marklogicgroups"} {
-					d := &apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: name + ".marklogic.progress.com", Annotations: map[string]string{"helm.sh/resource-policy": "keep"}}}
-					if err := c.Create(ctx, d); err != nil {
-						t.Fatal(err)
-					}
-					definitions = append(definitions, d)
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
+			roles := clusterRBAC()
+			if scenario == "existing namespace" || scenario == "existing role" {
+				var existing client.Object = ns
+				if scenario == "existing role" {
+					existing = roles[0]
 				}
+				if err := c.Create(ctx, existing); err != nil {
+					t.Fatal(err)
+				}
+				if run.Start(ctx, c, namespace) == nil {
+					t.Fatal("accepted existing install")
+				}
+				if err := run.Cleanup(ctx, c); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Get(ctx, client.ObjectKeyFromObject(existing), existing); err != nil {
+					t.Fatal("deleted existing install")
+				}
+				return
 			}
-			if scenario == "busy second definition" {
-				if err := c.Create(ctx, &marklogicv1.MarklogicGroup{ObjectMeta: metav1.ObjectMeta{Name: "occupied", Namespace: "other"}}); err != nil {
+			if err := run.Start(ctx, c, namespace); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "racing role" {
+				if err := c.Create(ctx, roles[1]); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if scenario == "concurrent update" {
-				c = interceptor.NewClient(c, interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
-					d := definitions[0].DeepCopy()
-					d.Annotations["other"] = "owner"
-					if err := c.Update(ctx, d); err != nil {
-						t.Fatal(err)
+			creates := 0
+			installClient := interceptor.NewClient(c, interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				creates++
+				if creates == 2 && scenario == "failed second create" {
+					return errors.New("denied")
+				}
+				if err := c.Create(ctx, obj, opts...); err != nil {
+					return err
+				}
+				if creates == 2 && (scenario == "lost response" || scenario == "missing UID") {
+					obj.SetUID("")
+					if scenario == "lost response" {
+						return errors.New("response lost")
 					}
-					return c.Patch(ctx, obj, p, opts...)
-				}})
+				}
+				return nil
+			}})
+			remaining, err := run.prepareDeployment(ctx, installClient, renderedInstall(t))
+			fail := scenario == "racing role" || scenario == "failed second create" || scenario == "lost response" || scenario == "missing UID"
+			if (err != nil) != fail || fail && creates != 2 {
+				t.Fatalf("unexpected create count %d, error %v", creates, err)
 			}
-			err := AdoptEmptyMarkLogicCRDs(ctx, c, "operator", "test", 100*time.Millisecond)
-			if (err == nil) != (scenario == "fresh" || scenario == "empty") {
-				t.Fatalf("unexpected adoption result: %v", err)
+			if !fail && (bytes.Contains(remaining, []byte("kind: ClusterRole")) || !bytes.Contains(remaining, []byte("kind: Deployment")) || len(run.rbac) != len(roles)) {
+				t.Fatal("incomplete separation of RBAC and SSA resources")
 			}
-			for _, d := range definitions {
-				got := &apiextensionsv1.CustomResourceDefinition{}
-				if err := c.Get(ctx, client.ObjectKeyFromObject(d), got); err != nil {
+			if scenario == "replacement" || scenario == "changed marker" {
+				obj := roles[0]
+				if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
 					t.Fatal(err)
 				}
-				if got.UID != d.UID || got.Annotations["helm.sh/resource-policy"] != "keep" {
-					t.Fatal("replaced definition or lost retention annotation")
+				if scenario == "replacement" {
+					if err := c.Delete(ctx, obj); err != nil {
+						t.Fatal(err)
+					}
+					obj.SetUID("replacement")
+					obj.SetResourceVersion("")
+					if err := c.Create(ctx, obj); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					obj.SetAnnotations(nil)
+					if err := c.Update(ctx, obj); err != nil {
+						t.Fatal(err)
+					}
 				}
-				adopted := got.Labels["app.kubernetes.io/managed-by"] == "Helm" && got.Annotations["meta.helm.sh/release-name"] == "operator" && got.Annotations["meta.helm.sh/release-namespace"] == "test"
-				if adopted != (scenario == "empty") {
-					t.Fatal("unexpected ownership change")
+			}
+			cleanupClient := interceptor.NewClient(c, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if scenario == "cleanup read failure" && key.Name == roles[0].GetName() {
+						return errors.New("read failed")
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					pre := (&client.DeleteOptions{}).ApplyOptions(opts).Preconditions
+					if pre == nil || pre.UID == nil || *pre.UID != obj.GetUID() || obj.GetUID() == "" || obj.GetUID() == "replacement" {
+						t.Fatal("missing or unsafe UID precondition")
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+			keepFirst := scenario == "replacement" || scenario == "changed marker" || scenario == "cleanup read failure"
+			if err := run.Cleanup(ctx, cleanupClient); (err != nil) != keepFirst {
+				t.Fatalf("unexpected cleanup: %v", err)
+			}
+			for i, obj := range append(roles, ns) {
+				err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+				keep := i == 0 && keepFirst || i == 1 && scenario == "racing role"
+				if (keep && err != nil) || (!keep && !apierrors.IsNotFound(err)) {
+					t.Fatalf("unexpected cleanup result %s: %v", obj.GetName(), err)
 				}
 			}
 		})
+	}
+}
+
+func TestEKSRefusesUnverifiedDeployment(t *testing.T) {
+	for _, scenario := range []string{"partial CRDs", "unknown owner", "changed definition", "different namespace UID", "missing RBAC", "unexpected RBAC"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			c := clusterClient(t)
+			var run EKSClusterInstall
+			if err := run.Start(ctx, c, "marklogic-operator-system"); err != nil {
+				t.Fatal(err)
+			}
+			manifest := renderedInstall(t)
+			switch scenario {
+			case "different namespace UID":
+				obj := run.namespace.DeepCopy()
+				if err := c.Delete(ctx, obj); err != nil {
+					t.Fatal(err)
+				}
+				obj.UID = "new-namespace"
+				obj.ResourceVersion = ""
+				if err := c.Create(ctx, obj); err != nil {
+					t.Fatal(err)
+				}
+			case "missing RBAC":
+				manifest = []byte(renderedCRDs(t))
+			case "unexpected RBAC":
+				manifest = bytes.Replace(manifest, []byte("marklogic-operator-manager-role"), []byte("foreign"), 1)
+			default:
+				for i, d := range retainedCRDs() {
+					if i == 1 && scenario == "partial CRDs" {
+						break
+					}
+					if scenario == "unknown owner" {
+						d.Annotations[releaseName] = "foreign"
+					}
+					if scenario == "changed definition" {
+						d.Spec.Versions[0].Deprecated = true
+					}
+					if err := c.Create(ctx, d); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if _, err := run.prepareDeployment(ctx, c, manifest); err == nil || len(run.rbac) > 0 {
+				t.Fatalf("unexpected deployment: %v", err)
+			}
+		})
+	}
+}
+
+func TestFreshCRDChangeDuringInstanceCheck(t *testing.T) {
+	target, err := DecodeMarkLogicCRDs(renderedCRDs(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defs := retainedCRDs()
+	c := clusterClient(t, defs[0], defs[1])
+	changed := false
+	reader := interceptor.NewClient(c, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if !changed {
+				d := &apiextensionsv1.CustomResourceDefinition{}
+				if err := c.Get(ctx, client.ObjectKey{Name: defs[0].Name}, d); err != nil {
+					return err
+				}
+				d.Annotations["concurrent"] = "change"
+				if err := c.Update(ctx, d); err != nil {
+					return err
+				}
+				changed = true
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	if _, err := checkFreshCRDs(t.Context(), reader, target, time.Second); !changed || err == nil || !strings.Contains(err.Error(), "changed while checking") {
+		t.Fatalf("missed CRD version change while checking for instances: %v", err)
 	}
 }

@@ -204,8 +204,8 @@ func TestMain(m *testing.M) {
 	// Finish also runs after a failed setup. On persistent EKS only remove
 	// namespaces successfully created by this installation.
 	eks := os.Getenv("E2E_RUNTIME") == "eks"
-	created := map[string]bool{}
-	uninstallFailed := false
+	created := map[string]*corev1.Namespace{}
+	var installAttempted, uninstallFailed, cleanupFailed bool
 	testEnv.Setup(
 		// Ensure the operator namespace is clean before installing.
 		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
@@ -239,10 +239,11 @@ func TestMain(m *testing.M) {
 				return ctx, nil
 			}
 			if eks {
-				if err := cfg.Client().Resources().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: helmNS}}); err != nil {
+				ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: helmNS}}
+				if err := cfg.Client().Resources().Create(ctx, ns); err != nil {
 					return ctx, fmt.Errorf("creating EKS operator namespace: %w", err)
 				}
-				created[helmNS] = true
+				created[helmNS] = ns
 				return ctx, nil
 			}
 			return envfuncs.CreateNamespace(helmNS)(ctx, cfg)
@@ -253,14 +254,13 @@ func TestMain(m *testing.M) {
 		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
 			client := cfg.Client()
 			for _, ns := range strings.Split(watchedNamespaces, ",") {
-				if err := client.Resources().Create(ctx, &corev1.Namespace{
-					ObjectMeta: metav1.ObjectMeta{Name: ns},
-				}); err != nil {
+				watched := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}
+				if err := client.Resources().Create(ctx, watched); err != nil {
 					if !apierrors.IsAlreadyExists(err) || (eks && !useExistingOperator) {
 						return ctx, fmt.Errorf("failed to create watched namespace %s: %w", ns, err)
 					}
 				} else {
-					created[ns] = true
+					created[ns] = watched
 				}
 				log.Printf("Watched namespace ready: %s", ns)
 			}
@@ -306,9 +306,6 @@ func TestMain(m *testing.M) {
 			if err := marklogicv1.AddToScheme(resources.GetScheme()); err != nil {
 				return ctx, err
 			}
-			if err := testutils.AdoptEmptyMarkLogicCRDs(ctx, resources.GetControllerRuntimeClient(), helmRelease, helmNS, 2*time.Minute); err != nil {
-				return ctx, err
-			}
 
 			args := []string{
 				"upgrade", "--install", helmRelease, helmChart,
@@ -343,6 +340,28 @@ func TestMain(m *testing.M) {
 				}
 			}
 
+			if eks {
+				template := exec.CommandContext(ctx, "helm", "template", helmRelease, helmChart,
+					"--namespace", helmNS, "--show-only", "templates/marklogiccluster-crd.yaml",
+					"--show-only", "templates/marklogicgroup-crd.yaml")
+				out, err := template.Output()
+				if err != nil {
+					return ctx, fmt.Errorf("rendering fresh Helm CRDs: %w", err)
+				}
+				expected, err := testutils.DecodeMarkLogicCRDs(string(out))
+				if err != nil {
+					return ctx, err
+				}
+				for _, ns := range created {
+					if err := testutils.CheckEKSNamespace(ctx, resources.GetControllerRuntimeClient(), ns); err != nil {
+						return ctx, err
+					}
+				}
+				if err := testutils.AdoptEmptyMarkLogicCRDs(ctx, resources.GetControllerRuntimeClient(), helmRelease, helmNS, expected, 2*time.Minute); err != nil {
+					return ctx, err
+				}
+			}
+			installAttempted = true
 			// #nosec G204 — fixed args are package constants; E2E_DOCKER_IMAGE is validated above
 			cmd := exec.Command("helm", args...)
 			cmd.Stdout = os.Stdout
@@ -385,8 +404,18 @@ func TestMain(m *testing.M) {
 	testEnv.Finish(
 		// Uninstall the Helm release.
 		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-			if useExistingOperator || (eks && !created[helmNS]) {
+			if useExistingOperator || (eks && created[helmNS] == nil) {
 				return ctx, nil
+			}
+			if eks {
+				if !installAttempted {
+					return ctx, nil
+				}
+				if err := testutils.CheckEKSNamespace(ctx, cfg.Client().Resources().GetControllerRuntimeClient(), created[helmNS]); err != nil {
+					uninstallFailed = true
+					log.Printf("Refusing Helm uninstall in unverified namespace %s", helmNS)
+					return ctx, nil
+				}
 			}
 			log.Printf("Uninstalling Helm release %s", helmRelease)
 			// #nosec G204 — helmRelease and helmNS are package constants
@@ -400,11 +429,18 @@ func TestMain(m *testing.M) {
 			return ctx, nil
 		},
 		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-			if useExistingOperator || (eks && !created[helmNS]) {
+			if useExistingOperator || (eks && created[helmNS] == nil) {
 				return ctx, nil
 			}
 			if eks && uninstallFailed {
 				log.Printf("Preserving EKS namespace %s and release metadata after failed uninstall", helmNS)
+				return ctx, nil
+			}
+			if eks {
+				if err := testutils.DeleteEKSNamespace(ctx, cfg.Client().Resources().GetControllerRuntimeClient(), created[helmNS]); err != nil {
+					cleanupFailed = true
+					log.Printf("Operator namespace cleanup failed: %v", err)
+				}
 				return ctx, nil
 			}
 			return envfuncs.DeleteNamespace(helmNS)(ctx, cfg)
@@ -417,7 +453,13 @@ func TestMain(m *testing.M) {
 			}
 			client := cfg.Client()
 			for _, ns := range strings.Split(watchedNamespaces, ",") {
-				if eks && !created[ns] {
+				if eks {
+					if created[ns] != nil {
+						if err := testutils.DeleteEKSNamespace(ctx, client.Resources().GetControllerRuntimeClient(), created[ns]); err != nil {
+							cleanupFailed = true
+							log.Printf("Watched namespace cleanup failed: %v", err)
+						}
+					}
 					continue
 				}
 				if err := client.Resources().Delete(ctx, &corev1.Namespace{
@@ -431,7 +473,7 @@ func TestMain(m *testing.M) {
 	)
 
 	exitCode := testEnv.Run(m)
-	if eks && uninstallFailed {
+	if eks && (uninstallFailed || cleanupFailed) {
 		exitCode = 1
 	}
 	printTestSummary()

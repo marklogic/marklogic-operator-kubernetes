@@ -841,7 +841,12 @@ ifeq ($(E2E_RUNTIME),eks)
 	$(KUSTOMIZE) build config/crd | $(KUBECTL) apply --server-side --dry-run=server -f - -o name
 endif
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
+ifeq ($(E2E_RUNTIME)/$(EKS_RENDER_ONLY),eks/true)
+	# The EKS test harness creates and tracks each cluster RBAC object by UID.
+	$(KUSTOMIZE) build config/default > "$$EKS_RENDER_FILE"
+else
 	$(KUSTOMIZE) build config/default | $(KUBECTL) apply --server-side -f -
+endif
 
 .PHONY: undeploy
 undeploy: ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.

@@ -417,10 +417,15 @@ func TestMain(m *testing.M) {
 			// deletes the namespace between our creation and the deploy step.
 			client := cfg.Client()
 			var deployErr error
-			for attempt := 1; attempt <= 5; attempt++ {
+			if eks {
+				if err := install.Deploy(ctx, client.Resources().GetControllerRuntimeClient()); err != nil {
+					return ctx, fmt.Errorf("EKS operator deploy: %w", err)
+				}
+			}
+			for attempt := 1; !eks && attempt <= 5; attempt++ {
 				// Ensure the operator namespace is Active before attempting deploy.
 				// If it disappeared or is Terminating (concurrent cleanup), wait and recreate.
-				for i := 0; !eks && i < 60; i++ {
+				for i := 0; i < 60; i++ {
 					ns := &corev1.Namespace{}
 					nsErr := client.Resources().Get(ctx, operatorNamespace, "", ns)
 					if apierrors.IsNotFound(nsErr) {
@@ -450,7 +455,7 @@ func TestMain(m *testing.M) {
 					break
 				}
 				deployErr = p.Err()
-				if eks || !strings.Contains(p.Result(), "being terminated") {
+				if !strings.Contains(p.Result(), "being terminated") {
 					// Non-transient error — no point retrying.
 					break
 				}
@@ -468,12 +473,6 @@ func TestMain(m *testing.M) {
 			if deployErr != nil {
 				log.Printf("Failed to deploy resource configurations after retries: %s: %s", deployErr, p.Result())
 				return ctx, deployErr
-			}
-
-			if eks {
-				if err := install.RecordRBAC(ctx, client.Resources().GetControllerRuntimeClient()); err != nil {
-					return ctx, fmt.Errorf("record EKS operator RBAC: %w", err)
-				}
 			}
 
 			// wait for controller-manager to be ready. Progressing is already true when the
@@ -542,16 +541,14 @@ func TestMain(m *testing.M) {
 			log.Println("Finishing tests, checking cluster before teardown ...")
 			c := cfg.Client().Resources().GetControllerRuntimeClient()
 			cleanup := func() error {
-				if deployStarted {
-					if err := testutils.WaitForEmptyMarkLogicCRDs(ctx, c, 3*time.Minute); err != nil {
-						return err
-					}
-				}
 				if eks {
 					return install.Cleanup(ctx, c)
 				}
 				if !deployStarted {
 					return nil
+				}
+				if err := testutils.WaitForEmptyMarkLogicCRDs(ctx, c, 3*time.Minute); err != nil {
+					return err
 				}
 				cmd := exec.CommandContext(ctx, "make", "undeploy", "ignore-not-found=true")
 				if out, err := cmd.CombinedOutput(); err != nil {
