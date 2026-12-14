@@ -1278,6 +1278,7 @@ func TestPinnedJoinVerifiesDNSNameAndConfiguredCA(t *testing.T) {
 		ok    bool
 	}{
 		{"example.com", roots, true}, {"wrong.invalid", roots, false}, {"example.com", x509.NewCertPool(), false},
+		{"example.com", nil, true}, // Self-signed compatibility still sends the Pod DNS name as SNI.
 	} {
 		c := newManagementClient(ClientOptions{Host: "bootstrap", UseTLS: true, RootCAs: tc.roots, InsecureSkipVerify: true})
 		tr := c.httpClient.Transport.(*http.Transport)

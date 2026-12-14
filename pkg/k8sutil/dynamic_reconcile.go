@@ -2548,17 +2548,17 @@ func (oc *OperatorContext) dynamicInitDispatch(groupClient mlmanage.Client, pod 
 			}
 			joinClient = NewDynamicManagementClient(opts)
 		}
-		podIP := ""
-		if !isDynamicPVCBacked(oc.MarklogicGroup) {
-			current := &corev1.Pod{}
-			if err := oc.drainReader().Get(oc.Ctx, client.ObjectKeyFromObject(&pod), current); err != nil {
-				return &dynamicInitPreparationError{fmt.Errorf("verifying dynamic init target %s: %w", pod.Name, err)}
-			}
-			if pod.UID == "" || current.UID != pod.UID || current.DeletionTimestamp != nil || !isPodLocallyReady(current) || net.ParseIP(current.Status.PodIP) == nil {
-				return &dynamicInitPreparationError{fmt.Errorf("dynamic init target %s changed or has no ready Pod IP; retrying with a fresh observation", pod.Name)}
-			}
-			podIP = current.Status.PodIP
+		// A PVC preserves membership, but a token must still go to the Pod
+		// observed for this attempt. Its DNS name can already point elsewhere.
+		current := &corev1.Pod{}
+		if err := oc.drainReader().Get(oc.Ctx, client.ObjectKeyFromObject(&pod), current); err != nil {
+			return &dynamicInitPreparationError{fmt.Errorf("verifying dynamic init target %s: %w", pod.Name, err)}
 		}
+		if pod.UID == "" || current.UID != pod.UID || current.DeletionTimestamp != nil ||
+			!isPodLocallyReady(current) || !net.ParseIP(current.Status.PodIP).IsGlobalUnicast() {
+			return &dynamicInitPreparationError{fmt.Errorf("dynamic init target %s changed or has no ready Pod IP; retrying with a fresh observation", pod.Name)}
+		}
+		emptyDir := !isDynamicPVCBacked(group)
 		for i := range hosts {
 			if hosts[i].PodName != pod.Name {
 				continue
@@ -2572,12 +2572,12 @@ func (oc *OperatorContext) dynamicInitDispatch(groupClient mlmanage.Client, pod 
 				// The checkpoint binds this attempted join to PodUID. Keep the
 				// old HostID excluded even if the response or status write is lost.
 				hosts[i].MemberPodUID = dynamicUnconfirmedReplacement
-			} else if podIP != "" && previousOwner != "" && previousOwner != string(pod.UID) {
+			} else if emptyDir && previousOwner != "" && previousOwner != string(pod.UID) {
 				// A name alone cannot confirm this Pod's join even if the
 				// earlier instance had no recorded host ID.
 				hosts[i].State = dynamicHostStateRejoiningReplacement
 			}
-			if podIP != "" {
+			if emptyDir {
 				deadline := time.Now().Add(dynamicInitDispatchTimeout)
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithDeadline(ctx, deadline)
@@ -2590,14 +2590,14 @@ func (oc *OperatorContext) dynamicInitDispatch(groupClient mlmanage.Client, pod 
 			if err := ctx.Err(); err != nil {
 				return &dynamicInitPreparationError{err}
 			}
-			err := joinClient.JoinDynamicHost(ctx, fqdn, podIP, token)
+			err := joinClient.JoinDynamicHost(ctx, fqdn, current.Status.PodIP, token)
 			if mlmanage.IsDynamicInitNotSent(err) || isDynamicHostInitRejection(err) {
 				hosts[i].MemberPodUID = previousOwner
 				hosts[i].State = previousState
 				hosts[i].PendingInit = nil
 				return err
 			}
-			if podIP != "" {
+			if emptyDir {
 				hosts[i].PendingInit = dynamicInitCheckpoint(pod, time.Now())
 			}
 			if hosts[i].State == dynamicHostStateRejoiningReplacement {

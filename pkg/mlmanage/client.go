@@ -475,8 +475,8 @@ func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP,
 	if podIP != "" {
 		req.Host = net.JoinHostPort(host, "8001")
 		pinnedClient := *httpClient
-		// Pin the connection to the observed Pod IP while authenticating its DNS identity.
-		if tr, ok := httpClient.Transport.(*http.Transport); ok && scheme == "https" && tr.TLSClientConfig != nil && !tr.TLSClientConfig.InsecureSkipVerify {
+		// Preserve the Pod DNS name for SNI and, when enabled, certificate verification.
+		if tr, ok := httpClient.Transport.(*http.Transport); ok && scheme == "https" && tr.TLSClientConfig != nil {
 			pinned := tr.Clone()
 			pinned.TLSClientConfig.ServerName = host
 			pinnedClient.Transport = pinned

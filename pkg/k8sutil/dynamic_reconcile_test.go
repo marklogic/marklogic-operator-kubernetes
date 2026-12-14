@@ -22,6 +22,7 @@ import (
 	"github.com/go-logr/logr"
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/mlmanage"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,6 +39,7 @@ type stubDynamicManagementClient struct {
 	hostOnlineFn        func(hostID string) (bool, error)
 	requestTokenFn      func(clusterName, groupName, hostFQDN, duration string) (string, error)
 	joinFn              func(hostFQDN, token string) error
+	joinIP              string
 	listGroupFn         func(groupName string) ([]mlmanage.GroupHost, error)
 	resolveNameFn       func() (string, error)
 	resolveCandidatesFn func() ([]string, error)
@@ -100,6 +102,7 @@ func (s *stubDynamicManagementClient) JoinDynamicHost(ctx context.Context, hostF
 	if s.joinFn == nil {
 		return errors.New("joinFn is not configured")
 	}
+	s.joinIP = podIP
 	return s.joinFn(hostFQDN, token)
 }
 
@@ -1940,6 +1943,115 @@ func TestRestartRecoveryDoesNotSendInitForPodReplacedDuringTokenRequest(t *testi
 	host, _ = findDynamicHostStatusByPod(status.Hosts, "dynamic-0")
 	if inits != 1 || len(h.ml.removed) != 0 || status.ReadyReplicas != 1 || host.MemberPodUID != "replacement-uid" {
 		t.Fatalf("fresh reconciliation should join the current Pod once: init=%d removed=%v status=%+v", inits, h.ml.removed, status)
+	}
+}
+
+func TestPVCInitRechecksPodAfterTokenRequest(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			h := newDrainHarness(t, 1, 1, true)
+			h.ml.members = nil
+			const name = "dynamic-0"
+			if restart {
+				setDynamicHostRecords(t, h, marklogicv1.DynamicHostStatus{
+					PodName: name, PodUID: "dynamic-0-uid", MemberPodUID: "dynamic-0-uid", HostID: "3000", State: dynamicHostStateJoined,
+				})
+				if err := batchv1.AddToScheme(h.client.Scheme()); err != nil {
+					t.Fatal(err)
+				}
+				job := &batchv1.Job{
+					ObjectMeta: metav1.ObjectMeta{Namespace: drainTestNamespace, Name: dynamicPVCRestartCleanupJobName("dynamic", name)},
+					Status:     batchv1.JobStatus{Succeeded: 1},
+				}
+				if err := h.client.Create(t.Context(), job); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tokens, joins := 0, 0
+			h.ml.requestTokenFn = func(_, _, fqdn, _ string) (string, error) {
+				tokens++
+				if fqdn != drainPodFQDN(name) {
+					t.Fatalf("unexpected token host %s", fqdn)
+				}
+				if tokens == 1 {
+					// Same DNS name and IP, but a different Pod.
+					recreateDynamicPodForTest(t, h, "replacement", true, true)
+					return "stale", nil
+				}
+				return "fresh", nil
+			}
+			h.ml.joinFn = func(fqdn, token string) error {
+				joins++
+				if token != "fresh" || fqdn != drainPodFQDN(name) || h.ml.joinIP != "192.0.2.11" {
+					t.Errorf("init reached wrong target or used stale token: %s %s", fqdn, h.ml.joinIP)
+				}
+				host, _ := findDynamicHostStatusByPod(h.group().Status.Dynamic.Hosts, name)
+				if host.MemberPodUID != "replacement" || host.PendingInit != nil {
+					t.Errorf("unexpected PVC checkpoint: %+v", host)
+				}
+				h.ml.members = []mlmanage.GroupHost{{Name: fqdn, HostID: "4000", Online: true}}
+				return nil
+			}
+			var preparation *dynamicInitPreparationError
+			if err := runRecoveryLifecycleForTest(h); !errors.As(err, &preparation) || joins != 0 || tokens != 1 {
+				t.Fatalf("obsolete observation must not send init: tokens=%d joins=%d err=%v", tokens, joins, err)
+			}
+			pod := makeDynamicPodReadyForTest(t, h)
+			pod.Status.PodIP = "192.0.2.11"
+			if err := h.client.Status().Update(t.Context(), pod); err != nil {
+				t.Fatal(err)
+			}
+			if err := runRecoveryLifecycleForTest(h); err != nil {
+				t.Fatal(err)
+			}
+			// Reattaching an existing PVC member does not require another init.
+			recreateDynamicPodForTest(t, h, "reattached", true, true)
+			if err := runRecoveryLifecycleForTest(h); err != nil {
+				t.Fatal(err)
+			}
+			status := h.group().Status.Dynamic
+			host, _ := findDynamicHostStatusByPod(status.Hosts, name)
+			if tokens != 2 || joins != 1 || len(h.ml.removed) != 0 || status.ReadyReplicas != 1 ||
+				host.MemberPodUID != "reattached" || host.HostID != "4000" || host.PendingInit != nil {
+				t.Fatalf("expected one join and retained PVC membership: tokens=%d joins=%d removed=%v host=%+v", tokens, joins, h.ml.removed, host)
+			}
+		})
+	}
+}
+
+func TestDynamicInitRequiresLivePodAddress(t *testing.T) {
+	for _, tc := range []struct {
+		ip string
+		ok bool
+	}{
+		{"", false}, {"not-an-ip", false}, {"0.0.0.0", false}, {"::1", false},
+		{"10.0.0.7", true}, {"fd00::7", true},
+	} {
+		t.Run("address="+tc.ip, func(t *testing.T) {
+			h := newDrainHarness(t, 1, 1, true)
+			pod := readyDynamicPod("dynamic-0")
+			// The cached Pod still has its original address.
+			live := newDrainHarness(t, 1, 1, true)
+			current := makeDynamicPodReadyForTest(t, live)
+			current.Status.PodIP = tc.ip
+			if err := live.client.Status().Update(t.Context(), current); err != nil {
+				t.Fatal(err)
+			}
+			oc := OperatorContext{Ctx: t.Context(), Client: h.client, APIReader: live.client, MarklogicGroup: h.group()}
+			hosts := []marklogicv1.DynamicHostStatus{{PodName: pod.Name, PodUID: string(pod.UID), MemberPodUID: "prior"}}
+			writes, calls := 0, 0
+			h.ml.joinFn = func(_, _ string) error { calls++; return nil }
+			send := oc.dynamicInitDispatch(h.ml, *pod, drainPodFQDN(pod.Name), hosts, func() error { writes++; return nil })
+			err := send("fixture")
+			var prep *dynamicInitPreparationError
+			if tc.ok {
+				if err != nil || calls != 1 || writes != 1 || h.ml.joinIP != tc.ip || hosts[0].PendingInit != nil {
+					t.Fatalf("expected live Pod IP, got %s: calls=%d writes=%d err=%v", h.ml.joinIP, calls, writes, err)
+				}
+			} else if !errors.As(err, &prep) || calls != 0 || writes != 0 || hosts[0].MemberPodUID != "prior" {
+				t.Fatalf("invalid destination: calls=%d writes=%d host=%+v err=%v", calls, writes, hosts[0], err)
+			}
+		})
 	}
 }
 
