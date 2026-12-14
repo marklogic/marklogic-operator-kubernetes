@@ -434,12 +434,15 @@ For static groups, the existing `status.conditions`, `status.stage`, and `status
 | `memberPodUID` | string | Instance that owns the membership. The controller uses `unknown-previous-instance` for missing legacy ownership and `unconfirmed-replacement` until a replacement has a new host ID. |
 | `hostname` | string | FQDN registered in MarkLogic |
 | `hostId` | string | MarkLogic host ID used for removal |
-| `state` | enum | Wire values are lowercase. Core values: `pending`, `joining`, `joined`, `retained`, `removing`, `removed`, `failed`. Restart recovery uses `rejoin-pending`, `rejoining`, `rejoining-replacement` and `rejoined`. The replacement checkpoint records an attempted join. The old host ID remains excluded from readiness and routing. |
+| `state` | enum | Wire values are lowercase. Core values include `pending`, `joining`, `joined`, `retained`, `removing`, `removed` and `failed`. Restart recovery uses `rejoin-pending`, `rejoining`, `rejoining-replacement`, `init-uncertain` and `rejoined`. The old host ID remains excluded from readiness and routing during replacement. |
+| `pendingInit` | object | Holds the Pod UID and earliest membership recheck time for an EmptyDir join. It prevents another init while the controller waits for the result. |
 | `message` | string | Human-readable detail |
 | `attempts` | integer | Retry-attempt counter tracked per host |
 | `lastUpdated` | timestamp | Time of last state change |
 
-When the connection or TLS handshake fails before the init POST can be sent, the controller retains the prior membership owner. A partial write or lost response requires a membership check for the same Pod UID before recovery can recreate an EmptyDir Pod.
+The controller records the target Pod UID and a retry deadline before sending an EmptyDir init POST. If the result cannot be saved, the next reconcile waits for the request deadline and a ten-second membership observation window. A conflict while saving the initial record stops the request. A known connection or TLS handshake failure before transmission restores the previous owner.
+
+An accepted POST can take time to appear in membership. A pre-dispatch record or an accepted response alone never authorizes Pod recreation. When restart recovery records a partial write or lost response as `init-uncertain`, the controller must read membership again after the observation window. Only the same Pod UID is eligible for recovery if the host is still absent. A valid new member clears the pending record. The old host ID stays excluded even if it disappears and returns between checks.
 
 ### Phase Values
 

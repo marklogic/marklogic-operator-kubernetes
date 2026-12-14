@@ -2431,3 +2431,118 @@ func TestReplacementEvidenceScopeAndScaleIn(t *testing.T) {
 		}
 	}
 }
+
+// Each pass obtains a fresh group and OperatorContext, as after a leader change.
+func TestDynamicInitReentryWaitsForMembership(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		initial, conflict, accepted, unsent bool
+		oldMember                           bool
+	}{
+		{name: "restart conflict", conflict: true},
+		{name: "first join conflict", initial: true, conflict: true},
+		{name: "lost response and stale member", oldMember: true},
+		{name: "restart conflict and stale member", conflict: true, oldMember: true},
+		{name: "accepted but registration delayed", accepted: true},
+		{name: "first join registration delayed", initial: true, accepted: true},
+		{name: "lost rejection compensation", conflict: true, unsent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDrainHarness(t, 1, 1, false)
+			fqdn := drainPodFQDN("dynamic-0")
+			if !tc.initial {
+				setDynamicHostRecords(t, h, marklogicv1.DynamicHostStatus{
+					PodName: "dynamic-0", PodUID: "previous", MemberPodUID: "previous", Hostname: fqdn, HostID: "1000", State: dynamicHostStateJoined,
+				})
+			}
+			h.ml.members = nil
+			tokens, calls := 0, 0
+			h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) { tokens++; return "token", nil }
+			h.ml.joinFn = func(_, _ string) error {
+				calls++
+				if calls > 1 {
+					return errors.New("dynamic host init POST /admin/v1/init returned status 500: XDMP-NOHOST")
+				}
+				if tc.conflict {
+					// Simulate a competing status writer between dispatch and
+					// the attempt to publish the result of the request.
+					group := h.group()
+					group.Status.Dynamic.Message = "concurrent update"
+					if err := h.client.Status().Update(t.Context(), group); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.unsent {
+					return &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}
+				}
+				if tc.accepted {
+					return nil
+				}
+				return errors.New("dynamic host init POST /admin/v1/init: unexpected EOF")
+			}
+			if err := runRecoveryLifecycleForTest(h); apierrors.IsConflict(err) != tc.conflict || err != nil && !tc.conflict {
+				t.Fatalf("unexpected write outcome: %v", err)
+			}
+			if tc.oldMember {
+				h.ml.members = []mlmanage.GroupHost{{Name: fqdn, HostID: "1000", Online: true}}
+				if err := runRecoveryLifecycleForTest(h); err != nil {
+					t.Fatal(err)
+				}
+				if len(h.ml.removed) != 1 || len(h.ml.members) != 0 {
+					t.Fatalf("stale member not retired: %v", h.ml.removed)
+				}
+			}
+			for range 3 {
+				if err := runRecoveryLifecycleForTest(h); err != nil {
+					t.Fatal(err)
+				}
+				s := h.group().Status.Dynamic
+				if calls != 1 || tokens != 1 || s.ReadyReplicas != 0 || s.Hosts[0].PendingInit == nil ||
+					s.Hosts[0].PendingInit.PodUID != "dynamic-0-uid" || dynamicPodMarkedDeleted(t, h, "dynamic-0-uid") {
+					t.Fatalf("premature retry or recreation: calls=%d tokens=%d status=%+v", calls, tokens, s)
+				}
+			}
+			if tc.conflict || tc.accepted {
+				// A pre-dispatch or accepted record may expire. Neither is
+				// sufficient evidence to recreate a pod.
+				group := h.group()
+				group.Status.Dynamic.Hosts[0].PendingInit.RecheckAfter = metav1.NewTime(time.Now().Add(-time.Second))
+				if err := h.client.Status().Update(t.Context(), group); err != nil {
+					t.Fatal(err)
+				}
+				h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) { tokens++; return "", errors.New("connection refused") }
+				if err := runRecoveryLifecycleForTest(h); err != nil {
+					t.Fatal(err)
+				}
+				if calls != 1 || tokens != 2 || dynamicPodMarkedDeleted(t, h, "dynamic-0-uid") {
+					t.Fatalf("expired checkpoint triggered recreation or stuck retry: calls=%d tokens=%d", calls, tokens)
+				}
+			}
+			h.ml.members = []mlmanage.GroupHost{{Name: fqdn, HostID: "4000", Online: true}}
+			if err := runRecoveryLifecycleForTest(h); err != nil {
+				t.Fatal(err)
+			}
+			s := h.group().Status.Dynamic
+			if calls != 1 || s.ReadyReplicas != 1 || !routableDynamicMember(s.Hosts[0]) || s.Hosts[0].PendingInit != nil {
+				t.Fatalf("late success did not converge: calls=%d status=%+v", calls, s)
+			}
+		})
+	}
+}
+
+func TestDynamicInitStaleReaderCannotOverwriteCheckpoint(t *testing.T) {
+	h := newDrainHarness(t, 1, 1, false)
+	h.ml.members = nil
+	calls := 0
+	h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) { return "token", nil }
+	h.ml.joinFn = func(_, _ string) error { calls++; return errors.New("dynamic host init POST /admin/v1/init: EOF") }
+	stale := &OperatorContext{Ctx: t.Context(), Client: h.client, MarklogicGroup: h.group(), Recorder: h.recorder, ReqLogger: log.Log}
+	if err := runRecoveryLifecycleForTest(h); err != nil {
+		t.Fatal(err)
+	}
+	step := stale.reconcileDynamicLifecycle(h.ml, "ml", "dynamic", "PT15M", 1)
+	_, err := step.Output()
+	if !apierrors.IsConflict(err) || calls != 1 || h.group().Status.Dynamic.Hosts[0].PendingInit == nil {
+		t.Fatalf("stale reader overwrote a checkpoint: calls=%d err=%v", calls, err)
+	}
+}

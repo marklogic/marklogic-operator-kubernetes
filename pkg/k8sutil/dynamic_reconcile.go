@@ -58,6 +58,7 @@ const (
 	dynamicHostStateJoined        = "joined"
 	dynamicHostStateRejoinPending = "rejoin-pending"
 	dynamicHostStateRejoining     = "rejoining"
+	dynamicHostStateInitUncertain = "init-uncertain"
 	dynamicHostStateRejoined      = "rejoined"
 	dynamicHostStateRetained      = "retained"
 	dynamicHostStateRemoving      = "removing"
@@ -491,8 +492,6 @@ func (oc *OperatorContext) reconcileDynamicLifecycle(groupClient mlmanage.Client
 	if err != nil {
 		return oc.handleDynamicJoinFailure(hostStatuses, pod.Name, hostFQDN, desiredReplicas, localReadyReplicas, readyReplicas, err)
 	}
-	recordDynamicMemberOwner(hostStatuses, pod)
-
 	members, err = groupClient.ListGroupHosts(oc.Ctx, groupName)
 	if err != nil {
 		return oc.handleDynamicJoinFailure(hostStatuses, pod.Name, hostFQDN, desiredReplicas, localReadyReplicas, readyReplicas, err)
@@ -507,6 +506,7 @@ func (oc *OperatorContext) reconcileDynamicLifecycle(groupClient mlmanage.Client
 		}
 	}
 
+	recordDynamicMemberOwner(hostStatuses, pod)
 	hostStatuses, localReadyReplicas, readyReplicas, _ = oc.buildDynamicHostStatuses(pods, members, hostStatuses)
 	hostStatuses = setDynamicHostStatus(hostStatuses, pod.Name, hostFQDN, dynamicHostStateJoined, "", member.HostID, 0)
 
@@ -825,6 +825,9 @@ func (oc *OperatorContext) dynamicRestartRecoveryCandidates(pods []corev1.Pod, m
 		if !hasStatus || !isDynamicRestartRecoveryExpectedHost(hostStatus) {
 			continue
 		}
+		if pending := hostStatus.PendingInit; pending != nil && pending.PodUID == string(pod.UID) && time.Now().Before(pending.RecheckAfter.Time) {
+			continue
+		}
 		if hostStatus.State == dynamicHostStateFailed && hostStatus.Attempts >= dynamicJoinRetryBudget {
 			continue
 		}
@@ -839,7 +842,7 @@ func isDynamicRestartRecoveryExpectedHost(host marklogicv1.DynamicHostStatus) bo
 		return true
 	}
 	switch host.State {
-	case dynamicHostStateJoined, dynamicHostStateRetained, dynamicHostStateRejoinPending, dynamicHostStateRejoining, dynamicHostStateRejoiningReplacement, dynamicHostStateRejoined:
+	case dynamicHostStateJoined, dynamicHostStateRetained, dynamicHostStateRejoinPending, dynamicHostStateRejoining, dynamicHostStateRejoiningReplacement, dynamicHostStateInitUncertain, dynamicHostStateRejoined:
 		return true
 	default:
 		return false
@@ -848,6 +851,9 @@ func isDynamicRestartRecoveryExpectedHost(host marklogicv1.DynamicHostStatus) bo
 
 func (oc *OperatorContext) reconcileDynamicRestartRecovery(groupClient mlmanage.Client, clusterName, groupName, tokenDuration string, desiredReplicas int32, pods []corev1.Pod, members []mlmanage.GroupHost, hostStatuses []marklogicv1.DynamicHostStatus, localReadyReplicas, readyReplicas int32, restartCandidates []corev1.Pod) result.ReconcileResult {
 	for _, candidate := range restartCandidates {
+		if dynamicHostPendingInit(hostStatuses, candidate) != nil {
+			continue
+		}
 		hostFQDN := dynamicPodFQDN(oc.MarklogicGroup, candidate.Name)
 		hostID := dynamicHostID(hostStatuses, candidate.Name)
 		attempts := incrementDynamicHostAttempts(hostStatuses, candidate.Name)
@@ -858,14 +864,16 @@ func (oc *OperatorContext) reconcileDynamicRestartRecovery(groupClient mlmanage.
 	hostFQDN := dynamicPodFQDN(oc.MarklogicGroup, pod.Name)
 	hostID := dynamicHostID(hostStatuses, pod.Name)
 
-	// An earlier init to this same pod instance ended without a known outcome. Once the recheck
-	// window has passed and this pass's membership read still lacks the host, the init did not take
-	// effect. Passes triggered earlier (for example by pod events) only wait.
+	// The pre-dispatch checkpoint suppresses retries, including after a
+	// leader change. Only a recorded transport failure after possible
+	// dispatch may trigger recreation on a later, still-empty read.
 	if pending := dynamicHostPendingInit(hostStatuses, pod); pending != nil && !isDynamicPVCBacked(oc.MarklogicGroup) {
 		if wait := time.Until(pending.RecheckAfter.Time); wait > 0 {
 			return result.RequeueSoon(int(math.Ceil(wait.Seconds())))
 		}
-		return oc.recreateStaleEmptyDirPod(&pod, hostStatuses, hostFQDN, hostID, incrementDynamicHostAttempts(hostStatuses, pod.Name), desiredReplicas, localReadyReplicas, readyReplicas, fmt.Errorf("host still absent after an init whose outcome was unknown"))
+		if host, _ := findDynamicHostStatusByPod(hostStatuses, pod.Name); host.State == dynamicHostStateInitUncertain {
+			return oc.recreateStaleEmptyDirPod(&pod, hostStatuses, hostFQDN, hostID, host.Attempts, desiredReplicas, localReadyReplicas, readyReplicas, fmt.Errorf("host still absent after an init whose outcome was unknown"))
+		}
 	}
 
 	if isDynamicPVCBacked(oc.MarklogicGroup) {
@@ -989,14 +997,29 @@ const dynamicInitOutcomeUnknownMessage = "init outcome unknown; rechecking membe
 // still-absent host as not joined.
 var dynamicInitRecheckDelay = 10 * time.Second
 
+// Bound the entire dispatch, including the status write. Even if the
+// post-init patch fails, the saved fence extends beyond the last possible
+// client-side request completion by the full membership recheck interval.
+const dynamicInitDispatchTimeout = 30 * time.Second
+
+func dynamicInitCheckpoint(pod corev1.Pod, completion time.Time) *marklogicv1.DynamicHostPendingInit {
+	// metav1.Time is persisted with one-second precision. Round up so
+	// serialization never shortens the recheck window.
+	after := completion.Add(dynamicInitRecheckDelay)
+	if dynamicInitRecheckDelay > 0 {
+		after = after.Add(time.Second - time.Nanosecond).Truncate(time.Second)
+	}
+	return &marklogicv1.DynamicHostPendingInit{PodUID: string(pod.UID), RecheckAfter: metav1.NewTime(after)}
+}
+
 // recheckDynamicInitOutcome records an init whose outcome is unknown for this pod instance and
 // re-reads membership on a later pass instead of acting on the uncertain failure.
 func (oc *OperatorContext) recheckDynamicInitOutcome(hostStatuses []marklogicv1.DynamicHostStatus, pod *corev1.Pod, hostFQDN, hostID string, attempts, desiredReplicas, localReadyReplicas, readyReplicas int32, initErr error) result.ReconcileResult {
-	hostStatuses = setDynamicHostStatus(hostStatuses, pod.Name, hostFQDN, dynamicHostStateRejoinPending, fmt.Sprintf("%s: %v", dynamicInitOutcomeUnknownMessage, initErr), hostID, attempts)
+	hostStatuses = setDynamicHostStatus(hostStatuses, pod.Name, hostFQDN, dynamicHostStateInitUncertain, fmt.Sprintf("%s: %v", dynamicInitOutcomeUnknownMessage, initErr), hostID, attempts)
 	for i := range hostStatuses {
 		if hostStatuses[i].PodName == pod.Name {
 			hostStatuses[i].PodUID = string(pod.UID)
-			hostStatuses[i].PendingInit = &marklogicv1.DynamicHostPendingInit{PodUID: string(pod.UID), RecheckAfter: metav1.NewTime(time.Now().Add(dynamicInitRecheckDelay))}
+			hostStatuses[i].PendingInit = dynamicInitCheckpoint(*pod, time.Now())
 		}
 	}
 	if err := oc.setDynamicStatusDetailed(dynamicPhaseReconciling, dynamicReasonClusterRestart, fmt.Sprintf("restart recovery init for %s did not complete; rechecking membership", pod.Name), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
@@ -1005,7 +1028,7 @@ func (oc *OperatorContext) recheckDynamicInitOutcome(hostStatuses []marklogicv1.
 	return result.RequeueSoon(int(math.Ceil(dynamicInitRecheckDelay.Seconds())))
 }
 
-// dynamicHostPendingInit returns the unknown-outcome init recorded for this exact pod instance.
+// dynamicHostPendingInit returns the retry deadline for this exact pod instance.
 func dynamicHostPendingInit(hosts []marklogicv1.DynamicHostStatus, pod corev1.Pod) *marklogicv1.DynamicHostPendingInit {
 	for _, host := range hosts {
 		if host.PodName == pod.Name && host.PendingInit != nil && pod.UID != "" && host.PendingInit.PodUID == string(pod.UID) {
@@ -1101,7 +1124,8 @@ func (oc *OperatorContext) handleDynamicRestartJoinFailure(hostStatuses []marklo
 		return result.Done()
 	}
 
-	if isTransientManagementError(joinErr) || isTokenExpiredError(joinErr) {
+	host, _ := findDynamicHostStatusByPod(hostStatuses, podName)
+	if host.PendingInit != nil || isTransientManagementError(joinErr) || isTokenExpiredError(joinErr) {
 		if attempts >= dynamicJoinRetryBudget {
 			hostStatuses = setDynamicHostStatus(hostStatuses, podName, hostFQDN, dynamicHostStateFailed, fmt.Sprintf("retry budget exhausted for restart recovery rejoin of %s: %v", podName, joinErr), hostID, attempts)
 			if err := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonRetryBudgetExceeded, fmt.Sprintf("retry budget exhausted while rejoining %s after restart membership loss", podName), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
@@ -1183,7 +1207,9 @@ func (oc *OperatorContext) writeDynamicStatus(phase, reason, message string, boo
 	dynamicUnchanged := current != nil && current.Phase == next.Phase && current.Reason == next.Reason && current.Message == next.Message && dynamicTimestampEqual(current.LastTransitionTime, next.LastTransitionTime) && current.BootstrapReady == next.BootstrapReady && current.Configured == next.Configured && current.DynamicHostsEnabled == next.DynamicHostsEnabled && current.DesiredReplicas == next.DesiredReplicas && current.LocalReadyReplicas == next.LocalReadyReplicas && current.ReadyReplicas == next.ReadyReplicas && reflect.DeepEqual(current.Hosts, next.Hosts) && !drainChanged
 
 	patch := client.MergeFrom(oc.MarklogicGroup.DeepCopy())
-	if drainChanged {
+	// A cached observation must not overwrite another reconcile's
+	// in-flight init or clear its retry deadline.
+	if drainChanged || len(hosts) != 0 || (current != nil && len(current.Hosts) != 0) {
 		patch = client.MergeFromWithOptions(oc.MarklogicGroup.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	}
 	conditionChanged := oc.upsertDynamicHostsReadyCondition(next, now)
@@ -1757,8 +1783,6 @@ func (oc *OperatorContext) reconcileDynamicScaleUp(groupClient mlmanage.Client, 
 	if err != nil {
 		return oc.handleDynamicJoinFailure(hostStatuses, pod.Name, hostFQDN, desiredReplicas, localReadyReplicas, readyReplicas, err)
 	}
-	recordDynamicMemberOwner(hostStatuses, pod)
-
 	members, err = groupClient.ListGroupHosts(oc.Ctx, groupName)
 	if err != nil {
 		return oc.handleDynamicJoinFailure(hostStatuses, pod.Name, hostFQDN, desiredReplicas, localReadyReplicas, readyReplicas, err)
@@ -1773,6 +1797,7 @@ func (oc *OperatorContext) reconcileDynamicScaleUp(groupClient mlmanage.Client, 
 		}
 	}
 
+	recordDynamicMemberOwner(hostStatuses, pod)
 	hostStatuses, localReadyReplicas, readyReplicas, _ = oc.buildDynamicHostStatuses(pods, members, hostStatuses)
 	hostStatuses = setDynamicHostStatus(hostStatuses, pod.Name, hostFQDN, dynamicHostStateJoined, "", member.HostID, 0)
 
@@ -1810,7 +1835,8 @@ func (oc *OperatorContext) handleDynamicJoinFailure(hostStatuses []marklogicv1.D
 		return result.Done()
 	}
 
-	if isTransientManagementError(joinErr) || isTokenExpiredError(joinErr) {
+	host, _ := findDynamicHostStatusByPod(hostStatuses, podName)
+	if host.PendingInit != nil || isTransientManagementError(joinErr) || isTokenExpiredError(joinErr) {
 		if attempts >= dynamicJoinRetryBudget {
 			hostStatuses = setDynamicHostStatus(hostStatuses, podName, hostFQDN, dynamicHostStateFailed, fmt.Sprintf("retry budget exhausted for %s: %v", podName, joinErr), "", attempts)
 			if err := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonRetryBudgetExceeded, fmt.Sprintf("retry budget exhausted while joining %s", podName), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
@@ -2136,6 +2162,14 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 				hostStatus.State = dynamicHostStateRejoinPending
 				hostStatus.Message = "stale host membership detected for recreated EmptyDir pod; removing stale host before rejoin"
 			}
+		} else if emptyDir && hostStatus.PendingInit != nil &&
+			(previousStatus.State == dynamicHostStateInitUncertain || time.Now().Before(hostStatus.PendingInit.RecheckAfter.Time)) {
+			// Ordinary joins and restart recovery share the same per-UID
+			// deadline, including after a stale membership is removed.
+			hostStatus.State = previousStatus.State
+			if clearedRemoval {
+				hostStatus.State = dynamicHostStateRejoinPending
+			}
 		} else if !clearedRemoval && hasPrevious && previousStatus.State == dynamicHostStateFailed && previousStatus.Attempts >= dynamicJoinRetryBudget && !isNoSuchClusterFailureMessage(previousStatus.Message) && !dynamicPodReplaced(pod, previousStatus) {
 			hostStatus.State = dynamicHostStateFailed
 			if hostStatus.Message == "" {
@@ -2172,6 +2206,10 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			}
 		}
 
+		if hostStatus.PendingInit != nil && hostStatus.State != dynamicHostStateInitUncertain &&
+			!time.Now().Before(hostStatus.PendingInit.RecheckAfter.Time) {
+			hostStatus.PendingInit = nil
+		}
 		statuses = append(statuses, hostStatus)
 		statusSeen[pod.Name] = true
 	}
@@ -2185,8 +2223,7 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			statuses = append(statuses, marklogicv1.DynamicHostStatus{PodName: podName, Hostname: member.Name, HostID: member.HostID, State: dynamicHostStateRetained, Message: previousStatus.Message, Attempts: previousStatus.Attempts})
 		} else if hasPrevious && emptyDir && (previousStatus.RemovalAttempts > 0 || previousStatus.MemberPodUID != "" || (previousStatus.State == dynamicHostStateRejoinPending && previousStatus.PodUID != "")) {
 			kept := previousStatus
-			kept.PendingInit = nil
-			if member.HostID != "" && (kept.RemovalAttempts == 0 || isRecordedStaleRemoval(kept, member)) {
+			if !unconfirmedReplacement(kept) && member.HostID != "" && (kept.RemovalAttempts == 0 || isRecordedStaleRemoval(kept, member)) {
 				kept.HostID = member.HostID
 			}
 			if kept.MemberPodUID == "" && kept.RemovalAttempts == 0 {
@@ -2210,11 +2247,11 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 		// A replacement and the old member can both be absent for a pass.
 		// Keep the ownership evidence until this ordinal leaves desired scope.
 		inScope := podOrdinal(podName) < int(desiredDynamicReplicas(oc.MarklogicGroup))
-		if emptyDir && !inScope && unconfirmedReplacement(previousStatus) {
+		if emptyDir && !inScope && (unconfirmedReplacement(previousStatus) || previousStatus.PendingInit != nil) {
 			continue
 		}
-		keepIdentity := emptyDir && inScope && previousStatus.HostID != "" &&
-			(unconfirmedReplacement(previousStatus) || isDynamicHostMembershipState(previousStatus.State))
+		keepIdentity := emptyDir && inScope && (previousStatus.PendingInit != nil || (previousStatus.HostID != "" &&
+			(unconfirmedReplacement(previousStatus) || isDynamicHostMembershipState(previousStatus.State))))
 		if keepIdentity || previousStatus.State == dynamicHostStateRetained || previousStatus.State == dynamicHostStateFailed || previousStatus.State == dynamicHostStateRemoving || previousStatus.State == dynamicHostStateRemoved || previousStatus.State == dynamicHostStateRejoinPending {
 			statuses = append(statuses, previousStatus)
 			statusSeen[podName] = true
@@ -2258,19 +2295,36 @@ func (oc *OperatorContext) dynamicInitDispatch(groupClient mlmanage.Client, pod 
 			}
 			previousOwner := hosts[i].MemberPodUID
 			previousState := hosts[i].State
+			ctx := oc.Ctx
 			// Claim only after token acquisition, against the verified address used by init.
 			hosts[i].MemberPodUID = string(pod.UID)
 			if podIP != "" && previousOwner != "" && previousOwner != string(pod.UID) && hosts[i].HostID != "" {
 				hosts[i].State = dynamicHostStateRejoiningReplacement
 			}
+			if podIP != "" {
+				deadline := time.Now().Add(dynamicInitDispatchTimeout)
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, deadline)
+				defer cancel()
+				hosts[i].PendingInit = dynamicInitCheckpoint(pod, deadline)
+			}
 			if err := persist(); err != nil {
 				return &dynamicInitPreparationError{err}
 			}
-			err := joinClient.JoinDynamicHost(oc.Ctx, fqdn, podIP, token)
+			if err := ctx.Err(); err != nil {
+				return &dynamicInitPreparationError{err}
+			}
+			err := joinClient.JoinDynamicHost(ctx, fqdn, podIP, token)
 			if mlmanage.IsDynamicInitNotSent(err) || isDynamicHostInitRejection(err) {
 				hosts[i].MemberPodUID = previousOwner
 				hosts[i].State = previousState
-			} else if hosts[i].State == dynamicHostStateRejoiningReplacement {
+				hosts[i].PendingInit = nil
+				return err
+			}
+			if podIP != "" {
+				hosts[i].PendingInit = dynamicInitCheckpoint(pod, time.Now())
+			}
+			if hosts[i].State == dynamicHostStateRejoiningReplacement {
 				// Preserve the exclusion even if a later status (e.g. a
 				// membership read failure) changes the host state.
 				hosts[i].MemberPodUID = dynamicUnconfirmedReplacement
@@ -2634,7 +2688,7 @@ func markDynamicPodStartupTimeouts(group *marklogicv1.MarklogicGroup, pods []cor
 func hasRestartRecoverySignals(hosts []marklogicv1.DynamicHostStatus) bool {
 	for _, host := range hosts {
 		switch host.State {
-		case dynamicHostStateRejoinPending, dynamicHostStateRejoining, dynamicHostStateRejoiningReplacement, dynamicHostStateRejoined:
+		case dynamicHostStateRejoinPending, dynamicHostStateRejoining, dynamicHostStateRejoiningReplacement, dynamicHostStateInitUncertain, dynamicHostStateRejoined:
 			return true
 		case dynamicHostStateFailed:
 			if strings.TrimSpace(host.HostID) != "" && strings.Contains(strings.ToLower(host.Message), "restart recovery") {
