@@ -1133,7 +1133,7 @@ func restartRecoveryPass(t *testing.T, h *drainHarness) {
 	}
 	members, _ := h.ml.ListGroupHosts(context.Background(), "dynamic")
 	hosts, localReady, ready, _ := oc.buildDynamicHostStatuses(pods, members, oc.MarklogicGroup.Status.Dynamic.Hosts)
-	hosts = markDynamicPodStartupTimeouts(oc.MarklogicGroup, pods, hosts, time.Now())
+	hosts = markDynamicPodStartupTimeouts(oc.MarklogicGroup, pods, hosts, members, time.Now())
 	if stale := oc.staleEmptyDirReplacementCandidates(pods, members, oc.MarklogicGroup.Status.Dynamic.Hosts); len(stale) > 0 {
 		oc.reconcileDynamicStaleReplacement(h.ml, "ml", 1, hosts, localReady, ready, stale)
 		return
@@ -1255,7 +1255,7 @@ func TestStartupTimeoutSkipsPodThatAlreadyStarted(t *testing.T) {
 				Spec:       marklogicv1.MarklogicGroupSpec{Name: "dynamic", ClusterDomain: "cluster.local", IsDynamic: true},
 				Status:     marklogicv1.MarklogicGroupStatus{Dynamic: &marklogicv1.DynamicGroupStatus{Hosts: []marklogicv1.DynamicHostStatus{tc.recorded}}},
 			}
-			hosts := markDynamicPodStartupTimeouts(group, []corev1.Pod{unready}, []marklogicv1.DynamicHostStatus{tc.recorded}, time.Now())
+			hosts := markDynamicPodStartupTimeouts(group, []corev1.Pod{unready}, []marklogicv1.DynamicHostStatus{tc.recorded}, nil, time.Now())
 			host, _ := findDynamicHostStatusByPod(hosts, "dynamic-0")
 			if failed := host.State == dynamicHostStateFailed; failed != tc.wantFail {
 				t.Fatalf("startup timeout marked failed=%v, want %v: %+v", failed, tc.wantFail, host)
@@ -2062,7 +2062,7 @@ func TestStartupTimeoutIgnoresPodWhoseMemberOwnerIsThisInstance(t *testing.T) {
 		Status:     marklogicv1.MarklogicGroupStatus{Dynamic: &marklogicv1.DynamicGroupStatus{Hosts: []marklogicv1.DynamicHostStatus{record}}},
 	}
 	for pass := 1; pass <= 3; pass++ {
-		hosts := markDynamicPodStartupTimeouts(group, []corev1.Pod{pod}, []marklogicv1.DynamicHostStatus{record}, time.Now())
+		hosts := markDynamicPodStartupTimeouts(group, []corev1.Pod{pod}, []marklogicv1.DynamicHostStatus{record}, nil, time.Now())
 		if host, _ := findDynamicHostStatusByPod(hosts, "dynamic-0"); host.State == dynamicHostStateFailed {
 			t.Fatalf("pass %d: a pod that already joined must not hit the startup timeout: %+v", pass, host)
 		}
@@ -2346,6 +2346,132 @@ func legacyJoinedHostForTest(t *testing.T) marklogicv1.DynamicHostStatus {
 		t.Fatal(err)
 	}
 	return host
+}
+
+func TestUpgradedDynamicMemberRecoversReadinessAndRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		alreadyTimedOut, pvc bool
+	}{
+		{name: "legacy transient unready"},
+		{name: "legacy transient unready with PVC", pvc: true},
+		{name: "startup timeout persisted by previous controller", alreadyTimedOut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDrainHarness(t, 1, 1, tc.pvc)
+			routed := dynamicMembershipRouteForTest(t, h)
+			old := legacyJoinedHostForTest(t)
+			pod := &corev1.Pod{}
+			if err := h.client.Get(t.Context(), client.ObjectKey{Namespace: drainTestNamespace, Name: old.PodName}, pod); err != nil {
+				t.Fatal(err)
+			}
+			pod.CreationTimestamp = metav1.NewTime(old.LastUpdated.Add(-time.Hour))
+			if err := h.client.Update(t.Context(), pod); err != nil {
+				t.Fatal(err)
+			}
+			if tc.alreadyTimedOut {
+				old.PodUID, old.MemberPodUID = string(pod.UID), string(pod.UID)
+				old.State, old.Message = dynamicHostStateFailed, dynamicPodStartupTimeoutMessage+": "+pod.Name
+			}
+			setDynamicHostRecords(t, h, old)
+			h.ml.joinFn = func(_, _ string) error { t.Fatal("reinitialized a confirmed member"); return nil }
+			pod.Status.Conditions = nil
+			if err := h.client.Status().Update(t.Context(), pod); err != nil {
+				t.Fatal(err)
+			}
+			if err := runRecoveryLifecycleForTest(h); err != nil {
+				t.Fatal(err)
+			}
+			s := h.group().Status.Dynamic
+			if s.ReadyReplicas != 0 || routed() || (!tc.alreadyTimedOut && s.Reason == dynamicReasonPodStartupTimeout) {
+				t.Fatalf("temporary readiness loss on an established member: %+v", s)
+			}
+			makeDynamicPodReadyForTest(t, h)
+			for range 3 {
+				if err := runRecoveryLifecycleForTest(h); err != nil {
+					t.Fatal(err)
+				}
+				s = h.group().Status.Dynamic
+				if s.ReadyReplicas != 1 || s.Phase != dynamicPhaseIdle || s.Reason != "" || !routed() ||
+					s.Hosts[0].HostID != old.HostID || s.Hosts[0].MemberPodUID != string(pod.UID) ||
+					s.Hosts[0].State != dynamicHostStateJoined || len(h.ml.removed) != 0 {
+					t.Fatalf("member did not recover after readiness returned: %+v", s)
+				}
+			}
+		})
+	}
+}
+
+func TestRecoveredMemberCannotClearAnUnrelatedFailure(t *testing.T) {
+	old := legacyJoinedHostForTest(t)
+	pod := *readyDynamicPod(old.PodName)
+	pod.CreationTimestamp = metav1.NewTime(old.LastUpdated.Add(-time.Hour))
+	old.PodUID, old.MemberPodUID = string(pod.UID), string(pod.UID)
+	old.State, old.Message = dynamicHostStateFailed, dynamicPodStartupTimeoutMessage
+	member := mlmanage.GroupHost{Name: old.Hostname, HostID: old.HostID}
+	for _, reason := range []string{"unready", "unknown member", "unverified owner", "different owner", "removing", "other failure"} {
+		t.Run(reason, func(t *testing.T) {
+			p, status, observed := pod, old, member
+			switch reason {
+			case "unready":
+				p.Status.Conditions = nil
+			case "unknown member":
+				observed.HostID = ""
+			case "unverified owner":
+				status.MemberPodUID = ""
+			case "different owner":
+				status.MemberPodUID = "another-pod"
+			case "removing":
+				status.RemovalAttempts = 1
+			case "other failure":
+				status.Message = "retry budget exhausted"
+			}
+			if !shouldPreserveFailedDynamicHostState(status, p, observed) {
+				t.Fatalf("cleared an unverified failure: %+v", status)
+			}
+		})
+	}
+}
+
+func TestLegacyStartupExemptionRequiresPositiveMembership(t *testing.T) {
+	h := newDrainHarness(t, 1, 1, false)
+	old := legacyJoinedHostForTest(t)
+	pod := *readyDynamicPod(old.PodName)
+	pod.CreationTimestamp = metav1.NewTime(old.LastUpdated.Add(-time.Hour))
+	pod.Status.Conditions = nil
+	for _, name := range []string{"same member", "new pod", "equal timestamps", "unknown age", "missing ID", "changed ID", "empty list", "no prior join", "real removal"} {
+		t.Run(name, func(t *testing.T) {
+			g, p, status := h.group(), pod, old
+			members := []mlmanage.GroupHost{{Name: old.Hostname, HostID: old.HostID}}
+			switch name {
+			case "new pod":
+				p.CreationTimestamp = metav1.NewTime(old.LastUpdated.Add(time.Hour))
+			case "equal timestamps":
+				p.CreationTimestamp = *old.LastUpdated
+			case "unknown age":
+				status.LastUpdated = nil
+			case "missing ID":
+				members[0].HostID = ""
+			case "changed ID":
+				members[0].HostID = "4000"
+			case "empty list":
+				members = nil
+			case "no prior join":
+				status.State = dynamicHostStatePending
+			case "real removal":
+				status.State = dynamicHostStateRemoving
+			}
+			g.Status.Dynamic.Hosts = []marklogicv1.DynamicHostStatus{status}
+			hosts := markDynamicPodStartupTimeouts(g, []corev1.Pod{p}, []marklogicv1.DynamicHostStatus{status}, members, time.Now())
+			if name == "real removal" {
+				if hosts[0].State != dynamicHostStateRemoving {
+					t.Fatalf("removal overwritten by a timeout: %+v", hosts[0])
+				}
+			} else if isDynamicPodStartupTimeoutFailure(hosts[0]) != (name != "same member") {
+				t.Fatalf("incorrect startup classification: %+v", hosts[0])
+			}
+		})
+	}
 }
 
 func TestLegacyReplacementWaitsForAnIdentifiableMember(t *testing.T) {

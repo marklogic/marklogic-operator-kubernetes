@@ -446,6 +446,8 @@ An accepted POST can take time to appear in membership. A pre-dispatch record or
 
 For a replacement EmptyDir Pod, a same-name member with a missing ID cannot establish ownership or authorize removal. The controller waits for an identifiable member. When an old member disappears, the controller resets the removal count and retains the excluded ID across token requests and init retries. A confirmed new ID permits the replacement to serve traffic once the Pod is ready.
 
+During an upgrade from 1.3.x the controller may encounter a joined host without a recorded Pod UID. If the Pod predates the recorded membership and the current host ID matches, temporary loss of readiness does not count as a startup timeout. HAProxy still excludes the Pod until it is ready.
+
 ### Phase Values
 
 The phase is a coarse lifecycle indicator. Finer-grained context (scale direction, restart recovery, specific blocking condition) is carried in `reason`, `message`, and per-host `hosts[].state`.

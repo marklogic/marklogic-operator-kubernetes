@@ -410,7 +410,7 @@ func (oc *OperatorContext) reconcileDynamicLifecycle(groupClient mlmanage.Client
 	}
 	hostStatuses, localReadyReplicas, readyReplicas, joinCandidates := oc.buildDynamicHostStatuses(pods, members, previousHosts)
 	hostStatuses = pruneRemovedHostStatuses(hostStatuses, pods, members)
-	hostStatuses = markDynamicPodStartupTimeouts(oc.MarklogicGroup, pods, hostStatuses, time.Now())
+	hostStatuses = markDynamicPodStartupTimeouts(oc.MarklogicGroup, pods, hostStatuses, members, time.Now())
 
 	if step, handled := oc.reconcileDynamicDrain(groupClient, clusterName, groupName, desiredReplicas, pods, members, hostStatuses, localReadyReplicas, readyReplicas); handled {
 		return step
@@ -1020,10 +1020,22 @@ func recordedDynamicHostForPod(group *marklogicv1.MarklogicGroup, pod corev1.Pod
 // rejoined (which requires readiness), or was sent an init. Losing readiness later is then
 // not a startup timeout. rejoin-pending alone does not count, because it carries over to replacement
 // pods that have not started yet.
-func dynamicPodPassedStartup(group *marklogicv1.MarklogicGroup, pod corev1.Pod) bool {
+func dynamicPodPassedStartup(group *marklogicv1.MarklogicGroup, pod corev1.Pod, members []mlmanage.GroupHost) bool {
 	host, found := recordedDynamicHostForPod(group, pod)
 	if !found {
-		return false
+		// A 1.3.x record has no UID. Require a Pod that predates a
+		// confirmed join and the same ID in the live membership response.
+		// The rebuilt status alone may have inherited a missing ID.
+		if group == nil || group.Status.Dynamic == nil || pod.UID == "" || pod.CreationTimestamp.IsZero() {
+			return false
+		}
+		previous, ok := findDynamicHostStatusByPod(group.Status.Dynamic.Hosts, pod.Name)
+		if !ok || previous.PodUID != "" || previous.MemberPodUID != "" || !isDynamicHostMembershipState(previous.State) ||
+			previous.LastUpdated.IsZero() || !pod.CreationTimestamp.Time.Before(previous.LastUpdated.Time) {
+			return false
+		}
+		member, listed := findGroupHostForPod(pod.Name, dynamicPodFQDN(group, pod.Name), members)
+		return listed && strings.TrimSpace(previous.HostID) != "" && previous.HostID == member.HostID
 	}
 	if host.MemberPodUID == string(pod.UID) || (host.PendingInit != nil && host.PendingInit.PodUID == string(pod.UID)) {
 		return true
@@ -1690,7 +1702,7 @@ func (oc *OperatorContext) reconcileDynamicScaleUp(groupClient mlmanage.Client, 
 		previousHosts = oc.MarklogicGroup.Status.Dynamic.Hosts
 	}
 	hostStatuses, localReadyReplicas, readyReplicas, joinCandidates := oc.buildDynamicHostStatuses(pods, members, previousHosts)
-	hostStatuses = markDynamicPodStartupTimeouts(oc.MarklogicGroup, pods, hostStatuses, time.Now())
+	hostStatuses = markDynamicPodStartupTimeouts(oc.MarklogicGroup, pods, hostStatuses, members, time.Now())
 
 	if desiredReplicas <= readyReplicas {
 		phase := dynamicPhaseIdle
@@ -2372,6 +2384,14 @@ func shouldPreserveFailedDynamicHostState(previousStatus marklogicv1.DynamicHost
 		return false
 	}
 
+	// A prior controller may have timed out an already joined Pod
+	// during an upgrade. Clear only that failure on positive recovery.
+	if isDynamicPodStartupTimeoutFailure(previousStatus) && isPodLocallyReady(&pod) && pod.DeletionTimestamp == nil &&
+		pod.UID != "" && previousStatus.PodUID == string(pod.UID) && previousStatus.MemberPodUID == string(pod.UID) &&
+		previousStatus.PendingInit == nil && previousStatus.RemovalAttempts == 0 && previousHostID != "" && previousHostID == memberHostID {
+		return false
+	}
+
 	return true
 }
 
@@ -2657,7 +2677,7 @@ func isDynamicPodStartupTimeoutFailure(host marklogicv1.DynamicHostStatus) bool 
 	return host.State == dynamicHostStateFailed && strings.Contains(strings.ToLower(host.Message), dynamicPodStartupTimeoutMessage)
 }
 
-func markDynamicPodStartupTimeouts(group *marklogicv1.MarklogicGroup, pods []corev1.Pod, hosts []marklogicv1.DynamicHostStatus, now time.Time) []marklogicv1.DynamicHostStatus {
+func markDynamicPodStartupTimeouts(group *marklogicv1.MarklogicGroup, pods []corev1.Pod, hosts []marklogicv1.DynamicHostStatus, members []mlmanage.GroupHost, now time.Time) []marklogicv1.DynamicHostStatus {
 	if group == nil || DynamicPodStartupTimeout <= 0 {
 		return hosts
 	}
@@ -2667,11 +2687,13 @@ func markDynamicPodStartupTimeouts(group *marklogicv1.MarklogicGroup, pods []cor
 			continue
 		}
 
-		if now.Sub(pod.CreationTimestamp.Time) < DynamicPodStartupTimeout || dynamicPodPassedStartup(group, pod) {
+		if now.Sub(pod.CreationTimestamp.Time) < DynamicPodStartupTimeout || dynamicPodPassedStartup(group, pod, members) {
 			continue
 		}
-		if host, found := findDynamicHostStatusByPod(hosts, pod.Name); found && !isDynamicPVCBacked(group) && host.RemovalAttempts > 0 &&
-			(host.State == dynamicHostStateRemoving || (host.State == dynamicHostStateFailed && !isDynamicPodStartupTimeoutFailure(host))) {
+		// Ordinary scale-in does not increment the stale-removal counter.
+		if host, found := findDynamicHostStatusByPod(hosts, pod.Name); found && !isDynamicPVCBacked(group) &&
+			(host.State == dynamicHostStateRemoving || host.State == dynamicHostStateRemoved ||
+				(host.RemovalAttempts > 0 && host.State == dynamicHostStateFailed && !isDynamicPodStartupTimeoutFailure(host))) {
 			continue
 		}
 
