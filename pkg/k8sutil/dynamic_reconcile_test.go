@@ -2725,6 +2725,195 @@ func TestLegacyMembershipSurvivesMissingPodAndMemberID(t *testing.T) {
 	}
 }
 
+func TestLegacyMemberIDLearnedWhilePodIsAbsent(t *testing.T) {
+	for _, scenario := range []string{"original", "before token", "old after accepted", "old after EOF", "new after accepted", "new after EOF"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := newDrainHarness(t, 1, 1, false)
+			routed := dynamicMembershipRouteForTest(t, h)
+			old := legacyJoinedHostForTest(t)
+			old.HostID = ""
+			setDynamicHostRecords(t, h, old)
+			h.deletePod(old.PodName)
+			show := func(id string) { h.ml.members = []mlmanage.GroupHost{{Name: old.Hostname, HostID: id, Online: true}} }
+			calls := 0
+			h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) {
+				if scenario == "before token" {
+					return "", errors.New("connection refused")
+				}
+				return "token", nil
+			}
+			h.ml.joinFn = func(_, _ string) error {
+				calls++
+				if strings.HasSuffix(scenario, "EOF") {
+					return errors.New("dynamic host init POST /admin/v1/init: EOF")
+				}
+				return nil
+			}
+			pass := func(want int32) {
+				t.Helper()
+				if err := runRecoveryLifecycleForTest(h); err != nil {
+					t.Fatal(err)
+				}
+				s := h.group().Status.Dynamic
+				if s.ReadyReplicas != want || routed() != (want == 1) {
+					t.Fatalf("expected ready=%d and matching route, calls=%d removed=%v status=%+v", want, calls, h.ml.removed, s)
+				}
+			}
+			// Learn the old ID during the gap. A name-only read and a
+			// completely empty read must not lose it or move the old clock.
+			show("old-id")
+			pass(0)
+			show("")
+			pass(0)
+			h.ml.members = nil
+			pass(0)
+			stored, found := findDynamicHostStatusByPod(h.group().Status.Dynamic.Hosts, old.PodName)
+			if !found || stored.HostID != "old-id" || !stored.LastUpdated.Equal(old.LastUpdated) || stored.MemberPodUID != "" {
+				t.Errorf("lost identity across Pod absence: %+v", stored)
+			}
+			same := scenario == "original"
+			// The replacement can already exist when the controller sees
+			// the membership list. Its creation predates this latest read.
+			pod := readyDynamicPod(old.PodName)
+			pod.ResourceVersion = ""
+			pod.CreationTimestamp = metav1.NewTime(old.LastUpdated.Add(time.Hour))
+			if same {
+				pod.CreationTimestamp = metav1.NewTime(old.LastUpdated.Add(-time.Hour))
+			} else {
+				pod.UID = "replacement"
+			}
+			if err := h.client.Create(t.Context(), pod); err != nil {
+				t.Fatal(err)
+			}
+			if !same {
+				pass(0)
+			}
+			newID := strings.HasPrefix(scenario, "new")
+			if newID {
+				show("new-id")
+			} else {
+				show("old-id")
+			}
+			if same || newID {
+				pass(1)
+				if len(h.ml.removed) != 0 || h.group().Status.Dynamic.Hosts[0].MemberPodUID != string(pod.UID) {
+					t.Fatal("legitimate member was removed or misattributed")
+				}
+			} else {
+				pass(0)
+				if len(h.ml.removed) != 1 || h.ml.removed[0] != "old-id" {
+					t.Fatalf("unexpected removals: %v", h.ml.removed)
+				}
+			}
+			wantCalls := 1
+			if same || scenario == "before token" {
+				wantCalls = 0
+			}
+			if calls != wantCalls {
+				t.Fatalf("expected %d init calls, got %d", wantCalls, calls)
+			}
+		})
+	}
+}
+
+func TestIDObservedBetweenReplacementPods(t *testing.T) {
+	for _, scenario := range []string{"same pod", "next pod old ID", "next pod new ID"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := newDrainHarness(t, 1, 1, false)
+			routed := dynamicMembershipRouteForTest(t, h)
+			old := legacyJoinedHostForTest(t)
+			old.HostID = ""
+			setDynamicHostRecords(t, h, old)
+			h.ml.members = nil
+			calls := 0
+			h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) { return "token", nil }
+			h.ml.joinFn = func(_, _ string) error {
+				calls++
+				return errors.New("dynamic host init POST /admin/v1/init: EOF")
+			}
+			pass := func(want int32) {
+				t.Helper()
+				if err := runRecoveryLifecycleForTest(h); err != nil {
+					t.Fatal(err)
+				}
+				s := h.group().Status.Dynamic
+				if s.ReadyReplicas != want || routed() != (want == 1) {
+					t.Fatalf("expected ready=%d and matching route, calls=%d removed=%v host=%+v", want, calls, h.ml.removed, s.Hosts[0])
+				}
+			}
+			recreateDynamicPodForTest(t, h, "first", true, true)
+			pass(0)
+			h.deletePod(old.PodName)
+			h.ml.members = []mlmanage.GroupHost{{Name: old.Hostname, HostID: "first-id", Online: true}}
+			pass(0)
+			h.ml.members = nil
+			pass(0)
+			stored := h.group().Status.Dynamic.Hosts[0]
+			if stored.HostID != "first-id" || stored.PendingInit == nil || stored.PendingInit.PodUID != "first" || routableDynamicMember(stored) {
+				t.Fatalf("lost the dispatch identity or enabled traffic without a Pod: %+v", stored)
+			}
+			if scenario == "same pod" {
+				recreateDynamicPodForTest(t, h, "first", true, false)
+				h.ml.members = []mlmanage.GroupHost{{Name: old.Hostname, HostID: "first-id", Online: true}}
+				pass(1)
+				if calls != 1 || len(h.ml.removed) != 0 {
+					t.Fatal("the returning Pod lost its own membership")
+				}
+				return
+			}
+			recreateDynamicPodForTest(t, h, "second", true, false)
+			pass(0)
+			h.ml.members = []mlmanage.GroupHost{{Name: old.Hostname, HostID: "first-id", Online: true}}
+			if scenario == "next pod new ID" {
+				h.ml.members[0].HostID = "second-id"
+				pass(1)
+				if len(h.ml.removed) != 0 {
+					t.Fatal("removed the new member")
+				}
+			} else {
+				pass(0)
+				if len(h.ml.removed) != 1 || h.ml.removed[0] != "first-id" {
+					t.Fatalf("wrong removal after the next dispatch: %v", h.ml.removed)
+				}
+			}
+			if calls != 2 {
+				t.Fatalf("expected one init per UID, got %d", calls)
+			}
+		})
+	}
+}
+
+func TestOnlyLegacyIDEnrichmentPreservesInstanceTime(t *testing.T) {
+	legacy := legacyJoinedHostForTest(t)
+	legacy.HostID = ""
+	now := metav1.NewTime(legacy.LastUpdated.Add(time.Hour))
+	for _, scenario := range []string{"ID only", "known ID changed", "state changed", "owner confirmed", "new observation"} {
+		t.Run(scenario, func(t *testing.T) {
+			before, after := legacy, legacy
+			after.HostID = "1000"
+			switch scenario {
+			case "known ID changed":
+				before.HostID = "900"
+			case "state changed":
+				after.State = dynamicHostStatePending
+			case "owner confirmed":
+				after.PodUID, after.MemberPodUID = "current", "current"
+			case "new observation":
+				after.LastUpdated = nil
+			}
+			stored := &marklogicv1.DynamicGroupStatus{Hosts: []marklogicv1.DynamicHostStatus{before}}
+			result := reconcileDynamicHostLastUpdated(stored, []marklogicv1.DynamicHostStatus{after}, now)[0]
+			want := &now
+			if scenario == "ID only" {
+				want = legacy.LastUpdated
+			}
+			if !result.LastUpdated.Equal(want) || result.HostID != after.HostID || stored.Hosts[0].HostID != before.HostID {
+				t.Fatalf("unexpected timestamp or identity mutation: before=%+v result=%+v", before, result)
+			}
+		})
+	}
+}
+
 func TestRemovedMemberCannotConfirmReplacementJoin(t *testing.T) {
 	for _, outcome := range []string{"response lost", "accepted", "status conflict", "old during init", "missing ID during init", "new during init", "rejected"} {
 		t.Run(outcome, func(t *testing.T) {

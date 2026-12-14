@@ -1376,7 +1376,15 @@ func reconcileDynamicHostLastUpdated(current *marklogicv1.DynamicGroupStatus, ho
 	for _, host := range hosts {
 		updated := host
 		key := dynamicHostStatusKey(host)
-		if previous, found := previousByKey[key]; found && dynamicHostEquivalentWithoutTimestamp(previous, host) && previous.LastUpdated != nil {
+		previous, found := previousByKey[key]
+		// A membership read without a Pod can fill in a missing legacy
+		// ID. Keep the time of the last Pod observation if that is the
+		// only change: it may predate a replacement already in flight.
+		if found && previous.PodUID == "" && previous.MemberPodUID == "" && previous.LastUpdated != nil &&
+			previous.LastUpdated.Equal(host.LastUpdated) && strings.TrimSpace(previous.HostID) == "" && strings.TrimSpace(host.HostID) != "" {
+			previous.HostID = host.HostID
+		}
+		if found && dynamicHostEquivalentWithoutTimestamp(previous, host) && previous.LastUpdated != nil {
 			updated.LastUpdated = previous.LastUpdated.DeepCopy()
 		} else {
 			updated.LastUpdated = now.DeepCopy()
@@ -2233,11 +2241,23 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 		if podName == "" || statusSeen[podName] {
 			continue
 		}
-		if previousStatus, hasPrevious := statusByPod[podName]; hasPrevious && emptyDir &&
-			previousStatus.MemberPodUID == "" && hasDynamicInstanceHistory(previousStatus) &&
+		if previousStatus, hasPrevious := statusByPod[podName]; hasPrevious && emptyDir && hasDynamicInstanceHistory(previousStatus) &&
+			(previousStatus.MemberPodUID == "" || unconfirmedReplacement(previousStatus)) &&
 			(strings.TrimSpace(previousStatus.HostID) == "" || couldBePreviousMember(previousStatus, member)) {
-			// Keep the original evidence until a Pod is observed. Changing
-			// even the state would refresh the only timestamp in a 1.3.x row.
+			// Fill in a missing ID without inventing a UID for a legacy
+			// row or overwriting an ID already excluded by a replacement.
+			if id := strings.TrimSpace(member.HostID); id != "" && strings.TrimSpace(previousStatus.HostID) == "" {
+				previousStatus.HostID = id
+				if unconfirmedReplacement(previousStatus) && previousStatus.PodUID != "" {
+					// The first ID after dispatch can belong to that UID,
+					// never to its successor. Keep the pending checkpoint
+					// and withhold readiness until the Pod is seen again.
+					previousStatus.MemberPodUID = previousStatus.PodUID
+					if previousStatus.State == dynamicHostStateRejoiningReplacement {
+						previousStatus.State = dynamicHostStateRejoining
+					}
+				}
+			}
 			statuses = append(statuses, previousStatus)
 		} else if hasPrevious && previousStatus.State == dynamicHostStateRetained {
 			statuses = append(statuses, marklogicv1.DynamicHostStatus{PodName: podName, Hostname: member.Name, HostID: member.HostID, State: dynamicHostStateRetained, Message: previousStatus.Message, Attempts: previousStatus.Attempts})
