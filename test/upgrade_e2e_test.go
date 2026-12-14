@@ -12,12 +12,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/yaml"
 )
 
@@ -153,6 +156,7 @@ type upgradeRunner struct {
 	keepResources         bool
 	skipHelmRepoUpdate    bool
 	runID                 string
+	namespaceUIDs         map[string]types.UID
 	current               scenarioState
 }
 
@@ -320,6 +324,10 @@ func (r *upgradeRunner) cleanupUpgradeTestResources() {
 	}
 	releaseNamespaces := map[string]bool{}
 	for _, release := range releases {
+		if release.name != release.namespace || r.namespaceUIDs[release.namespace] == "" {
+			r.testingT.Errorf("unverified upgrade release namespace %s for %s; nothing was deleted", release.namespace, release.name)
+			return
+		}
 		releaseNamespaces[release.namespace] = true
 	}
 	// Operator namespaces are recognized by name, not by appearing in the release list: a release
@@ -374,7 +382,7 @@ func (r *upgradeRunner) cleanupUpgradeTestResources() {
 			r.testingT.Errorf("keeping namespace %s because its Helm release could not be uninstalled", namespace)
 			continue
 		}
-		if !releaseNamespaces[namespace] && !r.hasNoHelmReleaseState(namespace) {
+		if !r.hasNoHelmReleaseState(namespace) {
 			continue
 		}
 		r.testingT.Logf("Deleting namespace %s", namespace)
@@ -536,6 +544,11 @@ func (r *upgradeRunner) cleanupCurrentScenario() {
 
 	if r.current.release != "" && r.current.operatorNamespace != "" {
 		release := releaseRef{name: r.current.release, namespace: r.current.operatorNamespace}
+		if release.name != release.namespace || !matchesUpgradeReleaseName(release.name, r.runID) {
+			r.testingT.Errorf("keeping unverified release %s in %s", release.name, release.namespace)
+			r.current = scenarioState{}
+			return
+		}
 		if !r.uninstallRelease(release) {
 			r.testingT.Errorf("keeping RBAC and namespace %s of release %s; run make e2e-test-upgrade-cleanup E2E_UPGRADE_RUN_ID=%s once it can be uninstalled", release.namespace, release.name, r.runID)
 			r.current = scenarioState{}
@@ -544,7 +557,7 @@ func (r *upgradeRunner) cleanupCurrentScenario() {
 		r.cleanupClusterScopedRBAC([]releaseRef{release})
 	}
 
-	if r.current.operatorNamespace != "" {
+	if r.current.operatorNamespace != "" && r.hasNoHelmReleaseState(r.current.operatorNamespace) {
 		r.deleteNamespaceAndWait(r.current.operatorNamespace)
 	}
 
@@ -557,6 +570,10 @@ func (r *upgradeRunner) cleanupCurrentScenario() {
 func (r *upgradeRunner) cleanupClusterScopedRBAC(releases []releaseRef) {
 	owned := map[string]bool{}
 	for _, release := range releases {
+		if _, err := r.ownedNamespace(release.namespace); err != nil {
+			r.testingT.Errorf("keeping RBAC of %s: %v", release.name, err)
+			continue
+		}
 		owned[release.namespace+"/"+release.name] = true
 	}
 	for _, object := range []struct {
@@ -564,29 +581,31 @@ func (r *upgradeRunner) cleanupClusterScopedRBAC(releases []releaseRef) {
 		names []string
 	}{{"clusterrolebinding", operatorClusterRoleBindings}, {"clusterrole", operatorClusterRoles}} {
 		for _, name := range object.names {
-			out, err := r.execute(nil, false, "kubectl", "get", object.kind, name, "--ignore-not-found", "-o",
-				`jsonpath={.metadata.annotations.meta\.helm\.sh/release-namespace}/{.metadata.annotations.meta\.helm\.sh/release-name}`)
-			owner := strings.TrimSpace(out)
+			meta, err := r.cleanupMetadata(object.kind, name)
+			if err != nil {
+				r.testingT.Errorf("keeping %s/%s: %v", object.kind, name, err)
+				continue
+			}
+			if meta == nil {
+				continue
+			}
+			owner := meta.Annotations["meta.helm.sh/release-namespace"] + "/" + meta.Annotations["meta.helm.sh/release-name"]
 			switch {
-			case err != nil:
-				r.testingT.Errorf("keeping %s/%s: its owner could not be read: %s", object.kind, name, owner)
-			case owner == "":
-				// Not found.
 			case owner == "/":
 				r.testingT.Logf("Keeping %s/%s: it is not managed by a Helm release", object.kind, name)
 			case !owned[owner]:
 				r.testingT.Logf("Keeping %s/%s: it belongs to %q, not to an upgrade-test release", object.kind, name, owner)
 			default:
-				if out, err := r.execute(nil, false, "kubectl", "delete", object.kind, name, "--ignore-not-found"); err != nil {
-					r.testingT.Errorf("failed to delete %s/%s: %s", object.kind, name, strings.TrimSpace(out))
+				if err := r.deleteObserved("/apis/rbac.authorization.k8s.io/v1/"+object.kind+"s/", meta); err != nil {
+					r.testingT.Errorf("failed to delete %s/%s: %v", object.kind, name, err)
 				}
 			}
 		}
 	}
 }
 
-// hasNoHelmReleaseState confirms that an operator namespace without a listed release holds no Helm
-// release records either; deleting it would otherwise drop a release that was never uninstalled.
+// An incomplete listing or a concurrent install can leave release records
+// behind even after the expected release has been uninstalled.
 func (r *upgradeRunner) hasNoHelmReleaseState(namespace string) bool {
 	out, err := r.execute(nil, false, "kubectl", "get", "secrets", "-n", namespace, "-l", "owner=helm", "-o", "name")
 	switch {
@@ -594,7 +613,7 @@ func (r *upgradeRunner) hasNoHelmReleaseState(namespace string) bool {
 		r.testingT.Errorf("keeping namespace %s: cannot check it for Helm release records: %s", namespace, strings.TrimSpace(out))
 		return false
 	case strings.TrimSpace(out) != "":
-		r.testingT.Errorf("keeping namespace %s: it holds Helm release records that helm list did not report: %s", namespace, strings.Join(strings.Fields(out), ", "))
+		r.testingT.Errorf("keeping namespace %s: it still holds Helm release records: %s", namespace, strings.Join(strings.Fields(out), ", "))
 		return false
 	}
 	return true
@@ -603,6 +622,10 @@ func (r *upgradeRunner) hasNoHelmReleaseState(namespace string) bool {
 // uninstallRelease reports a failed uninstall as a test error; callers then keep the release's
 // RBAC and namespace, which a running or half-removed operator may still need.
 func (r *upgradeRunner) uninstallRelease(release releaseRef) bool {
+	if _, err := r.ownedNamespace(release.namespace); err != nil {
+		r.testingT.Errorf("refusing to uninstall %s: %v", release.name, err)
+		return false
+	}
 	r.testingT.Logf("Removing Helm release %s from namespace %s", release.name, release.namespace)
 	out, err := r.execute(nil, false, "helm", "uninstall", release.name, "--namespace", release.namespace, "--ignore-not-found")
 	if err != nil {
@@ -677,16 +700,77 @@ func (r *upgradeRunner) deployMarkLogicCluster(namespace, clusterName string) {
 	r.waitForPodReady(namespace, "node-0")
 }
 
+// cleanupMetadata binds the ownership check and delete to the same API read.
+// Empty stdout from --ignore-not-found means the object is already gone.
+func (r *upgradeRunner) cleanupMetadata(kind, name string) (*metav1.ObjectMeta, error) {
+	out, err := r.execute(nil, false, "kubectl", "get", kind, name, "--ignore-not-found", "-o", "json")
+	if err != nil {
+		return nil, fmt.Errorf("cannot verify %s/%s: %w", kind, name, err)
+	}
+	if strings.TrimSpace(out) == "" {
+		return nil, nil
+	}
+	var obj metav1.PartialObjectMetadata
+	if err := json.Unmarshal([]byte(out), &obj); err != nil || obj.Name != name || obj.UID == "" || obj.ResourceVersion == "" {
+		return nil, fmt.Errorf("missing or invalid identity for %s/%s", kind, name)
+	}
+	return &obj.ObjectMeta, nil
+}
+
+func (r *upgradeRunner) ownedNamespace(name string) (*metav1.ObjectMeta, error) {
+	meta, err := r.cleanupMetadata("namespace", name)
+	if err != nil {
+		return nil, err
+	}
+	if meta == nil || meta.UID != r.namespaceUIDs[name] || meta.DeletionTimestamp != nil {
+		return nil, fmt.Errorf("missing, terminating or replaced namespace %s", name)
+	}
+	return meta, nil
+}
+
+// Ordinary kubectl delete has no UID/RV preconditions. Use the same kubectl
+// context and pass DeleteOptions to the API. Never retry by name on conflict.
+func (r *upgradeRunner) deleteObserved(collection string, meta *metav1.ObjectMeta) error {
+	options := metav1.DeleteOptions{
+		TypeMeta:      metav1.TypeMeta{APIVersion: "v1", Kind: "DeleteOptions"},
+		Preconditions: &metav1.Preconditions{UID: &meta.UID, ResourceVersion: &meta.ResourceVersion},
+	}
+	body, err := json.Marshal(options)
+	if err != nil {
+		return err
+	}
+	if _, err := r.executeInput(body, nil, false, "kubectl", "delete", "--raw", collection+meta.Name, "-f", "-"); err != nil {
+		return fmt.Errorf("conditional deletion failed: %w", err)
+	}
+	return nil
+}
+
 // deleteNamespaceAndWait reports a namespace that is not deleted in time as a test error but lets
 // cleanup continue, so the remaining resources are still cleaned up and reported.
 func (r *upgradeRunner) deleteNamespaceAndWait(namespace string) bool {
-	// The logging test already requested deletion with UID preconditions.
-	// A name-only delete here could remove a replacement or another user's release.
-	switch namespace {
-	case "ml-cluster-test", "loki", "grafana":
-		r.testingT.Logf("Waiting for logging fixture %s to finish cleanup", namespace)
-	default:
-		r.runCommandAllowFailure("kubectl", "delete", "namespace", namespace, "--ignore-not-found", "--wait=false")
+	// Fixed-name cluster fixtures are owned by the child suite. Never
+	// authorize a delete merely because the name is on our wait list.
+	if slices.Contains(e2eClusterCleanupNamespaces, namespace) {
+		r.testingT.Logf("Waiting for child fixture %s to finish cleanup", namespace)
+	} else {
+		meta, err := r.cleanupMetadata("namespace", namespace)
+		if err != nil {
+			r.testingT.Errorf("keeping namespace %s: %v", namespace, err)
+			return false
+		}
+		if meta == nil {
+			return true
+		}
+		if meta.UID != r.namespaceUIDs[namespace] {
+			r.testingT.Errorf("refusing to delete replaced or unverified namespace %s", namespace)
+			return false
+		}
+		if meta.DeletionTimestamp == nil {
+			if err := r.deleteObserved("/api/v1/namespaces/", meta); err != nil {
+				r.testingT.Errorf("keeping namespace %s: %v", namespace, err)
+				return false
+			}
+		}
 	}
 	deadline := time.Now().Add(defaultNamespaceWaitTimeout)
 	for time.Now().Before(deadline) {
@@ -841,7 +925,14 @@ spec:
 }
 
 func (r *upgradeRunner) createNamespace(namespace string) {
-	r.runCommand("kubectl", "create", "namespace", namespace)
+	uid := strings.TrimSpace(r.runCommand("kubectl", "create", "namespace", namespace, "-o", "jsonpath={.metadata.uid}"))
+	if len(strings.Fields(uid)) != 1 {
+		r.testingT.Fatalf("could not confirm the created namespace UID for %s", namespace)
+	}
+	if r.namespaceUIDs == nil {
+		r.namespaceUIDs = make(map[string]types.UID)
+	}
+	r.namespaceUIDs[namespace] = types.UID(uid)
 }
 
 func (r *upgradeRunner) runClusterE2ESuite() {
@@ -1005,7 +1096,7 @@ func (r *upgradeRunner) findUpgradeTestReleases() ([]releaseRef, error) {
 }
 
 func (r *upgradeRunner) findUpgradeTestNamespaces() ([]string, error) {
-	out, err := r.execute(nil, false, "kubectl", "get", "ns", "-o", `jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}`)
+	out, err := r.execute(nil, false, "kubectl", "get", "ns", "-o", `jsonpath={range .items[*]}{.metadata.name}{"\t"}{.metadata.uid}{"\n"}{end}`)
 	if err != nil {
 		return nil, fmt.Errorf("kubectl get ns: %w: %s", err, strings.TrimSpace(out))
 	}
@@ -1015,8 +1106,15 @@ func (r *upgradeRunner) findUpgradeTestNamespaces() ([]string, error) {
 	}
 
 	var namespaces []string
-	for _, namespace := range strings.Split(output, "\n") {
+	r.namespaceUIDs = make(map[string]types.UID)
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			return nil, fmt.Errorf("incomplete namespace identity in cleanup inventory")
+		}
+		namespace := fields[0]
 		if matchesUpgradeNamespace(namespace, r.runID) {
+			r.namespaceUIDs[namespace] = types.UID(fields[1])
 			namespaces = append(namespaces, namespace)
 		}
 	}
@@ -1098,9 +1196,17 @@ func (r *upgradeRunner) runCommandAllowFailure(name string, args ...string) stri
 
 func (r *upgradeRunner) execute(extraEnv map[string]string, stream bool, name string, args ...string) (string, error) {
 	r.testingT.Helper()
+	return r.executeInput(nil, extraEnv, stream, name, args...)
+}
+
+func (r *upgradeRunner) executeInput(input []byte, extraEnv map[string]string, stream bool, name string, args ...string) (string, error) {
+	r.testingT.Helper()
 	r.testingT.Logf("running: %s %s", name, strings.Join(args, " "))
 
 	cmd := exec.Command(name, args...)
+	if input != nil {
+		cmd.Stdin = bytes.NewReader(input)
+	}
 	cmd.Dir = r.repoRoot
 	cmd.Env = mergeEnv(os.Environ(), extraEnv)
 

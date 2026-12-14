@@ -268,6 +268,17 @@ creating RBAC. If it stops on an old schema, inspect the retained definitions
 and complete an upgrade on the isolated cluster before retrying fresh.
 Do not force ownership or remove finalizers to bypass these checks.
 
+Upgrade cleanup records namespace UIDs at creation. A separate cleanup run
+uses the UIDs from its initial inventory. Before uninstalling Helm, the runner
+checks the expected release and namespace and confirms the namespace UID.
+It keeps namespaces that still contain Helm release records. Namespace and
+orphaned operator RBAC deletes include the observed UID and resource version.
+An identity mismatch, read error or conflict fails cleanup without retrying
+the deletion by name. Check the remaining resources before retrying.
+The parent runner only waits for fixed-name cluster fixtures owned by the
+child suite. Keep the cluster lock through cleanup because Helm uninstall
+cannot atomically check the namespace UID.
+
 - `VERIFY_ISTIO_AMBIENT=true` adds the Istio suite only for fresh cluster
   or fresh both, after the cluster tests. Its suffix is `istio`. Other
   combinations log the skip.
