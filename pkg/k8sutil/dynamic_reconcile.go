@@ -1022,6 +1022,13 @@ func recordedDynamicHostForPod(group *marklogicv1.MarklogicGroup, pod corev1.Pod
 	return marklogicv1.DynamicHostStatus{}, false
 }
 
+// 1.3.x recorded neither UID. Equal timestamps do not establish which
+// instance was present when the status was written.
+func dynamicPodPredatesLegacyRecord(pod corev1.Pod, host marklogicv1.DynamicHostStatus) bool {
+	return pod.UID != "" && host.PodUID == "" && host.MemberPodUID == "" &&
+		!pod.CreationTimestamp.IsZero() && !host.LastUpdated.IsZero() && pod.CreationTimestamp.Time.Before(host.LastUpdated.Time)
+}
+
 // dynamicPodPassedStartup reports whether this pod instance already got past startup: it joined (the
 // member owner is recorded for it and survives the host later dropping out of membership), was being
 // rejoined (which requires readiness), or was sent an init. Losing readiness later is then
@@ -1033,12 +1040,11 @@ func dynamicPodPassedStartup(group *marklogicv1.MarklogicGroup, pod corev1.Pod, 
 		// A 1.3.x record has no UID. Require a Pod that predates a
 		// confirmed join and the same ID in the live membership response.
 		// The rebuilt status alone may have inherited a missing ID.
-		if group == nil || group.Status.Dynamic == nil || pod.UID == "" || pod.CreationTimestamp.IsZero() {
+		if group == nil || group.Status.Dynamic == nil {
 			return false
 		}
 		previous, ok := findDynamicHostStatusByPod(group.Status.Dynamic.Hosts, pod.Name)
-		if !ok || previous.PodUID != "" || previous.MemberPodUID != "" || !isDynamicHostMembershipState(previous.State) ||
-			previous.LastUpdated.IsZero() || !pod.CreationTimestamp.Time.Before(previous.LastUpdated.Time) {
+		if !ok || !dynamicPodPredatesLegacyRecord(pod, previous) || !isDynamicHostMembershipState(previous.State) {
 			return false
 		}
 		member, listed := findGroupHostForPod(pod.Name, dynamicPodFQDN(group, pod.Name), members)
@@ -2146,7 +2152,10 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 					hostStatus.Message = previousStatus.Message
 				}
 			}
-			if locallyReady {
+			// A timed-out member is withheld from HAProxy. Keep the
+			// readiness shortfall so reconciliation explicitly retries
+			// while the owner or ID still needs confirmation.
+			if locallyReady && !isDynamicPodStartupTimeoutFailure(hostStatus) {
 				readyReplicas++
 			}
 		} else if staleEmptyDirMember {
@@ -2398,8 +2407,9 @@ func shouldPreserveFailedDynamicHostState(previousStatus marklogicv1.DynamicHost
 
 	// A prior controller may have timed out an already joined Pod
 	// during an upgrade. Clear only that failure on positive recovery.
+	sameOwner := pod.UID != "" && previousStatus.PodUID == string(pod.UID) && previousStatus.MemberPodUID == string(pod.UID)
 	if isDynamicPodStartupTimeoutFailure(previousStatus) && isPodLocallyReady(&pod) && pod.DeletionTimestamp == nil &&
-		pod.UID != "" && previousStatus.PodUID == string(pod.UID) && previousStatus.MemberPodUID == string(pod.UID) &&
+		(sameOwner || dynamicPodPredatesLegacyRecord(pod, previousStatus)) &&
 		previousStatus.PendingInit == nil && previousStatus.RemovalAttempts == 0 && previousHostID != "" && previousHostID == memberHostID {
 		return false
 	}

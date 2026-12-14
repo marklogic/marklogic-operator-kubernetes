@@ -2537,6 +2537,68 @@ func TestUpgradedDynamicMemberRecoversReadinessAndRoute(t *testing.T) {
 	}
 }
 
+func TestLegacyStartupFailureRecoverySchedulesItsOwnRecheck(t *testing.T) {
+	for _, scenario := range []string{"confirmed", "cold empty read", "no prior ID", "missing live ID"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := newDrainHarness(t, 1, 1, false)
+			routed := dynamicMembershipRouteForTest(t, h)
+			old := legacyJoinedHostForTest(t)
+			p := makeDynamicPodReadyForTest(t, h)
+			p.CreationTimestamp = metav1.NewTime(old.LastUpdated.Add(-time.Hour))
+			if err := h.client.Update(t.Context(), p); err != nil {
+				t.Fatal(err)
+			}
+			old.State, old.Message = dynamicHostStateFailed, dynamicPodStartupTimeoutMessage+": "+old.PodName
+			if scenario == "no prior ID" {
+				old.HostID = ""
+			}
+			setDynamicHostRecords(t, h, old)
+			h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) {
+				t.Fatal("tried to reinitialize the recovering member")
+				return "", nil
+			}
+			pass := func(want int32) {
+				t.Helper()
+				oc := &OperatorContext{Ctx: t.Context(), Client: h.client, MarklogicGroup: h.group(), Recorder: h.recorder, ReqLogger: log.Log}
+				step := oc.reconcileDynamicLifecycle(h.ml, "ml", "dynamic", "PT15M", 1)
+				var delay time.Duration
+				if step.Completed() {
+					res, err := step.Output()
+					if err != nil {
+						t.Fatal(err)
+					}
+					delay = res.RequeueAfter
+				}
+				s := h.group().Status.Dynamic
+				if s.ReadyReplicas != want || routed() != (want == 1) || len(h.ml.removed) != 0 ||
+					(want == 0 && delay <= 0) || (want == 1 && s.Phase != dynamicPhaseIdle) {
+					t.Fatalf("expected ready=%d with matching route and a retry while blocked, delay=%v status=%+v", want, delay, s)
+				}
+			}
+			switch scenario {
+			case "cold empty read":
+				p.Status.Conditions = nil
+				if err := h.client.Status().Update(t.Context(), p); err != nil {
+					t.Fatal(err)
+				}
+				h.ml.members = nil
+				pass(0)
+				makeDynamicPodReadyForTest(t, h)
+				h.ml.members = []mlmanage.GroupHost{{Name: old.Hostname, HostID: old.HostID, Online: true}}
+			case "missing live ID":
+				h.ml.members[0].HostID = ""
+				pass(0)
+				pass(0)
+				h.ml.members[0].HostID = old.HostID
+			}
+			if scenario == "cold empty read" || scenario == "no prior ID" {
+				pass(0) // The first confirmed observation supplies the missing owner or ID.
+			}
+			pass(1)
+		})
+	}
+}
+
 func TestRecoveredMemberCannotClearAnUnrelatedFailure(t *testing.T) {
 	old := legacyJoinedHostForTest(t)
 	pod := *readyDynamicPod(old.PodName)
