@@ -211,7 +211,7 @@ func TestClusterNetworkResources(t *testing.T) {
 				var obj client.Object
 				reconcile := cc.ReconcileIngress
 				if kind == "Ingress" {
-					obj = cc.generateIngress(cr.Name, cr)
+					obj = mustGenerateIngress(t, cc)
 				} else {
 					obj = cc.generateNetworkPolicy(cr.Name, cr)
 					reconcile = cc.ReconcileNetworkPolicy

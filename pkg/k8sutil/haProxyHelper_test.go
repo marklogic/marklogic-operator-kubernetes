@@ -127,8 +127,13 @@ func TestNestedRoutesKeepDistinctBackendsAndPreferSpecificPaths(t *testing.T) {
 // Replace only the listener and Kubernetes endpoints with local test addresses.
 func testNestedPathTraffic(t *testing.T, binary string) {
 	cr := nestedPathCluster(t)
+	// Only the group enables path routing. Exercise the listener selected
+	// for each public Ingress path instead of assuming a cluster default.
+	cr.Spec.HAProxy.PathBasedRouting = boolPtr(false)
+	cr.Spec.HAProxy.Ingress.Enabled = true
 	for _, group := range cr.Spec.MarkLogicGroups {
 		group.Replicas = new(int32)
+		group.HAProxy = &marklogicv1.HAProxyGroup{Enabled: true, PathBasedRouting: boolPtr(true)}
 	}
 	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s %s", r.Header.Get("X-ML-QC-Path"), r.URL.RequestURI())
@@ -137,7 +142,17 @@ func testNestedPathTraffic(t *testing.T, binary string) {
 	dir := t.TempDir()
 	socket := filepath.Join(dir, "proxy.sock")
 	config := generateHAProxyConfig(t.Context(), cr)
-	frontend := strings.Replace(generateFrontendConfig(cr, config), "bind :8080", "bind "+socket, 1)
+	rules, err := ingressRules(cr.Spec.HAProxy, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range rules {
+		if port := rule.HTTP.Paths[0].Backend.Service.Port.Number; port != cr.Spec.HAProxy.FrontendPort {
+			t.Fatalf("Ingress selected port %d instead of the path listener", port)
+		}
+	}
+	bind := fmt.Sprintf("bind :%d", cr.Spec.HAProxy.FrontendPort)
+	frontend := strings.Replace(generateFrontendConfig(cr, config), bind, "bind "+socket, 1)
 	backends := strings.ReplaceAll(generateBackendConfig(cr, config), "default-server check", "server echo "+echo.Listener.Addr().String())
 	file := filepath.Join(dir, "proxy.cfg")
 	cfg := "defaults\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n" + frontend + "\n" + backends
@@ -168,8 +183,9 @@ func testNestedPathTraffic(t *testing.T, binary string) {
 	}}
 	defer transport.CloseIdleConnections()
 	client := http.Client{Transport: transport, Timeout: 5 * time.Second}
-	for _, app := range cr.Spec.HAProxy.AppServers {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://proxy"+app.Path+"/v1/eval?q=1", nil)
+	for _, rule := range rules {
+		path := rule.HTTP.Paths[0].Path
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://proxy"+path+"/v1/eval?q=1", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -180,8 +196,8 @@ func testNestedPathTraffic(t *testing.T, binary string) {
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if err != nil || resp.StatusCode != 200 || string(body) != app.Path+" /v1/eval?q=1" {
-			t.Fatalf("path %s got %d %q, err=%v", app.Path, resp.StatusCode, body, err)
+		if err != nil || resp.StatusCode != 200 || string(body) != path+" /v1/eval?q=1" {
+			t.Fatalf("path %s got %d %q, err=%v", path, resp.StatusCode, body, err)
 		}
 	}
 }

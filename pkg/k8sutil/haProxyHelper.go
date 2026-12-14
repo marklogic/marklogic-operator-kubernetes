@@ -96,13 +96,18 @@ func listenerKey(port, targetPort int32) string {
 func generateHAProxyConfig(ctx context.Context, cr *marklogicv1.MarklogicCluster) *HAProxyConfig {
 	logger := log.FromContext(ctx)
 	logger.Info("Generating HAProxy configuration")
+	return effectiveHAProxyListeners(cr)
+}
+
+func effectiveHAProxyListeners(cr *marklogicv1.MarklogicCluster) *HAProxyConfig {
 	config := &HAProxyConfig{}
 	frontendMap := make(map[string]FrontEndConfig)
 	backendMap := make(map[string][]BackendConfig)
 	tcpMap := make(map[string][]TCPConfig)
 	defaultAppServer := cr.Spec.HAProxy.AppServers
 	groups := cr.Spec.MarkLogicGroups
-	config.IsPathBased = *cr.Spec.HAProxy.PathBasedRouting
+	routing := cr.Spec.HAProxy.PathBasedRouting
+	config.IsPathBased = routing != nil && *routing
 	for _, group := range groups {
 		if group == nil || group.HAProxy != nil && !group.HAProxy.Enabled {
 			continue
@@ -149,10 +154,7 @@ func generateHAProxyConfig(ctx context.Context, cr *marklogicv1.MarklogicCluster
 
 		// process http ports with appServers
 		appServers := effectiveConfig.AppServers
-		groupPathBased := *cr.Spec.HAProxy.PathBasedRouting
-		if effectiveConfig.PathBasedRouting != nil {
-			groupPathBased = *effectiveConfig.PathBasedRouting
-		}
+		groupPathBased := effectiveConfig.PathBasedRouting != nil && *effectiveConfig.PathBasedRouting
 		if len(appServers) == 0 {
 			appServers = defaultAppServer
 		}

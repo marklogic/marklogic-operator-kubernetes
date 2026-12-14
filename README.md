@@ -243,6 +243,18 @@ paths. When several paths share a console, admin or management port, the
 selected backend sets its corresponding path header. TCP listeners that span
 multiple groups resolve each Pod through its own group Service.
 
+**Ingress and group overrides.** Each cluster-level app path must have a
+matching HTTP listener after group overrides. A nonempty group `appServers`
+list replaces the inherited list. A path listener must match the path and
+target port. A direct listener must match the public port and target port.
+If both match, the cluster routing mode selects the listener. A group-only
+app does not automatically get an Ingress rule. When no matching listener
+exists, correct the group overrides or remove the stale public rule.
+Enabling HAProxy with no active listeners also fails validation. The last
+working configuration can still serve traffic after a rejected update.
+Check the Service, Ingress and committed configuration before assuming a
+route has been withdrawn.
+
 **Dynamic scale-out.** HAProxy adds HTTP and TCP backends only for ready Pods
 whose current UID matches the recorded MarkLogic membership. A replacement Pod
 must establish membership before it can receive new traffic. Verify the group

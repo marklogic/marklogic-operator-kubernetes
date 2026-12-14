@@ -15,16 +15,45 @@ import (
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/result"
 )
 
-func generateIngressDef(ingressMeta metav1.ObjectMeta, ownerRef metav1.OwnerReference, cr *marklogicv1.MarklogicCluster) *networkingv1.Ingress {
+// The cluster app list controls which paths are public. Groups can replace
+// their listeners without making any additional apps public through Ingress.
+func ingressRules(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]networkingv1.IngressRule, error) {
+	pathTargets := make(map[string]int)
+	for _, backends := range config.BackendConfigMap {
+		route := backends[0]
+		if !route.IsPathBased {
+			continue
+		}
+		if target, exists := pathTargets[route.Path]; exists && target != route.TargetPort {
+			// Multiple use_backend rules for the same path cannot select
+			// different targets. Do not publish an ambiguous route.
+			pathTargets[route.Path] = -1
+		} else {
+			pathTargets[route.Path] = route.TargetPort
+		}
+	}
+	preferPath := proxy.PathBasedRouting != nil && *proxy.PathBasedRouting
 	pathType := networkingv1.PathTypePrefix
 	var ingressRules []networkingv1.IngressRule
-	for _, appServer := range cr.Spec.HAProxy.AppServers {
+	for i, appServer := range proxy.AppServers {
+		if appServer.Path == "" {
+			return nil, fmt.Errorf("spec.haproxy.appServers[%d].path is required for Prefix ingress routing", i)
+		}
+		target := appServer.TargetPort
+		if target == 0 {
+			target = appServer.Port
+		}
+		_, direct := config.FrontEndConfigMap[listenerKey(appServer.Port, appServer.TargetPort)]
+		path := config.IsPathBased && pathTargets[appServer.Path] == int(target)
 		port := appServer.Port
-		if routing := cr.Spec.HAProxy.PathBasedRouting; routing != nil && *routing {
-			port = cr.Spec.HAProxy.FrontendPort
+		switch {
+		case path && (preferPath || !direct):
+			port = proxy.FrontendPort
+		case !direct:
+			return nil, fmt.Errorf("spec.haproxy.appServers[%d] has no matching HTTP listener for Ingress path %q, port %d and targetPort %d", i, appServer.Path, appServer.Port, target)
 		}
 		ingressRules = append(ingressRules, networkingv1.IngressRule{
-			Host: cr.Spec.HAProxy.Ingress.Host,
+			Host: proxy.Ingress.Host,
 			IngressRuleValue: networkingv1.IngressRuleValue{
 				HTTP: &networkingv1.HTTPIngressRuleValue{
 					Paths: []networkingv1.HTTPIngressPath{
@@ -44,10 +73,20 @@ func generateIngressDef(ingressMeta metav1.ObjectMeta, ownerRef metav1.OwnerRefe
 			},
 		})
 	}
-	ingressRules = append(ingressRules, cr.Spec.HAProxy.Ingress.AdditionalHosts...)
+	ingressRules = append(ingressRules, proxy.Ingress.AdditionalHosts...)
+	if len(ingressRules) == 0 {
+		return nil, fmt.Errorf("spec.haproxy.ingress requires an appServer or additionalHosts rule")
+	}
+	return ingressRules, nil
+}
 
+func generateIngressDef(ingressMeta metav1.ObjectMeta, ownerRef metav1.OwnerReference, cr *marklogicv1.MarklogicCluster) (*networkingv1.Ingress, error) {
+	rules, err := ingressRules(cr.Spec.HAProxy, effectiveHAProxyListeners(cr))
+	if err != nil {
+		return nil, err
+	}
 	ingressSpec := networkingv1.IngressSpec{
-		Rules: ingressRules,
+		Rules: rules,
 	}
 	if cr.Spec.HAProxy.Ingress.IngressClassName != "" {
 		ingressSpec.IngressClassName = &cr.Spec.HAProxy.Ingress.IngressClassName
@@ -64,7 +103,7 @@ func generateIngressDef(ingressMeta metav1.ObjectMeta, ownerRef metav1.OwnerRefe
 		Spec:       ingressSpec,
 	}
 	ingressDef.SetOwnerReferences(append(ingressDef.GetOwnerReferences(), ownerRef))
-	return ingressDef
+	return ingressDef, nil
 }
 
 func (cc *ClusterContext) getIngress(namespace string, ingressName string) (*networkingv1.Ingress, error) {
@@ -80,7 +119,7 @@ func (cc *ClusterContext) getIngress(namespace string, ingressName string) (*net
 	return ingress, nil
 }
 
-func (cc *ClusterContext) generateIngress(ingressName string, cr *marklogicv1.MarklogicCluster) *networkingv1.Ingress {
+func (cc *ClusterContext) generateIngress(ingressName string, cr *marklogicv1.MarklogicCluster) (*networkingv1.Ingress, error) {
 	labels := cc.GetClusterLabels(cr.GetObjectMeta().GetName())
 	for k, v := range cr.Spec.HAProxy.Ingress.Labels {
 		if _, reserved := labels[k]; !reserved {
@@ -89,8 +128,7 @@ func (cc *ClusterContext) generateIngress(ingressName string, cr *marklogicv1.Ma
 	}
 	annotations := cr.Spec.HAProxy.Ingress.Annotations
 	ingressObjectMeta := generateObjectMeta(ingressName, cr.Namespace, labels, annotations)
-	ingress := generateIngressDef(ingressObjectMeta, marklogicClusterAsOwner(cr), cr)
-	return ingress
+	return generateIngressDef(ingressObjectMeta, marklogicClusterAsOwner(cr), cr)
 }
 
 func (cc *ClusterContext) ReconcileIngress() result.ReconcileResult {
@@ -98,14 +136,12 @@ func (cc *ClusterContext) ReconcileIngress() result.ReconcileResult {
 	logger.Info("Ingress::Reconciling MarkLogic Ingress")
 	client := cc.Client
 	cr := cc.MarklogicCluster
-	for i, app := range cr.Spec.HAProxy.AppServers {
-		if app.Path == "" {
-			return result.Error(fmt.Errorf("spec.haproxy.appServers[%d].path is required for Prefix ingress routing", i))
-		}
-	}
 	ingressName := cr.ObjectMeta.Name
+	ingressDef, err := cc.generateIngress(ingressName, cr)
+	if err != nil {
+		return result.Error(err)
+	}
 	currentIngress, err := cc.getIngress(cr.Namespace, ingressName)
-	ingressDef := cc.generateIngress(ingressName, cr)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			logger.Info("MarkLogic Ingress not found, creating a new one")
@@ -156,8 +192,11 @@ func (cc *ClusterContext) createIngress(namespace string) error {
 	client := cc.Client
 	cr := cc.MarklogicCluster
 	ingressName := cr.ObjectMeta.Name + "-ingress"
-	ingress := cc.generateIngress(ingressName, cr)
-	err := client.Create(cc.Ctx, ingress)
+	ingress, err := cc.generateIngress(ingressName, cr)
+	if err != nil {
+		return err
+	}
+	err = client.Create(cc.Ctx, ingress)
 	if err != nil {
 		logger.Error(err, "MarkLogic ingress creation has failed")
 		return err

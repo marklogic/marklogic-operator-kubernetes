@@ -538,16 +538,18 @@ func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 	if err := validateHAProxySpec(cr); err != nil {
 		return fail(err)
 	}
-	data, committedDrain, err := generateDynamicDrainHAProxyData(cc.Ctx, cc.haproxyReader(), cr)
-	if err != nil {
-		return fail(err)
-	}
-	hash = haproxyreload.Hash([]byte(data["haproxy.cfg"]))
+	// Validate the public listeners before rendering a candidate. Drain
+	// observation can still verify an existing proxy with routing disabled.
 	objectMeta := generateObjectMeta("marklogic-haproxy", cr.Namespace, cc.GetHAProxyLabels(cr.Name), cc.GetClusterAnnotations())
 	desiredService, err := cc.generateHaproxyServiceDef(objectMeta)
 	if err != nil {
 		return fail(err)
 	}
+	data, committedDrain, err := generateDynamicDrainHAProxyData(cc.Ctx, cc.haproxyReader(), cr)
+	if err != nil {
+		return fail(err)
+	}
+	hash = haproxyreload.Hash([]byte(data["haproxy.cfg"]))
 	AddOwnerRefToObject(desiredService, marklogicClusterAsOwner(cr))
 	key := types.NamespacedName{Name: objectMeta.Name, Namespace: cr.Namespace}
 	desiredDeployment := cc.createHAProxyDeploymentDef(objectMeta)
@@ -559,6 +561,11 @@ func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 	serviceMissing := apierrors.IsNotFound(err)
 	if err != nil && !serviceMissing {
 		return fail(err)
+	}
+	if serviceMissing {
+		if _, _, err := syncNetworkMetadata(&desiredService.ObjectMeta, &desiredService.ObjectMeta, ""); err != nil {
+			return fail(err)
+		}
 	}
 	deployment := &appsv1.Deployment{}
 	err = cc.getHAProxyResource(key, deployment)
@@ -647,8 +654,9 @@ func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 			p.NodePort, p.AppProtocol = previous.NodePort, previous.AppProtocol
 		}
 		service.Spec.Selector = desiredService.Spec.Selector
-		service.Labels = desiredService.Labels
-		service.Annotations = desiredService.Annotations
+		if _, _, err := syncNetworkMetadata(&service.ObjectMeta, &desiredService.ObjectMeta, ""); err != nil {
+			return fail(err)
+		}
 		// A merge patch preserves allocated ClusterIPs and other API defaults.
 		if !equality.Semantic.DeepEqual(before, service) {
 			if err := cc.Client.Patch(cc.Ctx, service, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {

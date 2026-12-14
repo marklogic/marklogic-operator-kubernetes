@@ -200,6 +200,9 @@ func (cc *ClusterContext) createHAProxyDeploymentDef(meta metav1.ObjectMeta) *ap
 // The Service targets HAProxy's bind ports. Only HAProxy uses the app server
 // and TCP targetPorts when opening connections to MarkLogic.
 func haproxyServicePorts(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]corev1.ServicePort, error) {
+	if len(config.BackendConfigMap) == 0 && len(config.TCPConfigMap) == 0 && !proxy.Stats.Enabled {
+		return nil, fmt.Errorf("spec.haproxy has no enabled listeners")
+	}
 	var ports []corev1.ServicePort
 	usedNames := map[string]bool{}
 	add := func(name string, port int32) {
@@ -216,7 +219,8 @@ func haproxyServicePorts(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]c
 	// Keep the order and names of cluster ports that are still listening.
 	// The first port is also used for Kubernetes' SERVICE_PORT env variable.
 	frontends := maps.Clone(config.FrontEndConfigMap)
-	if *proxy.PathBasedRouting {
+	clusterPath := proxy.PathBasedRouting != nil && *proxy.PathBasedRouting
+	if clusterPath {
 		add("frontend", proxy.FrontendPort)
 	} else {
 		for _, app := range proxy.AppServers {
@@ -230,7 +234,7 @@ func haproxyServicePorts(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]c
 	if proxy.Stats.Enabled {
 		add("stats", proxy.Stats.Port)
 	}
-	if config.IsPathBased && !*proxy.PathBasedRouting {
+	if config.IsPathBased && !clusterPath {
 		add("frontend", proxy.FrontendPort)
 	}
 	// Groups sharing a listener have one frontend/listen section. Each one
@@ -242,9 +246,6 @@ func haproxyServicePorts(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]c
 	for _, key := range slices.Sorted(maps.Keys(config.TCPConfigMap)) {
 		listener := config.TCPConfigMap[key][0]
 		add(listener.PortName, int32(listener.Port))
-	}
-	if len(ports) == 0 {
-		return nil, fmt.Errorf("spec.haproxy has no enabled listeners")
 	}
 	bound := map[int32]bool{}
 	for i := range ports {

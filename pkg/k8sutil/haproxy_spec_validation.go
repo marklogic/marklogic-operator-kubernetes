@@ -108,6 +108,12 @@ func validateHAProxySpec(cr *marklogicv1.MarklogicCluster) error {
 		p = append(p, err.Error())
 	}
 	if len(p) == 0 {
+		// Reject unresolved public routes before changing the committed
+		// proxy configuration or its Service underneath a working Ingress.
+		if h.Enabled && h.Ingress.Enabled {
+			_, err := ingressRules(h, effectiveHAProxyListeners(cr))
+			return err
+		}
 		return nil
 	}
 	// Map iteration order is random; sort so the message (and the status that carries it) is stable.

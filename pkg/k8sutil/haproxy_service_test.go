@@ -127,6 +127,84 @@ func TestHAProxyServiceRequiresAnActiveListener(t *testing.T) {
 	}
 }
 
+func TestHAProxyServiceKeepsExternalMetadata(t *testing.T) {
+	h := newReloadHarness(t)
+	h.cc.SetClusterLabels(map[string]string{"team": "managed"})
+	h.cc.SetClusterAnnotations(map[string]string{"example.com/team": "managed"})
+	h.useTLS(t, "cert", "tls.pem")
+	reconcile := func() {
+		t.Helper()
+		// Changing the cluster metadata can also update the Deployment.
+		for range 3 {
+			waiting, err := h.reconcile(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !waiting {
+				return
+			}
+		}
+		t.Fatal("HAProxy did not converge")
+	}
+	reconcile()
+	svc := h.proxyService(t)
+	if svc.Labels["team"] != "managed" || svc.Annotations["example.com/team"] != "managed" {
+		t.Fatal("missing managed metadata")
+	}
+	svc.Labels["external.example/key"] = "keep"
+	svc.Annotations["external.example/dns"] = "keep"
+	svc.Spec.Type = corev1.ServiceTypeNodePort
+	svc.Spec.ClusterIP = "10.0.0.1"
+	svc.Spec.Ports[0].NodePort = 31001
+	if err := h.kube.Update(t.Context(), svc); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if h.proxyService(t).ResourceVersion != svc.ResourceVersion {
+		t.Error("external metadata caused a write")
+	}
+	h.cc.SetClusterLabels(nil)
+	h.cc.SetClusterAnnotations(nil)
+	reconcile()
+	current := h.proxyService(t)
+	if current.Labels["team"] != "" || current.Annotations["example.com/team"] != "" ||
+		current.Labels["external.example/key"] != "keep" || current.Annotations["external.example/dns"] != "keep" {
+		t.Error("expected to remove only keys previously managed by the operator")
+	}
+	if !reflect.DeepEqual(current.Spec, svc.Spec) {
+		t.Error("lost Service allocations during metadata reconciliation")
+	}
+	reconcile()
+	if h.proxyService(t).ResourceVersion != current.ResourceVersion {
+		t.Error("second reconcile wrote a stable Service")
+	}
+}
+
+func TestHAProxyRejectsRemovingAllListenersBeforeReload(t *testing.T) {
+	h := newReloadHarness(t)
+	h.useTLS(t, "cert", "tls.pem")
+	if _, err := h.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	before := h.proxyService(t)
+	active := h.getConfigMap(t, "marklogic-haproxy")
+	candidate := h.getConfigMap(t, haproxyCandidateConfigMap)
+	h.updateCluster(t, func(cr *marklogicv1.MarklogicCluster) {
+		cr.Spec.MarkLogicGroups[0].HAProxy = &marklogicv1.HAProxyGroup{Enabled: false}
+	})
+	if _, err := h.reconcile(t); err == nil || !strings.Contains(err.Error(), "no enabled listeners") {
+		t.Fatalf("invalid listener update was accepted: %v", err)
+	}
+	if status := h.status(t); status == nil || status.Phase != "Failed" || status.ConfigurationHash != "" {
+		t.Fatalf("expected Failed status before generating a candidate, got %+v", status)
+	}
+	if before.ResourceVersion != h.proxyService(t).ResourceVersion ||
+		active.ResourceVersion != h.getConfigMap(t, active.Name).ResourceVersion ||
+		candidate.ResourceVersion != h.getConfigMap(t, candidate.Name).ResourceVersion {
+		t.Fatal("invalid input modified the Service or configuration")
+	}
+}
+
 func TestHAProxyServiceChangesOnlyAfterCommitAndKeepsNodePorts(t *testing.T) {
 	h := newReloadHarness(t)
 	h.useTLS(t, "cert", "tls.pem")

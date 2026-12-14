@@ -19,6 +19,15 @@ func checkNetworkStep(t *testing.T, step result.ReconcileResult) {
 	}
 }
 
+func mustGenerateIngress(t *testing.T, cc *ClusterContext) *networkingv1.Ingress {
+	t.Helper()
+	ing, err := cc.generateIngress(cc.MarklogicCluster.Name, cc.MarklogicCluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ing
+}
+
 func TestClusterNetworkRemovesOmittedRules(t *testing.T) {
 	for _, kind := range []string{"ingressTLS", "ingressRules", "egressRules", "selector"} {
 		t.Run(kind, func(t *testing.T) {
@@ -31,7 +40,7 @@ func TestClusterNetworkRemovesOmittedRules(t *testing.T) {
 			var obj client.Object
 			switch kind {
 			case "ingressTLS":
-				ing := cc.generateIngress(cr.Name, cr)
+				ing := mustGenerateIngress(t, cc)
 				ing.Spec.TLS = []networkingv1.IngressTLS{{SecretName: "old-tls"}}
 				obj = ing
 			default:
@@ -165,7 +174,7 @@ func TestIngressRules(t *testing.T) {
 	cc := h.context()
 	cr := cc.MarklogicCluster
 	*cr.Spec.HAProxy.PathBasedRouting = true
-	ing := cc.generateIngress(cr.Name, cr)
+	ing := mustGenerateIngress(t, cc)
 	if port := ing.Spec.Rules[0].HTTP.Paths[0].Backend.Service.Port.Number; port != 80 {
 		t.Fatalf("path routing used port %d", port)
 	}
@@ -184,7 +193,7 @@ func TestIngressMetadataLegacy(t *testing.T) {
 	h := handlerHarness(t, withHAProxy(true))
 	cc := h.context()
 	cr := cc.MarklogicCluster
-	ing := cc.generateIngress(cr.Name, cr)
+	ing := mustGenerateIngress(t, cc)
 	ing.Annotations = map[string]string{"example.com/unknown": "keep", networkFieldsAnnotation: "invalid"}
 	if err := h.c.Create(cc.Ctx, ing); err != nil {
 		t.Fatal(err)
