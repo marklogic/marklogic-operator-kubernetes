@@ -1,32 +1,55 @@
-// Copyright (c) 2024-2025 Progress Software Corporation and/or its subsidiaries or affiliates. All Rights Reserved.
+// Copyright (c) 2024-2026 Progress Software Corporation and/or its subsidiaries or affiliates. All Rights Reserved.
 
 package k8sutil
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 
-	"github.com/cisco-open/k8s-objectmatcher/patch"
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/result"
 )
 
 func generateNetworkPolicyDef(networkPolicyMeta metav1.ObjectMeta, ownerRef metav1.OwnerReference, cr *marklogicv1.MarklogicCluster) *networkingv1.NetworkPolicy {
-	networkPolicySpec := networkingv1.NetworkPolicySpec{
+	networkPolicySpec := (&networkingv1.NetworkPolicySpec{
 		PolicyTypes: cr.Spec.NetworkPolicy.PolicyTypes,
 		PodSelector: cr.Spec.NetworkPolicy.PodSelector,
 		Ingress:     cr.Spec.NetworkPolicy.Ingress,
 		Egress:      cr.Spec.NetworkPolicy.Egress,
+	}).DeepCopy()
+	// Match API defaulting without mutating the CR or resetting an explicit
+	// policy type when the last allow rule is removed.
+	if len(networkPolicySpec.PolicyTypes) == 0 {
+		networkPolicySpec.PolicyTypes = []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}
+		if len(networkPolicySpec.Egress) > 0 {
+			networkPolicySpec.PolicyTypes = append(networkPolicySpec.PolicyTypes, networkingv1.PolicyTypeEgress)
+		}
+	}
+	defaultPorts := func(ports []networkingv1.NetworkPolicyPort) {
+		for i := range ports {
+			if ports[i].Protocol == nil {
+				ports[i].Protocol = ptr.To(corev1.ProtocolTCP)
+			}
+		}
+	}
+	for _, rule := range networkPolicySpec.Ingress {
+		defaultPorts(rule.Ports)
+	}
+	for _, rule := range networkPolicySpec.Egress {
+		defaultPorts(rule.Ports)
 	}
 	networkPolicyDef := &networkingv1.NetworkPolicy{
 		TypeMeta: metav1.TypeMeta{
 			Kind:       "NetworkPolicy",
-			APIVersion: "v1",
+			APIVersion: networkingv1.SchemeGroupVersion.String(),
 		},
 		ObjectMeta: networkPolicyMeta,
-		Spec:       networkPolicySpec,
+		Spec:       *networkPolicySpec,
 	}
 	networkPolicyDef.SetOwnerReferences(append(networkPolicyDef.GetOwnerReferences(), ownerRef))
 	return networkPolicyDef
@@ -64,6 +87,9 @@ func (cc *ClusterContext) ReconcileNetworkPolicy() result.ReconcileResult {
 	if err != nil {
 		if errors.IsNotFound(err) {
 			logger.Info("MarkLogic NetworkPolicy not found, creating a new one")
+			if _, _, err := syncNetworkMetadata(&networkPolicyDef.ObjectMeta, &networkPolicyDef.ObjectMeta, ""); err != nil {
+				return result.Error(err)
+			}
 			err = client.Create(cc.Ctx, networkPolicyDef)
 			if err != nil {
 				logger.Info("MarkLogic NetworkPolicy creation has failed")
@@ -79,29 +105,19 @@ func (cc *ClusterContext) ReconcileNetworkPolicy() result.ReconcileResult {
 		if err := cc.verifyClusterResource(currentNetworkPolicy); err != nil {
 			return result.Error(err)
 		}
-		patchDiff, err := patch.DefaultPatchMaker.Calculate(currentNetworkPolicy, networkPolicyDef,
-			patch.IgnoreStatusFields(),
-			patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
-			patch.IgnoreField("kind"))
+		changed, _, err := syncNetworkMetadata(&currentNetworkPolicy.ObjectMeta, &networkPolicyDef.ObjectMeta, "")
 		if err != nil {
-			logger.Error(err, "Error calculating patch")
 			return result.Error(err)
 		}
-		if !patchDiff.IsEmpty() {
-			logger.Info("MarkLogic NetworkPolicy spec is different from the input NetworkPolicy spec, updating the NetworkPolicy")
+		if changed || !equality.Semantic.DeepEqual(currentNetworkPolicy.Spec, networkPolicyDef.Spec) {
 			currentNetworkPolicy.Spec = networkPolicyDef.Spec
-			currentNetworkPolicy.Labels = networkPolicyDef.Labels
-			currentNetworkPolicy.Annotations = networkPolicyDef.Annotations
 			err := cc.Client.Update(cc.Ctx, currentNetworkPolicy)
 			if err != nil {
 				logger.Error(err, "Error updating NetworkPolicy")
 				return result.Error(err)
 			}
-		} else {
-			logger.Info("MarkLogic NetworkPolicy spec is the same as the input NetworkPolicy spec")
-
+			logger.Info("MarkLogic NetworkPolicy is updated")
 		}
-		logger.Info("MarkLogic NetworkPolicy is updated")
 	}
 	return result.Continue()
 }
