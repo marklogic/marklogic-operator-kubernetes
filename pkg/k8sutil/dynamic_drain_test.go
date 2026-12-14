@@ -171,6 +171,7 @@ func newDrainHarness(t *testing.T, current, desired int32, pvc bool, objects ...
 	h.ml = newDrainML(hosts...)
 	all = append(all, objects...)
 	h.client = fake.NewClientBuilder().WithScheme(drainTestScheme(t)).
+		WithIndex(&corev1.PersistentVolumeClaim{}, PrecreatedPVCGroupUIDIndex, PrecreatedPVCGroupUIDs).
 		WithStatusSubresource(&marklogicv1.MarklogicGroup{}, &marklogicv1.MarklogicCluster{}).
 		WithObjects(all...).
 		WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {

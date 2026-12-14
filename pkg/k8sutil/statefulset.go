@@ -472,9 +472,8 @@ func (oc *OperatorContext) scaleUpPVCsAlreadyPrepared(cr *marklogicv1.MarklogicG
 
 // holdDynamicStatefulSetReplicas keeps a dynamic group's live replica count. Only the planned
 // scale-in state machine reduces it, one drained and retired host at a time, for both emptyDir
-// and PVC-backed groups. A scale-up is also held while an operation's retirement may have been
-// sent or is committed, so the retired pod is deleted before capacity is restored through the
-// regular join path.
+// and PVC-backed groups. A bound target must remain the highest ordinal until
+// cancellation or retirement completes, even if the desired count increases.
 func holdDynamicStatefulSetReplicas(cr *marklogicv1.MarklogicGroup, currentSts *appsv1.StatefulSet) bool {
 	if cr == nil || currentSts == nil || !cr.Spec.IsDynamic || cr.Spec.Replicas == nil || currentSts.Spec.Replicas == nil {
 		return false
@@ -488,6 +487,12 @@ func holdDynamicStatefulSetReplicas(cr *marklogicv1.MarklogicGroup, currentSts *
 	}
 	if drain == nil || dynamicDrainTerminal(drain.Phase) || drain.Target.StatefulSetUID != string(currentSts.UID) {
 		return false
+	}
+	// This pass runs before the lifecycle observes Pod deletion. Even
+	// during cancellation a bound Pod can start terminating, in which
+	// case cleanup still has to complete the original single reduction.
+	if drain.UnplannedTermination || (drain.Target.PodUID != "" && *cr.Spec.Replicas > *currentSts.Spec.Replicas) {
+		return true
 	}
 	checkpoint := drain.Checkpoint
 	if checkpoint == nil {

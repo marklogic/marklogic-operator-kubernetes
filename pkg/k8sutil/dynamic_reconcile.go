@@ -2794,12 +2794,19 @@ func (oc *OperatorContext) ensureDynamicPodFinalizers(pods []corev1.Pod) error {
 }
 
 func (oc *OperatorContext) releaseUnexpectedDeletionFinalizers(pods []corev1.Pod, desiredReplicas int32) error {
+	drain := dynamicDrainRecord(oc.MarklogicGroup)
 	for i := range pods {
 		pod := &pods[i]
 		if pod.DeletionTimestamp == nil {
 			continue
 		}
 		if int32(podOrdinal(pod.Name)) >= desiredReplicas {
+			continue
+		}
+		// Raising the desired count can bring the drain target back in
+		// scope. Only the active operation may verify its UID and release
+		// its finalizer, including during cancellation or external deletion.
+		if drain != nil && !dynamicDrainTerminal(drain.Phase) && drain.Target.PodName == pod.Name {
 			continue
 		}
 		if err := oc.releaseDynamicPodFinalizer(pod); err != nil {
