@@ -219,7 +219,7 @@ func haproxyServicePorts(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]c
 	// Keep the order and names of cluster ports that are still listening.
 	// The first port is also used for Kubernetes' SERVICE_PORT env variable.
 	frontends := maps.Clone(config.FrontEndConfigMap)
-	clusterPath := proxy.PathBasedRouting != nil && *proxy.PathBasedRouting
+	clusterPath := config.IsPathBased && proxy.PathBasedRouting != nil && *proxy.PathBasedRouting
 	if clusterPath {
 		add("frontend", proxy.FrontendPort)
 	} else {

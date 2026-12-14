@@ -198,7 +198,8 @@ func TestGeneratedHAProxyServersKeepTheirAddressesAcrossReload(t *testing.T) {
 
 func TestGeneratedConfigurationPassesRealHAProxyValidation(t *testing.T) {
 	binary := testhaproxy.Binary(t)
-	t.Run("nested path traffic", func(t *testing.T) { testNestedPathTraffic(t, binary) })
+	t.Run("nested path traffic", func(t *testing.T) { testNestedPathTraffic(t, binary, false) })
+	t.Run("root path traffic", func(t *testing.T) { testNestedPathTraffic(t, binary, true) })
 	waiting := newReloadHarness(t).cc.MarklogicCluster.DeepCopy()
 	waiting.Spec.MarkLogicGroups[0].Replicas = new(int32)
 	waiting.Spec.HAProxy.TcpPorts = &marklogicv1.Tcpports{Enabled: true, Ports: []marklogicv1.TcpPort{{Port: 7997}}}

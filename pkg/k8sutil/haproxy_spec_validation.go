@@ -110,8 +110,13 @@ func validateHAProxySpec(cr *marklogicv1.MarklogicCluster) error {
 	if len(p) == 0 {
 		// Reject unresolved public routes before changing the committed
 		// proxy configuration or its Service underneath a working Ingress.
-		if h.Enabled && h.Ingress.Enabled {
-			_, err := ingressRules(h, effectiveHAProxyListeners(cr))
+		if h.Enabled {
+			config := effectiveHAProxyListeners(cr)
+			if h.Ingress.Enabled {
+				_, err := ingressRules(h, config)
+				return err
+			}
+			_, err := pathListenerTargets(config)
 			return err
 		}
 		return nil

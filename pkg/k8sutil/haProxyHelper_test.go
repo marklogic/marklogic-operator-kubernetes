@@ -19,7 +19,7 @@ import (
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 )
 
-func TestGenerateFrontendConfigExcludesQueryConsoleFromHeaderRewrite(t *testing.T) {
+func TestSelectedBackendExcludesQueryConsoleFromHeaderRewrite(t *testing.T) {
 	cr := &marklogicv1.MarklogicCluster{
 		Spec: marklogicv1.MarklogicClusterSpec{
 			HAProxy: &marklogicv1.HAProxy{FrontendPort: 8443},
@@ -29,8 +29,11 @@ func TestGenerateFrontendConfigExcludesQueryConsoleFromHeaderRewrite(t *testing.
 	config := &HAProxyConfig{
 		IsPathBased: true,
 		BackendConfigMap: map[string][]BackendConfig{
-			"8000-console-path": {
-				{Port: 8000, TargetPort: 8000, Path: "/console", IsPathBased: true},
+			"console": {
+				{BackendName: "console", Port: 8000, TargetPort: 8000, Path: "/", IsPathBased: true},
+			},
+			"manage": {
+				{BackendName: "manage", Port: 8002, TargetPort: 8002, Path: "/manage", IsPathBased: true},
 			},
 		},
 		FrontEndConfigMap: map[string]FrontEndConfig{},
@@ -39,14 +42,21 @@ func TestGenerateFrontendConfigExcludesQueryConsoleFromHeaderRewrite(t *testing.
 	generated := generateFrontendConfig(cr, config)
 	expectedLines := []string{
 		"bind :8443",
-		"acl is_console path /console",
-		"acl is_console path_beg /console/",
-		"http-request set-header Host marklogic:8443 unless is_console",
-		"http-request set-header Referer http://marklogic:8443 unless is_console",
+		"use_backend manage if { path /manage } || { path_beg /manage/ }",
+		"use_backend console if { path_beg / }",
 	}
 	for _, expected := range expectedLines {
 		if !strings.Contains(generated, expected) {
 			t.Errorf("expected generated frontend to contain %q, got:\n%s", expected, generated)
+		}
+	}
+	console, manage, found := strings.Cut(generateBackendConfig(cr, config), "backend manage")
+	if !found || strings.Contains(console, "replace-path") || strings.Contains(generated, "set-header Host ") {
+		t.Fatal("the console must keep its original path and Host")
+	}
+	for _, header := range []string{"Host marklogic:8443", "Referer http://marklogic:8443"} {
+		if strings.Contains(console, "set-header "+header) || !strings.Contains(manage, "set-header "+header) {
+			t.Fatalf("incorrect per-backend header rewrite for %s", header)
 		}
 	}
 }
@@ -125,8 +135,13 @@ func TestNestedRoutesKeepDistinctBackendsAndPreferSpecificPaths(t *testing.T) {
 
 // Drive the generated frontend and backends through a real HAProxy process.
 // Replace only the listener and Kubernetes endpoints with local test addresses.
-func testNestedPathTraffic(t *testing.T, binary string) {
+func testNestedPathTraffic(t *testing.T, binary string, root bool) {
 	cr := nestedPathCluster(t)
+	cr.Spec.HAProxy.AppServers[0].Path = "/team/"
+	cr.Spec.HAProxy.AppServers = append(cr.Spec.HAProxy.AppServers, marklogicv1.AppServers{Port: 8002, Path: "/team/manage/"})
+	if root {
+		cr.Spec.HAProxy.AppServers = append(cr.Spec.HAProxy.AppServers, marklogicv1.AppServers{Port: 8084, TargetPort: 8000, Path: "/"})
+	}
 	// Only the group enables path routing. Exercise the listener selected
 	// for each public Ingress path instead of assuming a cluster default.
 	cr.Spec.HAProxy.PathBasedRouting = boolPtr(false)
@@ -136,6 +151,8 @@ func testNestedPathTraffic(t *testing.T, binary string) {
 		group.HAProxy = &marklogicv1.HAProxyGroup{Enabled: true, PathBasedRouting: boolPtr(true)}
 	}
 	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Seen-Host", r.Host)
+		w.Header().Set("Seen-Referer", r.Referer())
 		fmt.Fprintf(w, "%s %s", r.Header.Get("X-ML-QC-Path"), r.URL.RequestURI())
 	}))
 	defer echo.Close()
@@ -183,21 +200,44 @@ func testNestedPathTraffic(t *testing.T, binary string) {
 	}}
 	defer transport.CloseIdleConnections()
 	client := http.Client{Transport: transport, Timeout: 5 * time.Second}
-	for _, rule := range rules {
-		path := rule.HTTP.Paths[0].Path
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://proxy"+path+"/v1/eval?q=1", nil)
+	check := func(path, expected string, status int, console bool) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://proxy"+path, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		req.Header.Set("X-ML-QC-Path", "/untrusted")
+		req.Header.Set("Referer", "https://proxy/origin")
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if err != nil || resp.StatusCode != 200 || string(body) != path+" /v1/eval?q=1" {
+		if err != nil || resp.StatusCode != status || status == 200 && string(body) != expected {
 			t.Fatalf("path %s got %d %q, err=%v", path, resp.StatusCode, body, err)
 		}
+		if status == 200 {
+			host, ref := "marklogic:8080", "http://marklogic:8080"
+			if console {
+				host, ref = "proxy", "https://proxy/origin"
+			}
+			if resp.Header.Get("Seen-Host") != host || resp.Header.Get("Seen-Referer") != ref {
+				t.Fatalf("path %s got incorrect Host or Referer: %v", path, resp.Header)
+			}
+		}
+	}
+	for _, prefix := range []string{"/team", "/team/a", "/teama", "/team/~user"} {
+		check(prefix, prefix+" /", 200, true)
+		check(prefix+"/", prefix+" /", 200, true)
+		check(prefix+"/v1/eval?q=1", prefix+" /v1/eval?q=1", 200, true)
+	}
+	check("/team/manage/child?q=1", " /child?q=1", 200, false)
+	if root {
+		check("/", "/ /", 200, true)
+		check("/child?q=1", "/ /child?q=1", 200, true)
+		check("/teamx", "/ /teamx", 200, true)
+	} else {
+		check("/teamx", "", 503, false)
 	}
 }

@@ -135,6 +135,141 @@ func TestIngressRejectsAmbiguousPathTargets(t *testing.T) {
 	}
 }
 
+func TestIngressHonorsEffectivePathPrefixes(t *testing.T) {
+	for _, tc := range []struct{ public, group string }{
+		{"/team", "/team/"}, {"/team/", "/team"}, {"/", "/"},
+	} {
+		t.Run(tc.public+" to "+tc.group, func(t *testing.T) {
+			cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
+			proxy := cr.Spec.HAProxy
+			proxy.FrontendPort = 8080
+			proxy.AppServers = []marklogicv1.AppServers{{Port: 18000, TargetPort: 8000, Path: tc.public}}
+			cr.Spec.MarkLogicGroups[0].HAProxy = &marklogicv1.HAProxyGroup{
+				Enabled: true, PathBasedRouting: boolPtr(true), AppServers: []marklogicv1.AppServers{{Port: 8000, Path: tc.group}},
+			}
+			cfg := effectiveHAProxyListeners(cr)
+			rules, err := ingressRules(proxy, cfg)
+			if err != nil || len(rules) != 1 || rules[0].HTTP.Paths[0].Backend.Service.Port.Number != 8080 {
+				t.Fatalf("expected the shared path listener: rules=%v err=%v", rules, err)
+			}
+			front := generateFrontendConfig(cr, cfg)
+			if strings.Contains(front, "// }") || !strings.Contains(front, "{ path_beg "+strings.TrimSuffix(tc.public, "/")+"/ }") {
+				t.Fatalf("incorrect prefix match: %s", front)
+			}
+			if proxy.AppServers[0].Path != tc.public || cr.Spec.MarkLogicGroups[0].HAProxy.AppServers[0].Path != tc.group {
+				t.Fatal("building routes changed the input")
+			}
+		})
+	}
+}
+
+func TestIngressRejectsConflictingPrefixes(t *testing.T) {
+	for _, name := range []string{"direct", "direct trailing slash", "path", "additional host", "group has no path"} {
+		t.Run(name, func(t *testing.T) {
+			cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
+			proxy := cr.Spec.HAProxy
+			proxy.PathBasedRouting = boolPtr(false)
+			proxy.AppServers = []marklogicv1.AppServers{{Port: 18000, TargetPort: 8000, Path: "/team"}}
+			other := marklogicv1.AppServers{Port: 18030, TargetPort: 8030, Path: "/team/"}
+			switch name {
+			case "additional host":
+				pathType := networkingv1.PathTypePrefix
+				proxy.Ingress.AdditionalHosts = []networkingv1.IngressRule{{
+					Host: proxy.Ingress.Host, IngressRuleValue: networkingv1.IngressRuleValue{HTTP: &networkingv1.HTTPIngressRuleValue{
+						Paths: []networkingv1.HTTPIngressPath{{Path: other.Path, PathType: &pathType, Backend: networkingv1.IngressBackend{
+							Service: &networkingv1.IngressServiceBackend{Name: "different", Port: networkingv1.ServiceBackendPort{Number: 18030}},
+						}}},
+					}},
+				}}
+			case "group has no path":
+				group := cr.Spec.MarkLogicGroups[0].DeepCopy()
+				group.Name = "other"
+				group.HAProxy = &marklogicv1.HAProxyGroup{Enabled: true, PathBasedRouting: boolPtr(true), AppServers: []marklogicv1.AppServers{{Port: 8030}}}
+				cr.Spec.MarkLogicGroups = append(cr.Spec.MarkLogicGroups, group)
+			default:
+				if name == "direct" {
+					other.Path = "/team"
+				}
+				proxy.PathBasedRouting = boolPtr(name == "path")
+				proxy.AppServers = append(proxy.AppServers, other)
+			}
+			if err := validateHAProxySpec(cr); err == nil || !strings.Contains(strings.ToLower(err.Error()), "path") {
+				t.Fatalf("expected an actionable path error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestAllDirectGroupsDoNotBindAnUnusedPathPort(t *testing.T) {
+	cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
+	proxy := cr.Spec.HAProxy
+	proxy.FrontendPort = 18000
+	proxy.PathBasedRouting = boolPtr(true)
+	proxy.AppServers = []marklogicv1.AppServers{{Name: "app", Port: 18000, TargetPort: 8000, Path: "/team"}}
+	cr.Spec.MarkLogicGroups[0].HAProxy = &marklogicv1.HAProxyGroup{Enabled: true, PathBasedRouting: boolPtr(false)}
+	cfg := effectiveHAProxyListeners(cr)
+	ports, err := haproxyServicePorts(proxy, cfg)
+	if err != nil || cfg.IsPathBased || len(ports) != 1 || ports[0].Name != "app" || ports[0].Port != 18000 {
+		t.Fatalf("spurious bind or missing direct port: ports=%v err=%v", ports, err)
+	}
+	front := generateFrontendConfig(cr, cfg)
+	if strings.Count(front, "bind :18000 ") != 1 || strings.Contains(front, "marklogic-pathbased-frontend") {
+		t.Fatalf("unused path listener: %s", front)
+	}
+}
+
+func TestEquivalentPrefixesKeepEachGroupExactlyOnce(t *testing.T) {
+	cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
+	proxy := cr.Spec.HAProxy
+	proxy.PathBasedRouting = boolPtr(true)
+	proxy.FrontendPort = 8080
+	proxy.AppServers = []marklogicv1.AppServers{{Port: 8000, Path: "/team"}, {Port: 8000, Path: "/team/"}}
+	other := cr.Spec.MarkLogicGroups[0].DeepCopy()
+	other.Name = "other"
+	cr.Spec.MarkLogicGroups = append(cr.Spec.MarkLogicGroups, other)
+	cfg := effectiveHAProxyListeners(cr)
+	rules, err := ingressRules(proxy, cfg)
+	if err != nil || len(rules) != 1 || len(cfg.BackendConfigMap) != 1 {
+		t.Fatalf("expected one equivalent route: rules=%v err=%v", rules, err)
+	}
+	for _, endpoints := range cfg.BackendConfigMap {
+		if len(endpoints) != 2 || endpoints[0].GroupName == endpoints[1].GroupName {
+			t.Fatalf("duplicate or dropped backend group: %+v", endpoints)
+		}
+	}
+}
+
+func TestIngressAdditionalHostsRespectHostPathTypeAndNamedPort(t *testing.T) {
+	cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
+	proxy := cr.Spec.HAProxy
+	proxy.AppServers = []marklogicv1.AppServers{{Name: "app", Port: 18000, TargetPort: 8000, Path: "/team"}}
+	proxy.PathBasedRouting = boolPtr(false)
+	proxy.Ingress.Host = "public.example.test"
+	additional := func(host string, kind networkingv1.PathType, port string) networkingv1.IngressRule {
+		var rule networkingv1.IngressRule
+		rule.Host = host
+		rule.HTTP = &networkingv1.HTTPIngressRuleValue{Paths: []networkingv1.HTTPIngressPath{{
+			Path: "/team/", PathType: &kind, Backend: networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{
+				Name: "marklogic-haproxy", Port: networkingv1.ServiceBackendPort{Name: port},
+			}},
+		}}}
+		return rule
+	}
+	proxy.Ingress.AdditionalHosts = []networkingv1.IngressRule{
+		additional(proxy.Ingress.Host, networkingv1.PathTypePrefix, "app"),
+		additional(proxy.Ingress.Host, networkingv1.PathTypeExact, "other"),
+		additional("other.example.test", networkingv1.PathTypePrefix, "other"),
+	}
+	rules, err := ingressRules(proxy, effectiveHAProxyListeners(cr))
+	if err != nil || len(rules) != 4 || !reflect.DeepEqual(rules[1:], proxy.Ingress.AdditionalHosts) {
+		t.Fatalf("unambiguous additional hosts changed: rules=%v err=%v", rules, err)
+	}
+	proxy.Ingress.AdditionalHosts[0].HTTP.Paths[0].Backend.Service.Port.Name = "other"
+	if err := validateHAProxySpec(cr); err == nil {
+		t.Fatal("same host and prefix cannot select another service port")
+	}
+}
+
 func TestIngressRejectsMissingEffectiveRoute(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

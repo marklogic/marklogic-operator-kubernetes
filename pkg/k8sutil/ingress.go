@@ -4,6 +4,8 @@ package k8sutil
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -15,26 +17,35 @@ import (
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/result"
 )
 
-// The cluster app list controls which paths are public. Groups can replace
-// their listeners without making any additional apps public through Ingress.
-func ingressRules(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]networkingv1.IngressRule, error) {
+func pathListenerTargets(config *HAProxyConfig) (map[string]int, error) {
 	pathTargets := make(map[string]int)
-	for _, backends := range config.BackendConfigMap {
-		route := backends[0]
+	for _, key := range slices.Sorted(maps.Keys(config.BackendConfigMap)) {
+		route := config.BackendConfigMap[key][0]
 		if !route.IsPathBased {
 			continue
 		}
-		if target, exists := pathTargets[route.Path]; exists && target != route.TargetPort {
-			// Multiple use_backend rules for the same path cannot select
-			// different targets. Do not publish an ambiguous route.
-			pathTargets[route.Path] = -1
-		} else {
-			pathTargets[route.Path] = route.TargetPort
+		if route.Path == "" {
+			return nil, fmt.Errorf("spec.haproxy path-based listener for group %q on port %d requires an appServer path", route.GroupName, route.Port)
 		}
+		if target, exists := pathTargets[route.Path]; exists && target != route.TargetPort {
+			return nil, fmt.Errorf("spec.haproxy path %q has conflicting targets %d and %d", route.Path, target, route.TargetPort)
+		}
+		pathTargets[route.Path] = route.TargetPort
+	}
+	return pathTargets, nil
+}
+
+// Cluster apps determine which Ingress rules are generated. On a shared
+// listener a Prefix can also match more specific group paths.
+func ingressRules(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]networkingv1.IngressRule, error) {
+	pathTargets, err := pathListenerTargets(config)
+	if err != nil {
+		return nil, err
 	}
 	preferPath := proxy.PathBasedRouting != nil && *proxy.PathBasedRouting
 	pathType := networkingv1.PathTypePrefix
 	var ingressRules []networkingv1.IngressRule
+	published := make(map[string]int32)
 	for i, appServer := range proxy.AppServers {
 		if appServer.Path == "" {
 			return nil, fmt.Errorf("spec.haproxy.appServers[%d].path is required for Prefix ingress routing", i)
@@ -44,7 +55,8 @@ func ingressRules(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]networki
 			target = appServer.Port
 		}
 		_, direct := config.FrontEndConfigMap[listenerKey(appServer.Port, appServer.TargetPort)]
-		path := config.IsPathBased && pathTargets[appServer.Path] == int(target)
+		prefix := routePrefix(appServer.Path)
+		path := config.IsPathBased && pathTargets[prefix] == int(target)
 		port := appServer.Port
 		switch {
 		case path && (preferPath || !direct):
@@ -52,12 +64,19 @@ func ingressRules(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]networki
 		case !direct:
 			return nil, fmt.Errorf("spec.haproxy.appServers[%d] has no matching HTTP listener for Ingress path %q, port %d and targetPort %d", i, appServer.Path, appServer.Port, target)
 		}
+		if previous, exists := published[prefix]; exists {
+			if previous != port {
+				return nil, fmt.Errorf("spec.haproxy.appServers[%d] repeats Ingress path %q on conflicting ports %d and %d", i, prefix, previous, port)
+			}
+			continue
+		}
+		published[prefix] = port
 		ingressRules = append(ingressRules, networkingv1.IngressRule{
 			Host: proxy.Ingress.Host,
 			IngressRuleValue: networkingv1.IngressRuleValue{
 				HTTP: &networkingv1.HTTPIngressRuleValue{
 					Paths: []networkingv1.HTTPIngressPath{
-						{Path: appServer.Path,
+						{Path: prefix,
 							PathType: &pathType,
 							Backend: networkingv1.IngressBackend{
 								Service: &networkingv1.IngressServiceBackend{
@@ -73,11 +92,46 @@ func ingressRules(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]networki
 			},
 		})
 	}
-	ingressRules = append(ingressRules, proxy.Ingress.AdditionalHosts...)
+	for i, rule := range proxy.Ingress.AdditionalHosts {
+		if rule.Host == proxy.Ingress.Host && rule.HTTP != nil {
+			for _, path := range rule.HTTP.Paths {
+				if path.PathType == nil || *path.PathType != pathType {
+					continue
+				}
+				port, found := published[routePrefix(path.Path)]
+				if !found {
+					continue
+				}
+				if !matchesGeneratedBackend(path.Backend.Service, port, proxy, config) {
+					return nil, fmt.Errorf("spec.haproxy.ingress.additionalHosts[%d] conflicts with generated Ingress path %q", i, path.Path)
+				}
+			}
+		}
+		ingressRules = append(ingressRules, rule)
+	}
 	if len(ingressRules) == 0 {
 		return nil, fmt.Errorf("spec.haproxy.ingress requires an appServer or additionalHosts rule")
 	}
 	return ingressRules, nil
+}
+
+func matchesGeneratedBackend(svc *networkingv1.IngressServiceBackend, port int32, proxy *marklogicv1.HAProxy, config *HAProxyConfig) bool {
+	if svc == nil || svc.Name != "marklogic-haproxy" {
+		return false
+	}
+	if svc.Port.Name == "" {
+		return svc.Port.Number == port
+	}
+	ports, err := haproxyServicePorts(proxy, config)
+	if err != nil {
+		return false
+	}
+	for _, p := range ports {
+		if p.Name == svc.Port.Name {
+			return p.Port == port
+		}
+	}
+	return false
 }
 
 func generateIngressDef(ingressMeta metav1.ObjectMeta, ownerRef metav1.OwnerReference, cr *marklogicv1.MarklogicCluster) (*networkingv1.Ingress, error) {

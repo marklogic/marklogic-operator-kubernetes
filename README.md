@@ -264,9 +264,12 @@ pod's entry in the `marklogic-haproxy-reload-status` ConfigMap. Reports include 
 identity and fresh, verified process observations; a missing or stale report is not
 proof that connections have finished.
 
-**Path-based routing.** More specific paths take precedence over their parent
-paths. When several paths share a console, admin or management port, the
-selected backend sets its corresponding path header. TCP listeners that span
+**Path-based routing.** Prefixes match whole path segments. `/team` and
+`/team/` both match `/team/child` and exclude `/teamx`. The root prefix
+`/` keeps the original request path. More specific paths take precedence
+over their parent paths. When several paths share a console, admin or
+management port, the selected backend sets its corresponding path header.
+TCP listeners that span
 multiple groups resolve each Pod through its own group Service.
 
 **Ingress and group overrides.** Each cluster-level app path must have a
@@ -274,8 +277,12 @@ matching HTTP listener after group overrides. A nonempty group `appServers`
 list replaces the inherited list. A path listener must match the path and
 target port. A direct listener must match the public port and target port.
 If both match, the cluster routing mode selects the listener. A group-only
-app does not automatically get an Ingress rule. When no matching listener
-exists, correct the group overrides or remove the stale public rule.
+app does not automatically get an Ingress rule. On a shared frontend, a
+public `/team` prefix can still reach a group route such as `/team/b`.
+Keep internal routes outside public prefixes and check access controls
+before enabling the Ingress. Each path listener needs a nonempty path.
+A generated prefix must resolve to one backend for its host. When no matching
+listener exists, correct the group overrides or remove the stale public rule.
 Enabling HAProxy with no active listeners also fails validation. The last
 working configuration can still serve traffic after a rejected update.
 Check the Service, Ingress and committed configuration before assuming a
