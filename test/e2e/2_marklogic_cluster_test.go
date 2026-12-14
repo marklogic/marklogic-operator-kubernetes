@@ -283,19 +283,9 @@ func TestMarklogicCluster(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Failed to install grafana helm chart: %v", err)
 		}
-		// Wait for Grafana pod to be ready
-		time.Sleep(5 * time.Second) // Give some time for Grafana to start
-		podList := &corev1.PodList{}
-		if err := client.Resources("grafana").List(ctx, podList); err != nil {
-			t.Fatal(err)
-		}
-		if len(podList.Items) == 0 {
-			t.Fatal("No Grafana pods found")
-		}
-		grafanaPodName := podList.Items[0].Name
-		err = utils.WaitForPod(ctx, t, client, "grafana", grafanaPodName, 120*time.Second, true)
+		grafanaPodName, err := utils.WaitForGrafanaPod(ctx, client.Resources().GetControllerRuntimeClient())
 		if err != nil {
-			t.Fatalf("Failed to wait for grafana pod creation: %v", err)
+			t.Fatalf("Waiting for Grafana to become ready: %v", err)
 		}
 
 		// Get Grafana admin password
@@ -334,7 +324,7 @@ func TestMarklogicCluster(t *testing.T) {
 		if !(strings.Contains(output, "Datasource added") && strings.Contains(output, "Loki")) {
 			t.Fatal("Failed to create datasource for Grafana")
 		} else {
-			t.Logf("Datasource created successfully: %s", output)
+			t.Log("Datasource created successfully")
 		}
 		var dataSourceResponse DataSourceResponse
 		if err := json.Unmarshal([]byte(output), &dataSourceResponse); err != nil {
@@ -391,15 +381,10 @@ func TestMarklogicCluster(t *testing.T) {
 	// Assessment to check for logging in MarkLogic Operator
 	feature.Assess("Grafana Dashboard created", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
-		podList := &corev1.PodList{}
-		if err := client.Resources("grafana").List(ctx, podList); err != nil {
-			t.Fatal(err)
+		grafanaPodName, err := utils.WaitForGrafanaPod(ctx, client.Resources().GetControllerRuntimeClient())
+		if err != nil {
+			t.Fatalf("Waiting for Grafana to become ready: %v", err)
 		}
-		time.Sleep(5 * time.Second) // Wait for Grafana to be fully ready
-		if len(podList.Items) == 0 {
-			t.Fatal("No Grafana pods found")
-		}
-		grafanaPodName := podList.Items[0].Name
 		grafanaAdminUser, grafanaAdminPassword, err := utils.GetSecretData(ctx, client, "grafana", "grafana", "admin-user", "admin-password")
 		if err != nil {
 			t.Fatalf("Failed to get Grafana admin user and password: %v", err)
@@ -452,28 +437,23 @@ func TestMarklogicCluster(t *testing.T) {
 		}
 		queryUrl := fmt.Sprintf("%s/api/ds/query?ds_type=loki", grafanaURL)
 		curlCommand = fmt.Sprintf(`curl -X POST %s -u %s:%s -H "Content-Type: application/json" -d '%s'`, queryUrl, grafanaAdminUser, grafanaAdminPassword, payloadBytes)
-		maxRetries := 5
-		for attempt := 1; attempt <= maxRetries; attempt++ {
-			t.Logf("Attempt %d to query datasource", attempt)
-			output, err = utils.ExecCmdInPod(grafanaPodName, "grafana", "grafana", curlCommand)
-			if err != nil {
-				t.Logf("Attempt  %d/%d Failed to execute kubectl command in grafana pod: %v", attempt, 5, err)
-				if attempt == maxRetries {
-					t.Fatalf("failed to execute kubectl command after %d attempts: %v", maxRetries, err)
-				}
-				// Exponential backoff: 1s, 2s, 4s, 8s, 16s
-				time.Sleep(time.Duration(1<<(attempt-1)) * time.Second)
-			}
-			t.Logf("Query datasource response: %s", output)
-			// Verify MarkLogic logs in Grafana using Loki and Fluent Bit
-			if strings.Contains(output, "Starting MarkLogic Server") {
-				t.Logf("Successfully found MarkLogic logs on attempt %d", attempt)
-			} else if attempt == maxRetries {
-				t.Fatalf("Failed to find MarkLogic logs in Grafana after %d attempts", maxRetries)
+		const maxAttempts = 5
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			result, queryErr := utils.ExecCmdInPod(grafanaPodName, "grafana", "grafana", curlCommand)
+			if queryErr != nil {
+				queryErr = errors.New("Grafana query command failed")
 			} else {
-				t.Logf("MarkLogic logs not found, retrying...")
-				time.Sleep(time.Duration(1<<(attempt-1)) * time.Second) // Exponential backoff
+				queryErr = utils.CheckGrafanaStartupLogs(result)
 			}
+			if queryErr == nil {
+				t.Logf("Found a MarkLogic startup log in Loki on attempt %d", attempt)
+				break
+			}
+			if attempt == maxAttempts {
+				t.Fatalf("No confirmed startup log after %d attempts: %v", attempt, queryErr)
+			}
+			t.Logf("Attempt %d: %v, retrying", attempt, queryErr)
+			time.Sleep(time.Second << (attempt - 1))
 		}
 
 		curlCommand = fmt.Sprintf(`curl -u %s:%s %s/api/dashboards/uid/%s`, grafanaAdminUser, grafanaAdminPassword, grafanaURL, dashboardUID)
