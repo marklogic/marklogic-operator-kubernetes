@@ -430,12 +430,16 @@ For static groups, the existing `status.conditions`, `status.stage`, and `status
 | Field | Type | Description |
 |---|---|---|
 | `podName` | string | Kubernetes Pod name |
+| `podUID` | string | Pod instance observed by the controller |
+| `memberPodUID` | string | Instance that owns the membership. The controller uses `unknown-previous-instance` for missing legacy ownership and `unconfirmed-replacement` until a replacement has a new host ID. |
 | `hostname` | string | FQDN registered in MarkLogic |
 | `hostId` | string | MarkLogic host ID used for removal |
-| `state` | enum | Wire values are lowercase. Core values: `pending`, `joining`, `joined`, `retained`, `removing`, `removed`, `failed`. Restart-recovery values: `rejoin-pending`, `rejoining`, `rejoined`. |
+| `state` | enum | Wire values are lowercase. Core values: `pending`, `joining`, `joined`, `retained`, `removing`, `removed`, `failed`. Restart recovery uses `rejoin-pending`, `rejoining`, `rejoining-replacement` and `rejoined`. The replacement checkpoint records an attempted join. The old host ID remains excluded from readiness and routing. |
 | `message` | string | Human-readable detail |
 | `attempts` | integer | Retry-attempt counter tracked per host |
 | `lastUpdated` | timestamp | Time of last state change |
+
+When the connection or TLS handshake fails before the init POST can be sent, the controller retains the prior membership owner. A partial write or lost response requires a membership check for the same Pod UID before recovery can recreate an EmptyDir Pod.
 
 ### Phase Values
 
