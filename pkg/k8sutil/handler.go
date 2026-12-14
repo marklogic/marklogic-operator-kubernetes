@@ -129,7 +129,9 @@ func (cc *ClusterContext) reconcileClusterCore(outcome *reconcileOutcome) {
 	if cc.MarklogicCluster.Spec.HAProxy != nil && cc.MarklogicCluster.Spec.HAProxy.Enabled {
 		if step := cc.ReconcileHAProxy(); step.Completed() {
 			outcome.addStep(step)
-			return
+			if _, committed := step.(committedDrainPoll); !committed {
+				return
+			}
 		}
 		if cc.MarklogicCluster.Spec.HAProxy.Ingress.Enabled {
 			outcome.addStep(cc.ReconcileIngress())

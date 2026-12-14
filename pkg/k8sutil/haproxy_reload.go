@@ -528,6 +528,11 @@ func hasHAProxyReloader(deployment *appsv1.Deployment) bool {
 	return false
 }
 
+// A drain still needs to be observed after the listener and Service have
+// committed. Unlike rollout and transaction waits, this poll allows Ingress
+// to follow the committed Service ports.
+type committedDrainPoll struct{ result.ReconcileResult }
+
 func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 	cr := cc.MarklogicCluster
 	hash := ""
@@ -665,7 +670,7 @@ func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 		}
 	}
 	if committedDrain {
-		return result.RequeueSoon(5)
+		return committedDrainPoll{result.RequeueSoon(5)}
 	}
 	return result.Continue()
 }
