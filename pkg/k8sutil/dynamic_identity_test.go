@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/mlmanage"
@@ -344,5 +346,185 @@ func TestDynamicHistoryBoundDoesNotFreezeOtherOrdinals(t *testing.T) {
 	if calls != 1 || s.ReadyReplicas != 1 || s.Reason != dynamicReasonIdentityHistoryFull ||
 		routableDynamicMember(first) || !routableDynamicMember(second) || len(h.ml.removed) != 0 {
 		t.Fatalf("unrelated ordinal did not converge independently: init=%d status=%+v", calls, s)
+	}
+}
+
+func TestDynamicIdentityReturningBeforeReadiness(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		notReady []string
+		ready    string
+		stale    bool
+	}{
+		{"old", []string{"2000", "1000"}, "1000", true},
+		{"old repeated", []string{"2000", "1000", "1000"}, "1000", true},
+		{"old after gap", []string{"2000", "1000", ""}, "1000", true},
+		{"old returns twice", []string{"2000", "1000", "2000", "1000"}, "1000", true},
+		{"own after old", []string{"2000", "1000"}, "2000", false},
+		{"own before ready", []string{"2000", "1000", "2000"}, "2000", false},
+		{"own after gap", []string{"2000", "1000", ""}, "2000", false},
+		{"own only", []string{"2000"}, "2000", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDrainHarness(t, 1, 1, false)
+			routed := dynamicMembershipRouteForTest(t, h)
+			old := legacyJoinedHostForTest(t)
+			setDynamicHostRecords(t, h, old)
+			recreateDynamicPodForTest(t, h, "replacement", true, true)
+			calls := 0
+			h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) { return "token", nil }
+			h.ml.joinFn = func(_, _ string) error { calls++; return errors.New("dynamic host init POST /admin/v1/init: EOF") }
+			pass := func(id string, want int32) {
+				t.Helper()
+				h.ml.members = nil
+				if id != "" {
+					h.ml.members = []mlmanage.GroupHost{{Name: old.Hostname, HostID: id, Online: true}}
+				}
+				if err := runRecoveryLifecycleForTest(h); err != nil {
+					t.Fatal(err)
+				}
+				s := h.group().Status.Dynamic
+				row := s.Hosts[0]
+				if row.HostID == old.HostID && row.MemberPodUID == "replacement" {
+					t.Errorf("old host ID assigned to new UID during %q: %+v", id, row)
+				}
+				if s.ReadyReplicas != want || routed() != (want == 1) || calls != 1 || dynamicPodMarkedDeleted(t, h, "replacement") {
+					t.Fatalf("listed=%q expected ready=%d, ready=%d route=%t init=%d removed=%v row=%+v", id, want, s.ReadyReplicas, routed(), calls, h.ml.removed, row)
+				}
+			}
+			pass("", 0)
+			pod := makeDynamicPodReadyForTest(t, h)
+			pod.Status.Conditions = nil
+			if err := h.client.Status().Update(t.Context(), pod); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range tc.notReady {
+				pass(id, 0)
+			}
+			if len(h.ml.removed) != 0 {
+				t.Fatal("removed membership before local readiness")
+			}
+			makeDynamicPodReadyForTest(t, h)
+			if tc.stale {
+				pass(tc.ready, 0)
+				if !reflect.DeepEqual(h.ml.removed, []string{"1000"}) {
+					t.Fatalf("removed=%v", h.ml.removed)
+				}
+			} else if len(h.ml.removed) != 0 {
+				t.Fatal("unexpected member removal")
+			}
+			pass("2000", 1)
+			pass("2000", 1)
+			row := h.group().Status.Dynamic.Hosts[0]
+			if row.HostID != "2000" || row.MemberPodUID != "replacement" || row.IdentityHistory != nil || row.RemovalAttempts != 0 {
+				t.Fatalf("did not settle on the current Pod: %+v", row)
+			}
+		})
+	}
+}
+
+func TestDynamicIdentityOverflowPreservesPrimary(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		for _, known := range []bool{false, true} {
+			t.Run(fmt.Sprintf("ready=%t/known=%t", ready, known), func(t *testing.T) {
+				h := newDrainHarness(t, 1, 1, false)
+				routed := dynamicMembershipRouteForTest(t, h)
+				old := legacyJoinedHostForTest(t)
+				old.PodUID, old.MemberPodUID = "old", "old"
+				for i := range maxAdditionalHostIDs {
+					rememberDynamicHostID(&old, fmt.Sprintf("recorded-%d", i), "older")
+				}
+				setDynamicHostRecords(t, h, old)
+				recreateDynamicPodForTest(t, h, "replacement", ready, true)
+				id := "overflow"
+				if known {
+					id = "recorded-2"
+				}
+				h.ml.members[0].HostID = id
+				if err := runRecoveryLifecycleForTest(h); err != nil {
+					t.Fatal(err)
+				}
+				row := h.group().Status.Dynamic.Hosts[0]
+				if routed() || h.group().Status.Dynamic.ReadyReplicas != 0 {
+					t.Fatal("unconfirmed ID admitted")
+				}
+				if known {
+					if identityHistoryFull(row) || row.HostID != id || len(row.IdentityHistory.Observed) != maxAdditionalHostIDs || row.IdentityHistory.Observed[old.HostID] != "old" {
+						t.Fatalf("returning ID did not rotate safely: %+v", row)
+					}
+					if ready != (len(h.ml.removed) == 1) || (ready && h.ml.removed[0] != id) {
+						t.Fatalf("wrong removal %v", h.ml.removed)
+					}
+					return
+				}
+				for range 2 {
+					if !identityHistoryFull(row) || row.HostID != old.HostID || !reflect.DeepEqual(row.IdentityHistory.Observed, old.IdentityHistory.Observed) ||
+						len(h.ml.removed) != 0 || dynamicPodMarkedDeleted(t, h, "replacement") {
+						t.Fatalf("overflow displaced evidence or caused side effects: primary=%q removed=%v", row.HostID, h.ml.removed)
+					}
+					if err := runRecoveryLifecycleForTest(h); err != nil {
+						t.Fatal(err)
+					}
+					row = h.group().Status.Dynamic.Hosts[0]
+				}
+			})
+		}
+	}
+}
+
+func TestDynamicIdentityOverflowRetainsSiblingTimer(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			h := newDrainHarness(t, 2, 2, false)
+			blocked := legacyJoinedHostForTest(t)
+			blocked.IdentityHistory = &marklogicv1.DynamicHostIdentityHistory{Exhausted: true}
+			records := []marklogicv1.DynamicHostStatus{blocked}
+			if restart {
+				records = append(records, marklogicv1.DynamicHostStatus{PodName: "dynamic-1", Hostname: drainPodFQDN("dynamic-1"), State: dynamicHostStateJoined, HostID: "1001", PodUID: "dynamic-1-uid", MemberPodUID: "dynamic-1-uid"})
+			}
+			setDynamicHostRecords(t, h, records...)
+			h.ml.members = nil
+			calls := 0
+			h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) { return "token", nil }
+			h.ml.joinFn = func(name, _ string) error {
+				if name != drainPodFQDN("dynamic-1") {
+					t.Fatalf("wrong target %s", name)
+				}
+				calls++
+				return errors.New("dynamic host init POST /admin/v1/init: EOF")
+			}
+			pass := func() time.Duration {
+				t.Helper()
+				oc := &OperatorContext{Ctx: t.Context(), Client: h.client, MarklogicGroup: h.group(), Recorder: h.recorder, ReqLogger: log.Log}
+				step := oc.reconcileDynamicLifecycle(h.ml, "ml", "dynamic", "PT15M", 2)
+				if !step.Completed() {
+					return 0
+				}
+				r, err := step.Output()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return r.RequeueAfter
+			}
+			if wait := pass(); wait <= 0 {
+				t.Fatal("init did not schedule an initial recheck")
+			}
+			for range 2 {
+				wait := pass()
+				s := h.group().Status.Dynamic
+				row, _ := findDynamicHostStatusByPod(s.Hosts, "dynamic-1")
+				if wait <= 0 || row.PendingInit == nil || wait > time.Until(row.PendingInit.RecheckAfter.Time)+time.Second ||
+					calls != 1 || len(h.ml.removed) != 0 || s.ReadyReplicas != 0 || routableDynamicMember(row) {
+					t.Fatalf("lost sibling recheck: wait=%s init=%d pending=%t reason=%s", wait, calls, row.PendingInit != nil, s.Reason)
+				}
+			}
+			h.ml.members = []mlmanage.GroupHost{{Name: drainPodFQDN("dynamic-1"), HostID: "1001", Online: true}}
+			pass()
+			s := h.group().Status.Dynamic
+			row, _ := findDynamicHostStatusByPod(s.Hosts, "dynamic-1")
+			if s.ReadyReplicas != 1 || !routableDynamicMember(row) || row.PendingInit != nil || calls != 1 || len(h.ml.removed) != 0 {
+				t.Fatalf("sibling failed to settle: %+v", s)
+			}
+		})
 	}
 }

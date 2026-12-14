@@ -435,14 +435,25 @@ func (oc *OperatorContext) reconcileDynamicLifecycle(groupClient mlmanage.Client
 	}
 
 	if len(joinCandidates) == 0 {
+		var blocked int32
+		var blockedPod string
 		for _, host := range hostStatuses {
 			if identityHistoryFull(host) {
-				message := fmt.Sprintf("cannot safely distinguish host IDs for %s. Verify membership before resuming dynamic recovery", host.PodName)
-				if err := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonIdentityHistoryFull, message, true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
-					return result.Error(err)
-				}
-				return result.Done()
+				blocked++
+				blockedPod = host.PodName
 			}
+		}
+		if blocked != 0 {
+			message := fmt.Sprintf("cannot safely distinguish host IDs for %s. Verify membership before resuming dynamic recovery", blockedPod)
+			if err := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonIdentityHistoryFull, message, true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
+				return result.Error(err)
+			}
+			// A pending init temporarily suppresses its own join candidate.
+			// Its sibling's intervention requirement must not cancel that timer.
+			if readyReplicas+blocked < desiredReplicas {
+				return result.RequeueSoon(dynamicJoinRequeueSeconds)
+			}
+			return result.Done()
 		}
 	}
 
@@ -799,6 +810,11 @@ func identityHistoryFull(host marklogicv1.DynamicHostStatus) bool {
 	return host.IdentityHistory != nil && host.IdentityHistory.Exhausted
 }
 
+func markDynamicHistoryFailure(host *marklogicv1.DynamicHostStatus) {
+	host.State = dynamicHostStateFailed
+	host.Message = "host identity history exhausted. Verify membership before recovery"
+}
+
 func rememberDynamicHostID(host *marklogicv1.DynamicHostStatus, id, possibleUID string) {
 	id = strings.TrimSpace(id)
 	if id == "" || identityHistoryFull(*host) {
@@ -842,6 +858,16 @@ func replaceUnresolvedHostID(host *marklogicv1.DynamicHostStatus, previous markl
 		owner = previous.PodUID
 	}
 	rememberDynamicHostID(host, previous.HostID, owner)
+	if identityHistoryFull(*host) {
+		// Rotation is all-or-nothing. In particular, retain the primary
+		// ID and its owner when the displaced identity would not fit.
+		host.HostID, host.MemberPodUID = previous.HostID, previous.MemberPodUID
+		if previous.IdentityHistory != nil {
+			host.IdentityHistory = previous.IdentityHistory.DeepCopy()
+			host.IdentityHistory.Exhausted = true
+		}
+		return
+	}
 	host.HostID = id
 }
 
@@ -2288,8 +2314,7 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 		}
 
 		if identityHistoryFull(hostStatus) {
-			hostStatus.State = dynamicHostStateFailed
-			hostStatus.Message = "host identity history exhausted. Verify membership before recovery"
+			markDynamicHistoryFailure(&hostStatus)
 		} else if memberFound && !staleEmptyDirMember {
 			hostStatus.State = dynamicHostStateJoined
 			hostStatus.HostID = member.HostID
@@ -2336,6 +2361,12 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 		} else if staleEmptyDirMember {
 			if !isRecordedStaleRemoval(previousStatus, member) {
 				hostStatus.RemovalAttempts = 0
+			}
+			if hostStatus.PodUID != "" && hostStatus.MemberPodUID == hostStatus.PodUID {
+				// The stale ID becomes a removal target, never the current
+				// Pod's membership. A not-ready Pod may see that ID on
+				// multiple passes before a removal can be attempted.
+				hostStatus.MemberPodUID = dynamicUnconfirmedReplacement
 			}
 			if id := strings.TrimSpace(member.HostID); id != "" && id != strings.TrimSpace(hostStatus.HostID) {
 				// A different stale ID becomes the removal target. Keep
@@ -2393,6 +2424,10 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			}
 		}
 
+		if !identityHistoryFull(previousStatus) && identityHistoryFull(hostStatus) {
+			// This observation exhausted the history during an ID rotation.
+			markDynamicHistoryFailure(&hostStatus)
+		}
 		if emptyDir && (clearedRemoval || previousStatus.State == dynamicHostStateReplacementPending) &&
 			(hostStatus.State == dynamicHostStatePending || hostStatus.State == dynamicHostStateRejoinPending) {
 			hostStatus.State = dynamicHostStateReplacementPending

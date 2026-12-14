@@ -436,6 +436,7 @@ For static groups, the existing `status.conditions`, `status.stage`, and `status
 | `hostId` | string | MarkLogic host ID used for removal |
 | `state` | enum | Wire values are lowercase. Core values include `pending`, `joining`, `joined`, `retained`, `removing`, `removed` and `failed`. After stale membership disappears, `replacement-pending` identifies a first join that still excludes the old host ID. Restart recovery uses `rejoin-pending`, `rejoining`, `rejoining-replacement`, `init-uncertain` and `rejoined`. |
 | `pendingInit` | object | Holds the Pod UID and earliest membership recheck time for an EmptyDir join. It prevents another init while the controller waits for the result. |
+| `identityHistory` | object | Tracks up to 16 additional observed host IDs and possible Pod UIDs during unresolved EmptyDir replacements. It excludes known predecessors. If no previous ID was ever observed, it cannot distinguish which of two Pods joined after both lost their init responses. See [dynamic host identity recovery](../dynamic-enode-hpa-technical.md#dynamic-host-identity-recovery). |
 | `message` | string | Human-readable detail |
 | `attempts` | integer | Retry-attempt counter tracked per host |
 | `lastUpdated` | timestamp | Time of last state change |
@@ -472,6 +473,7 @@ The `reason` enum carries the actionable category of a non-`Idle` state. Finer-g
 | `JoinFailed` | Joining one or more hosts failed (covers token request rejection, token expiry before join, and `/admin/v1/init` failures) |
 | `RemoveFailed` | Deregistering one or more hosts from MarkLogic failed, or an orphaned host entry could not be cleaned up |
 | `PodStartupTimeout` | One or more Pods did not reach `Running` and local readiness in time |
+| `HostIdentityHistoryFull` | Another identity cannot be recorded safely. The controller retains existing evidence and blocks automatic recovery and routing for the affected ordinal. Other replicas can still progress. |
 | `ClusterRestartDetected` | MarkLogic restart cleared dynamic membership and the operator is rejoining existing Pods |
 | `InvalidConfiguration` | Dynamic group configuration is invalid or unsupported (covers missing bootstrap group, MarkLogic version below the minimum supported version, StatefulSet sync errors caused by invalid spec, and reuse of a MarkLogic group that already has forests) |
 | `RetryBudgetExhausted` | Maximum retries per host or per operation reached without success; the affected operation has been escalated to `Failed` |
