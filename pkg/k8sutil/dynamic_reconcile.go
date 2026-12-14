@@ -416,7 +416,10 @@ func (oc *OperatorContext) reconcileDynamicLifecycle(groupClient mlmanage.Client
 	if step, handled := oc.reconcileDynamicDrain(groupClient, clusterName, groupName, desiredReplicas, pods, members, hostStatuses, localReadyReplicas, readyReplicas); handled {
 		return step
 	}
-	if hasPodsAboveDesiredOrdinal(pods, desiredReplicas) || hasExcessDynamicMembers(members, desiredReplicas) {
+	// PVC members outlive their Pods by design. Once the higher Pods are
+	// gone, retained rows must not preempt joins or rechecks in scope.
+	if hasPodsAboveDesiredOrdinal(pods, desiredReplicas) ||
+		(!isDynamicPVCBacked(oc.MarklogicGroup) && hasExcessDynamicMembers(members, desiredReplicas)) {
 		return oc.reconcileDynamicScaleDown(groupClient, clusterName, groupName, desiredReplicas, false, pods, members, hostStatuses, localReadyReplicas, readyReplicas)
 	}
 
@@ -647,29 +650,26 @@ func (oc *OperatorContext) reconcileDynamicScaleDown(groupClient mlmanage.Client
 			return result.RequeueSoon(dynamicJoinRequeueSeconds)
 		}
 
+		if pod == nil {
+			// A retained higher ordinal has no Pod finalizer to release.
+			continue
+		}
 		hostID := candidate.HostID
 		if member, found := findGroupHostForPod(candidate.PodName, candidate.Hostname, members); hostID == "" && found {
 			hostID = member.HostID
 		}
 		hostStatuses = setDynamicHostStatus(hostStatuses, candidate.PodName, candidate.Hostname, dynamicHostStateRetained, "retaining host membership for pvc-backed scale-down", hostID, 0)
-		if pod != nil {
-			if err := oc.releaseDynamicPodFinalizer(pod); err != nil {
-				if statusErr := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonRemoveFailed, fmt.Sprintf("failed to release pod finalizer for %s: %v", candidate.PodName, err), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); statusErr != nil {
-					return result.Error(statusErr)
-				}
-				return result.RequeueSoon(dynamicJoinRequeueSeconds)
-			}
-
-			if err := oc.setDynamicStatusDetailed(dynamicPhaseReconciling, "", fmt.Sprintf("retaining pvc-backed host %s while waiting for pod deletion", candidate.PodName), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
-				return result.Error(err)
+		if err := oc.releaseDynamicPodFinalizer(pod); err != nil {
+			if statusErr := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonRemoveFailed, fmt.Sprintf("failed to release pod finalizer for %s: %v", candidate.PodName, err), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); statusErr != nil {
+				return result.Error(statusErr)
 			}
 			return result.RequeueSoon(dynamicJoinRequeueSeconds)
 		}
 
-		if err := oc.setDynamicStatusDetailed(dynamicPhaseIdle, "", "pvc-backed dynamic hosts retained after scale-down", true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
+		if err := oc.setDynamicStatusDetailed(dynamicPhaseReconciling, "", fmt.Sprintf("retaining pvc-backed host %s while waiting for pod deletion", candidate.PodName), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
 			return result.Error(err)
 		}
-		return result.Continue()
+		return result.RequeueSoon(dynamicJoinRequeueSeconds)
 	}
 
 	return result.Continue()
@@ -2485,6 +2485,13 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			statuses = append(statuses, previousStatus)
 		} else if hasPrevious && previousStatus.State == dynamicHostStateRetained {
 			statuses = append(statuses, marklogicv1.DynamicHostStatus{PodName: podName, Hostname: member.Name, HostID: member.HostID, State: dynamicHostStateRetained, Message: previousStatus.Message, Attempts: previousStatus.Attempts})
+		} else if !emptyDir && oc.MarklogicGroup.DeletionTimestamp == nil && podOrdinal(podName) >= int(desiredDynamicReplicas(oc.MarklogicGroup)) {
+			// Recover every retained PVC row even if the controller lost
+			// its status while multiple higher ordinals were scaled in.
+			statuses = append(statuses, marklogicv1.DynamicHostStatus{
+				PodName: podName, Hostname: member.Name, HostID: member.HostID,
+				State: dynamicHostStateRetained, Message: "retaining host membership for pvc-backed scale-down",
+			})
 		} else if hasPrevious && emptyDir && (previousStatus.RemovalAttempts > 0 || previousStatus.MemberPodUID != "" || (previousStatus.State == dynamicHostStateRejoinPending && previousStatus.PodUID != "")) {
 			kept := previousStatus
 			if !unconfirmedReplacement(kept) && kept.State != dynamicHostStateReplacementPending && strings.TrimSpace(member.HostID) != "" && (kept.RemovalAttempts == 0 || isRecordedStaleRemoval(kept, member)) {
