@@ -134,7 +134,7 @@ func TestIdleCandidateReappliesCommittedConfigurationAfterRestart(t *testing.T) 
 	defer listener.Close()
 	commands := make(chan string, 4)
 	go func() {
-		for _, response := range []string{"1\n# be_id be_name\n", "Success=1\n", "456 worker\n"} {
+		for _, response := range []string{testServerStateHeader, "Success=1\n", "456 worker\n"} {
 			conn, err := listener.Accept()
 			if err != nil {
 				return

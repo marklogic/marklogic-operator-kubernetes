@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -243,25 +244,87 @@ func (r Reloader) Worker(ctx context.Context) (int, error) {
 	return pid, err
 }
 
-// saveServerState lets the next worker start with the current worker's resolved server
-// addresses; a worker that starts without them answers 503 until DNS resolves. A failure
-// only removes the file, so a stale address is never restored.
-func (r Reloader) saveServerState(ctx context.Context) {
+// filterServerState keeps resolved addresses across a reload only for unchanged
+// targets. HAProxy can otherwise restore the address of a different FQDN when
+// the backend and server names stay the same.
+func filterServerState(output string, config []byte) ([]byte, error) {
+	table, ok := strings.CutPrefix(output, "1\n# ")
+	header, rows, hasRows := strings.Cut(table, "\n")
+	columns := strings.Fields(header)
+	be, srv := slices.Index(columns, "be_name"), slices.Index(columns, "srv_name")
+	fqdn, port := slices.Index(columns, "srv_fqdn"), slices.Index(columns, "srv_port")
+	if !ok || !hasRows || min(be, srv, fqdn, port) < 0 {
+		return nil, errors.New("unrecognized HAProxy server state header")
+	}
+
+	// The operator emits one explicit host:port per server in HTTP backend
+	// and TCP listen sections. Do not guess at ambiguous or missing targets.
+	type server struct{ backend, name string }
+	targets := make(map[server]string)
+	backend := ""
+	for line := range strings.SplitSeq(string(config), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "global", "defaults", "resolvers", "frontend":
+			backend = ""
+		case "backend", "listen":
+			if len(fields) < 2 {
+				return nil, errors.New("missing HAProxy backend name")
+			}
+			backend = fields[1]
+		case "server":
+			if backend != "" && len(fields) >= 3 {
+				key := server{backend, fields[1]}
+				if _, duplicate := targets[key]; duplicate {
+					targets[key] = ""
+				} else {
+					targets[key] = fields[2]
+				}
+			}
+		}
+	}
+
+	var filtered bytes.Buffer
+	filtered.WriteString("1\n# " + header + "\n")
+	for row := range strings.SplitAfterSeq(rows, "\n") {
+		fields := strings.Fields(row)
+		if !strings.HasSuffix(row, "\n") || len(fields) != len(columns) || fields[fqdn] == "-" {
+			continue
+		}
+		if targets[server{fields[be], fields[srv]}] == fields[fqdn]+":"+fields[port] {
+			filtered.WriteString(row)
+		}
+	}
+	return filtered.Bytes(), nil
+}
+
+// If a snapshot cannot be saved, let HAProxy resolve the targets afresh.
+// Never reload with a stale file left behind by an earlier worker.
+func (r Reloader) saveServerState(ctx context.Context, config []byte) error {
 	output, err := r.cli(ctx, "@1 show servers state")
-	if err == nil && !strings.HasPrefix(output, "1\n") {
-		err = fmt.Errorf("unexpected output: %.200q", output)
+	var state []byte
+	if err == nil {
+		state, err = filterServerState(output, config)
 	}
 	if err == nil {
-		err = r.write(ServerStateFile, []byte(output))
+		err = r.write(ServerStateFile, state)
 	}
 	if err != nil {
 		logf("haproxy-reloader: saving server state before reload: %v", err)
-		removeLogged(r.path(ServerStateFile))
+		if err := os.Remove(r.path(ServerStateFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("discard stale HAProxy server state: %w", err)
+		}
 	}
+	return nil
 }
 
-func (r Reloader) reload(ctx context.Context) error {
-	r.saveServerState(ctx)
+func (r Reloader) reload(ctx context.Context, config []byte) error {
+	if err := r.saveServerState(ctx, config); err != nil {
+		return err
+	}
 	output, err := r.cli(ctx, "reload")
 	if err != nil {
 		return fmt.Errorf("master CLI reload: %w", err)
@@ -344,7 +407,7 @@ func (r Reloader) restore(ctx context.Context, committed []byte) error {
 	if err := r.write("active.cfg", committed); err != nil {
 		return err
 	}
-	if err := r.reload(ctx); err != nil {
+	if err := r.reload(ctx, committed); err != nil {
 		return err
 	}
 	return r.clearRecovery()
@@ -384,7 +447,7 @@ func (r Reloader) Apply(ctx context.Context, data []byte) error {
 
 // activate reloads HAProxy with the already written active.cfg and records it as committed.
 func (r Reloader) activate(ctx context.Context, data []byte) error {
-	if err := r.reload(ctx); err != nil {
+	if err := r.reload(ctx, data); err != nil {
 		return err
 	}
 	return r.write("committed.cfg", data)

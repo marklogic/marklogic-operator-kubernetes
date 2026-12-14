@@ -56,6 +56,67 @@ func TestInitializeDiscardsPreviousServerState(t *testing.T) {
 	}
 }
 
+const testServerStateHeader = "1\n# be_name srv_name srv_addr srv_fqdn srv_port\n"
+
+func TestFilterServerState(t *testing.T) {
+	config := []byte(`backend http
+  server unchanged db-0.app.svc.cluster.local:8000 resolvers dns init-addr last,none
+  server moved db-0.app.svc.other.local:8000 resolvers dns init-addr last,none
+  server newport db-0.app.svc.cluster.local:8001 resolvers dns init-addr last,none
+  server added db-0.app.svc.cluster.local:8000
+  server duplicate db-0.app.svc.cluster.local:8000
+  server duplicate db-1.app.svc.cluster.local:8000
+listen marklogic-TCP-app
+  mode tcp
+server ml-unchanged db-1.app.svc.cluster.local:9000 check resolvers dns init-addr last,none
+`)
+	const (
+		httpRow = "http unchanged 127.0.0.1 db-0.app.svc.cluster.local 8000\n"
+		tcpRow  = "marklogic-TCP-app ml-unchanged 127.0.0.2 db-1.app.svc.cluster.local 9000\n"
+	)
+	state := testServerStateHeader + httpRow +
+		"http moved 127.0.0.1 db-0.app.svc.cluster.local 8000\n" +
+		"http newport 127.0.0.1 db-0.app.svc.cluster.local 8000\n" +
+		"other unchanged 127.0.0.1 db-0.app.svc.cluster.local 8000\n" +
+		"http removed 127.0.0.1 db-0.app.svc.cluster.local 8000\n" +
+		"http duplicate 127.0.0.1 db-0.app.svc.cluster.local 8000\n" +
+		"http added 127.0.0.1 - 8000\n" +
+		"http unchanged 127.0.0.1\n" + tcpRow +
+		strings.TrimSuffix(httpRow, "\n") // A truncated CLI response.
+	got, err := filterServerState(state, config)
+	if err != nil || string(got) != testServerStateHeader+httpRow+tcpRow {
+		t.Fatalf("filtered snapshot = %q, err = %v", got, err)
+	}
+	for _, bad := range []string{"", "2\n# be_name srv_name srv_fqdn srv_port\n", "1\n# be_name srv_name srv_port\n"} {
+		if _, err := filterServerState(bad, config); err == nil {
+			t.Fatalf("accepted unknown state format %q", bad)
+		}
+	}
+}
+
+func TestDiscardStaleStateWhenSnapshotFails(t *testing.T) {
+	r := Reloader{Dir: testDir(t)}
+	if err := r.write(ServerStateFile, []byte("old address")); err != nil {
+		t.Fatal(err)
+	}
+	// No master socket is available to supply a fresh snapshot.
+	if err := r.saveServerState(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(r.path(ServerStateFile)); !os.IsNotExist(err) {
+		t.Fatalf("stale state was not removed: %v", err)
+	}
+	if err := os.Mkdir(r.path(ServerStateFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.path(ServerStateFile), "entry"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reload(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "discard stale") {
+		t.Fatalf("reload was not blocked by stale state: %v", err)
+	}
+}
+
 func testProxy(t *testing.T) (Reloader, []byte, string, string) {
 	t.Helper()
 	binary := testhaproxy.Binary(t)
@@ -359,15 +420,16 @@ backend be
 	defer cancel()
 	client := &http.Client{Timeout: 2 * time.Second}
 	defer client.CloseIdleConnections()
-	get := func(when string) {
+	get := func(when string, want int) {
 		t.Helper()
+		client.CloseIdleConnections()
 		response, err := client.Get("http://" + frontendAddr)
 		if err != nil {
 			t.Fatalf("%s: %v", when, err)
 		}
 		body, err := io.ReadAll(response.Body)
 		response.Body.Close()
-		if err != nil || response.StatusCode != http.StatusOK || string(body) != "from-backend" {
+		if err != nil || response.StatusCode != want || (want == http.StatusOK && string(body) != "from-backend") {
 			t.Fatalf("%s: status %d body %q, err=%v", when, response.StatusCode, body, err)
 		}
 	}
@@ -400,8 +462,30 @@ backend be
 	if err != nil || after.WorkerPID == before.WorkerPID {
 		t.Fatalf("configuration change did not start a new worker: before=%+v after=%+v err=%v", before, after, err)
 	}
-	client.CloseIdleConnections()
-	get("after reload")
+	get("after reload", http.StatusOK)
+
+	// A server name can stay the same when the cluster domain changes.
+	// With DNS silent, a successful response would come from the old target.
+	changed := bytes.ReplaceAll(original, []byte("backend.invalid"), []byte("moved.invalid"))
+	if err := r.Apply(ctx, changed); err != nil {
+		t.Fatal(err)
+	}
+	get("after FQDN change", http.StatusServiceUnavailable)
+
+	// Interrupt activation of a worker with a reachable address before it
+	// commits. Recovery must not carry that address back to moved.invalid.
+	uncommitted := bytes.ReplaceAll(original, []byte("last,none"), []byte("last,127.0.0.1"))
+	if err := r.write("active.cfg", uncommitted); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reload(ctx, uncommitted); err != nil {
+		t.Fatal(err)
+	}
+	get("before rollback", http.StatusOK)
+	if err := r.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	get("after rollback to changed FQDN", http.StatusServiceUnavailable)
 }
 
 // answerDNS answers every A query on conn with 127.0.0.1 until stop is closed, then
@@ -450,7 +534,7 @@ func TestHAProxyInterruptedApplyRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		if activate {
-			if err := r.reload(ctx); err != nil {
+			if err := r.reload(ctx, candidate); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -474,7 +558,7 @@ func TestHAProxyInterruptedRestorationRecovery(t *testing.T) {
 		if err := r.write("active.cfg", candidate); err != nil {
 			t.Fatal(err)
 		}
-		if err := r.reload(ctx); err != nil {
+		if err := r.reload(ctx, candidate); err != nil {
 			t.Fatal(err)
 		}
 		candidatePID, err := r.Worker(ctx)
@@ -566,7 +650,7 @@ func TestInterruptedRestorationRetainsPendingReload(t *testing.T) {
 			var withState []exchange
 			for _, step := range exchanges {
 				if step.command == "reload" {
-					withState = append(withState, exchange{"@1 show servers state", "1\n# be_id be_name\n", step.restoring})
+					withState = append(withState, exchange{"@1 show servers state", testServerStateHeader, step.restoring})
 				}
 				withState = append(withState, step)
 			}
