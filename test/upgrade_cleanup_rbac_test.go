@@ -113,15 +113,52 @@ func TestCleanupFakeCLIHelper(t *testing.T) {
 // operator namespaces from workload namespaces, so cleanup must only delete what it can attribute
 // to an upgrade-test release and must fail, rather than guess, when a lookup or uninstall fails.
 func TestCleanupFailsClosed(t *testing.T) {
+	t.Run("complete run IDs across both upgrade scopes", func(t *testing.T) {
+		for _, prefix := range []string{"mlop-upg-cluster-", "mlop-upg-ns-", "ml-upg-base-", "ml-upg-post-", "ml-upg-watch-a-", "ml-upg-watch-b-", "ml-upg-unwatched-"} {
+			operator := strings.HasPrefix(prefix, "mlop-")
+			for _, id := range []string{"42", "other-42", "142", "a-b-other-42", "0102150405", ""} {
+				for _, filter := range []string{"", "42", "other-42", "142", "a-b-other-42", "0102150405", " 42"} {
+					name := prefix + id
+					want := id != "" && (filter == "" || id == filter)
+					if matchesUpgradeNamespace(name, filter) != want || matchesUpgradeReleaseName(name, filter) != (want && operator) {
+						t.Fatalf("incorrect upgrade selection for %q with filter %q", name, filter)
+					}
+				}
+			}
+		}
+		for _, name := range []string{"ml-upg-other-42", "mlop-upg-42", "not-ml-upg-base-42", "ml-dynamic-host"} {
+			if matchesUpgradeNamespace(name, "") || matchesUpgradeNamespace(name, "42") || matchesUpgradeReleaseName(name, "") {
+				t.Fatalf("unrelated resource selected: %q", name)
+			}
+		}
+	})
 	rbacDeletes := len(operatorClusterRoles) + len(operatorClusterRoleBindings)
 	for _, tc := range []struct {
 		name, mode, helmList, nsList, owner string
-		helmSecrets, fault                  string
+		helmSecrets, fault, runID           string
 		helmFails, nsFails, uninstallFails  bool
 		wantFail                            bool
 		wantRBACDeletes                     int
 		wantCalls, forbidCalls              []string
 	}{
+		{name: "short ID never selects another run", runID: "x",
+			helmList:    upgradeRelease + "\nmlop-upg-ns-other-x mlop-upg-ns-other-x 2",
+			nsList:      upgradeNamespace + "mlop-upg-ns-other-x uid-mlop-upg-ns-other-x\nml-upg-watch-a-other-x uid-ml-upg-watch-a-other-x\n",
+			owner:       "mlop-upg-ns-other-x/mlop-upg-ns-other-x",
+			wantCalls:   []string{"helm uninstall mlop-upg-cluster-x", "namespaces/ml-upg-base-x", "namespaces/mlop-upg-cluster-x"},
+			forbidCalls: []string{"other-x"}},
+		{name: "hyphenated ID selects its full name", runID: "other-x",
+			helmList:    upgradeRelease + "\nmlop-upg-ns-other-x mlop-upg-ns-other-x 2",
+			nsList:      upgradeNamespace + "mlop-upg-ns-other-x uid-mlop-upg-ns-other-x\nml-upg-watch-a-other-x uid-ml-upg-watch-a-other-x\n",
+			owner:       upgradeOwner,
+			wantCalls:   []string{"helm uninstall mlop-upg-ns-other-x", "namespaces/ml-upg-watch-a-other-x", "namespaces/mlop-upg-ns-other-x"},
+			forbidCalls: []string{"ml-upg-base-x", "mlop-upg-cluster-x"}},
+		{name: "ambiguous namespace inventory", runID: "x", helmList: upgradeRelease,
+			nsList: upgradeNamespace + "ml-upg-base-x other-uid\n", wantFail: true,
+			forbidCalls: []string{"kubectl get namespace", "kubectl delete", "helm uninstall"}},
+		{name: "ambiguous release inventory", runID: "x", helmList: upgradeRelease + "\n" + upgradeRelease,
+			nsList: upgradeNamespace, wantFail: true,
+			forbidCalls: []string{"kubectl get namespace", "kubectl delete", "helm uninstall"}},
 		{name: "workload namespace collision", mode: "collision", wantFail: true,
 			wantCalls:   []string{"create namespace existing", "delete --raw /api/v1/namespaces/ml-upg-base-x", "delete --raw /api/v1/namespaces/mlop-upg-cluster-x"},
 			forbidCalls: []string{"delete --raw /api/v1/namespaces/existing", "create namespace later", "delete --raw /api/v1/namespaces/later", "helm uninstall"}},
@@ -203,6 +240,7 @@ func TestCleanupFailsClosed(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestCleanupFakeCLIHelper$", "-test.count=1")
 			// Only the fake CLIs are reachable, so the child can never touch a real cluster.
 			cmd.Env = []string{"PATH=" + bin, "UPGRADE_CLEANUP_HELPER=" + mode,
+				"E2E_UPGRADE_RUN_ID=" + tc.runID,
 				"FAKE_LOG=" + log, "FAKE_FAULT=" + tc.fault, "FAKE_RBAC_OWNER=" + tc.owner, "FAKE_HELM_LIST=" + tc.helmList, "FAKE_NS_LIST=" + tc.nsList,
 				"FAKE_HELM_FAIL=" + flag(tc.helmFails), "FAKE_HELM_SECRETS=" + tc.helmSecrets, "FAKE_NS_FAIL=" + flag(tc.nsFails),
 				"FAKE_UNINSTALL_FAIL=" + flag(tc.uninstallFails)}

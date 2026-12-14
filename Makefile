@@ -363,10 +363,10 @@ e2e-test-upgrade-cluster e2e-test-upgrade-helm-namespace: ## Upgrade the operato
 	E2E_MARKLOGIC_IMAGE_VERSION='$(E2E_MARKLOGIC_IMAGE_VERSION)' \
 	$(GO_TEST) -tags upgradee2e -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(MINIKUBE_UPGRADE_TIMEOUT) ./test -run '^$(MINIKUBE_UPGRADE_CASE)$$'
 
-.PHONY: e2e-test-upgrade-cleanup  ## Delete upgrade-test releases and namespaces, optionally filtered by E2E_UPGRADE_RUN_ID.
+.PHONY: e2e-test-upgrade-cleanup  ## Delete one exact E2E_UPGRADE_RUN_ID or all upgrade runs when empty.
+e2e-test-upgrade-cleanup: export E2E_UPGRADE_RUN_ID := $(value E2E_UPGRADE_RUN_ID)
 e2e-test-upgrade-cleanup:
 	@echo "=====Cleaning upgrade-test resources====="
-	E2E_UPGRADE_RUN_ID=$(E2E_UPGRADE_RUN_ID) \
 	$(GO_TEST) -tags upgradee2e -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(E2E_UPGRADE_CLEANUP_TIMEOUT) ./test -run '^TestCleanupUpgradeResources$$'
 
 .PHONY: e2e-test-volume-resize  ## Run ONLY the cluster-scoped volume resize test (two namespaces in parallel)

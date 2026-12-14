@@ -328,6 +328,10 @@ func (r *upgradeRunner) cleanupUpgradeTestResources() {
 			r.testingT.Errorf("unverified upgrade release namespace %s for %s; nothing was deleted", release.namespace, release.name)
 			return
 		}
+		if releaseNamespaces[release.namespace] {
+			r.testingT.Errorf("duplicate upgrade release %s in cleanup inventory; nothing was deleted", release.name)
+			return
+		}
 		releaseNamespaces[release.namespace] = true
 	}
 	// Operator namespaces are recognized by name, not by appearing in the release list: a release
@@ -1114,6 +1118,9 @@ func (r *upgradeRunner) findUpgradeTestNamespaces() ([]string, error) {
 		}
 		namespace := fields[0]
 		if matchesUpgradeNamespace(namespace, r.runID) {
+			if _, found := r.namespaceUIDs[namespace]; found {
+				return nil, fmt.Errorf("duplicate namespace %s in cleanup inventory", namespace)
+			}
 			r.namespaceUIDs[namespace] = types.UID(fields[1])
 			namespaces = append(namespaces, namespace)
 		}
@@ -1128,33 +1135,22 @@ type releaseRef struct {
 }
 
 func matchesUpgradeReleaseName(name, runID string) bool {
-	if !(strings.HasPrefix(name, "mlop-upg-cluster-") || strings.HasPrefix(name, "mlop-upg-ns-")) {
-		return false
-	}
-	return runID == "" || strings.HasSuffix(name, "-"+runID)
+	return matchesUpgradeRun(name, runID, "mlop-upg-cluster-", "mlop-upg-ns-")
 }
 
 func matchesUpgradeNamespace(namespace, runID string) bool {
-	prefixes := []string{
-		"mlop-upg-cluster-",
-		"mlop-upg-ns-",
-		"ml-upg-base-",
-		"ml-upg-post-",
-		"ml-upg-watch-a-",
-		"ml-upg-watch-b-",
-		"ml-upg-unwatched-",
-	}
-	matched := false
+	return matchesUpgradeReleaseName(namespace, runID) || matchesUpgradeRun(namespace, runID,
+		"ml-upg-base-", "ml-upg-post-", "ml-upg-watch-a-", "ml-upg-watch-b-", "ml-upg-unwatched-")
+}
+
+// Run IDs can contain hyphens. Only an empty filter selects all runs.
+func matchesUpgradeRun(name, runID string, prefixes ...string) bool {
 	for _, prefix := range prefixes {
-		if strings.HasPrefix(namespace, prefix) {
-			matched = true
-			break
+		if id, found := strings.CutPrefix(name, prefix); found {
+			return id != "" && (runID == "" || id == runID)
 		}
 	}
-	if !matched {
-		return false
-	}
-	return runID == "" || strings.HasSuffix(namespace, "-"+runID)
+	return false
 }
 
 func (r *upgradeRunner) requireTools(names ...string) {
