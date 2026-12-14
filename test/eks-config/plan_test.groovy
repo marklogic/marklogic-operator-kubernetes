@@ -59,6 +59,16 @@ def steps = new Binding([
 ])
 def job = new GroovyShell(steps).parse(source)
 assert job.goTestOverride('unit.xml') == "GO_TEST='python3 -B test/eks-config/check_report.py run --junitfile unit.xml --'"
+['minikube', 'eks'].each { runtime ->
+    def commands = []
+    def unitJob = new GroovyShell(new Binding([
+        params: [E2E_RUNTIME: runtime],
+        sh: { command -> commands << command.toString() }
+    ])).parse(source)
+    unitJob.runTests()
+    assert commands.any { it.contains('unittest discover') } == (runtime == 'minikube')
+    assert commands.any { it.contains("make test-upgrade-runner " + job.goTestOverride('test/test_results/upgrade-runner.xml')) }
+}
 new File('Makefile').eachLine { line ->
     if (line.contains('$(GO_TEST)')) {
         assert !(line =~ /\$\(GO_TEST\)( -tags upgradee2e)? -v\b/)

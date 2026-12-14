@@ -15,11 +15,18 @@ import (
 const fakeKubectl = `#!/bin/bash
 echo "kubectl $*" >> "$FAKE_LOG"
 case "$1 $2" in
+  "create namespace")
+    [ "$3" = "existing" ] && exit 1 ;;
+  "get namespace")
+    echo 'Warning: test client warning' >&2 ;;
   "get ns")
     [ -n "$FAKE_NS_FAIL" ] && exit 1
     printf '%b' "$FAKE_NS_LIST" ;;
   "get clusterrole"|"get clusterrolebinding")
-    [ "$UPGRADE_CLEANUP_HELPER" = "preflight" ] && exit 1
+    if [ "$UPGRADE_CLEANUP_HELPER" = "preflight" ]; then
+      [[ " $* " == *" --ignore-not-found "* ]] || exit 2
+      [ "$FAKE_RBAC_OWNER" = "unreadable" ] && exit 1
+    fi
     printf '%s' "$FAKE_RBAC_OWNER" ;;
   "get secrets") printf '%s' "$FAKE_HELM_SECRETS" ;;
 esac
@@ -56,6 +63,11 @@ func TestCleanupFakeCLIHelper(t *testing.T) {
 		t.Skip("helper process for TestCleanupFailsClosed")
 	}
 	r := newUpgradeRunner(t)
+	if mode == "collision" {
+		r.keepResources = false
+		r.createScenarioNamespaces("cluster", "mlop-upg-cluster-x", "ml-upg-base-x", "existing", "later")
+		return
+	}
 	if mode == "preflight" {
 		r.verifyClusterIsClean()
 		return
@@ -83,8 +95,13 @@ func TestCleanupFailsClosed(t *testing.T) {
 		wantRBACDeletes                     int
 		wantCalls, forbidCalls              []string
 	}{
+		{name: "workload namespace collision", mode: "collision", wantFail: true,
+			wantCalls:   []string{"create namespace existing", "delete namespace ml-upg-base-x", "delete namespace mlop-upg-cluster-x"},
+			forbidCalls: []string{"delete namespace existing", "create namespace later", "delete namespace later", "helm uninstall"}},
 		{name: "upgrade preflight clean", mode: "preflight", helmList: "unrelated",
 			wantCalls: []string{"helm list -A", " -q"}, forbidCalls: []string{"kubectl delete", "helm uninstall"}},
+		{name: "upgrade preflight RBAC unreadable", mode: "preflight", owner: "unreadable", wantFail: true,
+			wantCalls: []string{"kubectl get clusterrole "}, forbidCalls: []string{"helm list", "kubectl delete", "helm uninstall"}},
 		{name: "upgrade preflight retained release", mode: "preflight", helmList: "mlop-upg-ns-x", wantFail: true,
 			wantCalls: []string{"helm list -A"}, forbidCalls: []string{"kubectl delete", "helm uninstall"}},
 		{name: "ordinary operator install", helmList: "marklogic-operator marklogic-operator-system 1",
@@ -138,10 +155,10 @@ func TestCleanupFailsClosed(t *testing.T) {
 			}
 			cmd := exec.Command(os.Args[0], "-test.run=^TestCleanupFakeCLIHelper$", "-test.count=1")
 			// Only the fake CLIs are reachable, so the child can never touch a real cluster.
-			cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin", "UPGRADE_CLEANUP_HELPER="+mode,
-				"FAKE_LOG="+log, "FAKE_RBAC_OWNER="+tc.owner, "FAKE_HELM_LIST="+tc.helmList, "FAKE_NS_LIST="+tc.nsList,
-				"FAKE_HELM_FAIL="+flag(tc.helmFails), "FAKE_HELM_SECRETS="+tc.helmSecrets, "FAKE_NS_FAIL="+flag(tc.nsFails),
-				"FAKE_UNINSTALL_FAIL="+flag(tc.uninstallFails), "E2E_UPGRADE_RUN_ID=")
+			cmd.Env = []string{"PATH=" + bin, "UPGRADE_CLEANUP_HELPER=" + mode,
+				"FAKE_LOG=" + log, "FAKE_RBAC_OWNER=" + tc.owner, "FAKE_HELM_LIST=" + tc.helmList, "FAKE_NS_LIST=" + tc.nsList,
+				"FAKE_HELM_FAIL=" + flag(tc.helmFails), "FAKE_HELM_SECRETS=" + tc.helmSecrets, "FAKE_NS_FAIL=" + flag(tc.nsFails),
+				"FAKE_UNINSTALL_FAIL=" + flag(tc.uninstallFails)}
 			out, err := cmd.CombinedOutput()
 			if failed := err != nil; failed != tc.wantFail {
 				t.Fatalf("cleanup failed=%v, want %v:\n%s", failed, tc.wantFail, out)

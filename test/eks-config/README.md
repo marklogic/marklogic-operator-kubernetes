@@ -12,7 +12,7 @@ Kubernetes Operator on AWS EKS.
 | `setup-eks.sh` | Idempotent one-time bootstrap script |
 | `check_boundary.py` | Read-only checks between installations |
 | `check_report.py` | Run gotestsum and check Go events against JUnit for all Jenkins Go suites |
-| `plan_test.groovy`, `test_boundary.py`, `test_report.py` | Offline regression tests |
+| `plan_test.groovy`, `test_boundary.py`, `test_deploy.py`, `test_report.py` | Offline regression tests |
 
 ---
 
@@ -224,6 +224,26 @@ operator image must be reachable. The namespace selection describes the target
 scope. The upgrade runner checks the registry manifest and the deployed target
 image. It does not load an image from a Minikube profile.
 
+Each upgrade scope renders the source and target CRDs. With no CRDs installed,
+Helm uses its defaults. If both definitions remain from a previous test, the
+runner requires a consistent owner, both definitions ready and empty across all
+namespaces, and both specs matching the same chart. It patches only Helm
+ownership metadata with UID and resource version checks. A partial pair,
+unexpected schema, unknown owner or failed read stops the run.
+
+The fresh cluster suite uses server-side apply. Helm 4 uses client-side updates
+for a verified retained pair to avoid a conflict with `kubectl` over
+`spec.versions`. Helm 3 already uses client-side updates. This can temporarily
+restore the **1.3.1 schema** on the dedicated test cluster. Before creating
+workloads, the runner checks the live baseline specs. It checks the upgraded
+specs and confirms both CRD UIDs survived the upgrade. No CRD is deleted.
+
+An interrupted upgrade can leave the baseline definitions behind. EKS fresh
+deployment checks for server-side apply conflicts with a server dry run before
+creating RBAC. If it stops on an old schema, inspect the retained definitions
+and complete an upgrade on the isolated cluster before retrying fresh.
+Do not force ownership or remove finalizers to bypass these checks.
+
 - `VERIFY_ISTIO_AMBIENT=true` adds the Istio suite only for fresh cluster
   or fresh both, after the cluster tests. Its suffix is `istio`. Other
   combinations log the skip.
@@ -283,10 +303,12 @@ From the repository root with Python 3 and Groovy 3 on a compatible JDK:
 python3 -B -m unittest discover -s test/eks-config -p 'test_*.py'
 groovy test/eks-config/plan_test.groovy
 go test ./test/utils -run '^Test(CheckManagerImage|Helm.*)$'
-go test -tags upgradee2e ./test -run '^Test(EKSUpgradeImage|CleanupFailsClosed|ReusedSuiteOutput)$'
+make test-upgrade-runner
 ```
 
-The Groovy harness stubs Jenkins steps. If Helm is installed, the Python tests
+Jenkins runs the isolated upgrade runner checks in the unit stage and archives
+`upgrade-runner.xml`. The Python checks run before the EKS lock or in the
+Minikube unit stage. The local Groovy harness stubs Jenkins steps. If Helm is installed, the Python tests
 also validate the list flags with `helm list --help`. These checks do not start a job,
 access AWS or replace live EKS validation.
 

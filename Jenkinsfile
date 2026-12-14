@@ -255,9 +255,14 @@ String goTestOverride(String junitFile, String suite = '') {
 
 void runTests() {
     ensureGotestsum()
+    // The EKS plan runs these checks on its agent before acquiring the lock.
+    if (params.E2E_RUNTIME != 'eks') {
+        sh 'python3 -B -m unittest discover -s test/eks-config'
+    }
     sh """
         mkdir -p test/test_results
-        rm -f test/test_results/unit-tests.xml
+        rm -f test/test_results/unit-tests.xml test/test_results/upgrade-runner.xml
+        make test-upgrade-runner ${goTestOverride('test/test_results/upgrade-runner.xml')}
         make test ${goTestOverride('test/test_results/unit-tests.xml')}
         make test-haproxy-integration
     """

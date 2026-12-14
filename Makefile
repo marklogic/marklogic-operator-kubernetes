@@ -233,6 +233,12 @@ kill-envtest: ## Kill any stale envtest kube-apiserver and etcd processes left b
 test: manifests generate fmt vet envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" $(GO_TEST) $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
+# Only the offline tests are safe in the unit stage. The same build tag
+# includes the real upgrade scenarios and their destructive cleanup target.
+.PHONY: test-upgrade-runner
+test-upgrade-runner: ## Test upgrade safeguards with isolated CLI fixtures.
+	$(GO_TEST) -tags upgradee2e -count=1 ./test -run '^Test(EKSUpgradeImage|CleanupFailsClosed|ReusedSuiteOutput|UpgradeCRDGuard)$$'
+
 # The tests that drive a real HAProxy (hitless reload, rollback, recovery, connection preservation)
 # skip when no haproxy binary is on PATH, so `make test` may not run them. This target runs them in
 # the HAProxy image the operator deploys and fails, instead of skipping, if haproxy is missing.
@@ -830,6 +836,10 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
+ifeq ($(E2E_RUNTIME),eks)
+	# Check retained Helm CRDs before a conflicting apply can leave cluster RBAC behind.
+	$(KUSTOMIZE) build config/crd | $(KUBECTL) apply --server-side --dry-run=server -f - -o name
+endif
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
 	$(KUSTOMIZE) build config/default | $(KUBECTL) apply --server-side -f -
 

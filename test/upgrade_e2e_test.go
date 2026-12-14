@@ -214,29 +214,12 @@ func (r *upgradeRunner) runClusterUpgradeScenario() {
 	postNamespace := "ml-upg-post-" + r.runID
 	release := "mlop-upg-cluster-" + r.runID
 
-	r.registerScenario("cluster", release, operatorNamespace, operatorNamespace, baselineNamespace, postNamespace)
-	r.enableFailureDiagnosticsAndCleanup()
-
-	r.testingT.Logf("Starting cluster-scope upgrade scenario with run-id %s", r.runID)
-	r.createNamespace(operatorNamespace)
-	r.createNamespace(baselineNamespace)
-	r.createNamespace(postNamespace)
-	r.adoptExistingCRDsForRelease(release, operatorNamespace)
-
-	r.runCommand("helm", "upgrade", "--install", release, r.sourceChart,
-		"--version", r.sourceVersion,
-		"--namespace", operatorNamespace,
-		"--create-namespace",
-		"--wait",
-		"--timeout", r.helmTimeout,
-	)
-
-	r.waitForOperatorReady(operatorNamespace)
+	crds := r.startUpgradeScenario("cluster", release, operatorNamespace, baselineNamespace, postNamespace)
 	r.deployMarkLogicCluster(baselineNamespace, "ml-upgrade-baseline")
 	r.deployPersistentMarkLogicCluster(baselineNamespace, "ml-upgrade-persistent")
 	storageBefore := r.storageSnapshot(baselineNamespace)
 
-	r.runCommand("helm", r.buildTargetUpgradeArgs(release, operatorNamespace, "cluster", "")...)
+	r.upgradeToCandidate(crds, "cluster", "")
 	r.waitForOperatorReady(operatorNamespace)
 	r.assertEKSCandidate(operatorNamespace)
 	r.assertStoragePreserved(baselineNamespace, storageBefore)
@@ -277,32 +260,12 @@ func (r *upgradeRunner) runNamespaceUpgradeScenario() {
 	watchedNamespaces = append(watchedNamespaces, e2eHelmWatchedNamespaces...)
 	watchCSV := strings.Join(watchedNamespaces, ",")
 
-	r.registerScenario("namespace", release, operatorNamespace, operatorNamespace, unwatchedNamespace)
-	r.appendCurrentNamespaces(watchedNamespaces...)
-	r.enableFailureDiagnosticsAndCleanup()
-
-	r.testingT.Logf("Starting namespace-scope upgrade scenario with run-id %s", r.runID)
-	r.createNamespace(operatorNamespace)
-	for _, namespace := range watchedNamespaces {
-		r.createNamespace(namespace)
-	}
-	r.createNamespace(unwatchedNamespace)
-	r.adoptExistingCRDsForRelease(release, operatorNamespace)
-
-	r.runCommand("helm", "upgrade", "--install", release, r.sourceChart,
-		"--version", r.sourceVersion,
-		"--namespace", operatorNamespace,
-		"--create-namespace",
-		"--wait",
-		"--timeout", r.helmTimeout,
-	)
-
-	r.waitForOperatorReady(operatorNamespace)
+	crds := r.startUpgradeScenario("namespace", release, operatorNamespace, append(watchedNamespaces, unwatchedNamespace)...)
 	r.deployMarkLogicCluster(primaryWatchedNamespace, "ml-upgrade-baseline")
 	r.deployPersistentMarkLogicCluster(primaryWatchedNamespace, "ml-upgrade-persistent")
 	storageBefore := r.storageSnapshot(primaryWatchedNamespace)
 
-	r.runCommand("helm", r.buildTargetUpgradeArgs(release, operatorNamespace, "namespace", watchCSV)...)
+	r.upgradeToCandidate(crds, "namespace", watchCSV)
 	r.waitForOperatorReady(operatorNamespace)
 	r.assertEKSCandidate(operatorNamespace)
 	r.assertStoragePreserved(primaryWatchedNamespace, storageBefore)
@@ -330,11 +293,10 @@ func (r *upgradeRunner) runNamespaceUpgradeScenario() {
 	r.deployMarkLogicCluster(secondaryWatchedNamespace, "ml-upgrade-post")
 	r.applyClusterManifest(unwatchedNamespace, "ml-upgrade-unwatched")
 	time.Sleep(cleanupProbeSleep)
-	if r.commandSucceeds("kubectl", "get", "statefulset", "node", "-n", unwatchedNamespace) {
+	if strings.TrimSpace(r.runCommand("kubectl", "get", "statefulset", "node", "-n", unwatchedNamespace, "--ignore-not-found", "-o", "name")) != "" {
 		r.testingT.Fatalf("unwatched namespace %s should not be reconciled, but statefulset/node was created", unwatchedNamespace)
 	}
 
-	r.appendCurrentNamespaces(e2eHelmCleanupNamespaces...)
 	r.runNamespaceE2ESuite(watchCSV)
 
 	r.testingT.Log("Namespace-scope upgrade scenario passed")
@@ -446,13 +408,13 @@ func (r *upgradeRunner) verifyClusterIsClean() {
 	}
 
 	for _, name := range operatorClusterRoles {
-		if r.commandSucceeds("kubectl", "get", "clusterrole", name) {
+		if strings.TrimSpace(r.runCommand("kubectl", "get", "clusterrole", name, "--ignore-not-found", "-o", "name")) != "" {
 			r.testingT.Fatalf("existing ClusterRole %s found; use a clean cluster first", name)
 		}
 	}
 
 	for _, name := range operatorClusterRoleBindings {
-		if r.commandSucceeds("kubectl", "get", "clusterrolebinding", name) {
+		if strings.TrimSpace(r.runCommand("kubectl", "get", "clusterrolebinding", name, "--ignore-not-found", "-o", "name")) != "" {
 			r.testingT.Fatalf("existing ClusterRoleBinding %s found; use a clean cluster first", name)
 		}
 	}
@@ -523,15 +485,6 @@ func (r *upgradeRunner) verifyTargetImageAvailable() {
 	}
 
 	r.testingT.Fatalf("target upgrade image %s is not available in a registry or local Docker cache; build/load the image first or rerun with a valid local image such as marklogic-operator-kubernetes:e2e-local", r.targetImageRef)
-}
-
-func (r *upgradeRunner) registerScenario(name, release, operatorNamespace string, namespaces ...string) {
-	r.current = scenarioState{
-		name:              name,
-		release:           release,
-		operatorNamespace: operatorNamespace,
-		namespaces:        append([]string{}, namespaces...),
-	}
 }
 
 func (r *upgradeRunner) appendCurrentNamespaces(namespaces ...string) {
@@ -659,18 +612,31 @@ func (r *upgradeRunner) uninstallRelease(release releaseRef) bool {
 	return true
 }
 
-func (r *upgradeRunner) adoptExistingCRDsForRelease(release, namespace string) {
-	for _, crd := range marklogicCRDs {
-		if !r.commandSucceeds("kubectl", "get", "crd", crd) {
-			continue
-		}
+func (r *upgradeRunner) startUpgradeScenario(scope, release, namespace string, workloads ...string) *upgradeCRDPlan {
+	r.testingT.Helper()
+	r.testingT.Logf("Starting %s-scope upgrade scenario with run-id %s", scope, r.runID)
+	plan, err := r.prepareUpgradeCRDs(release, namespace)
+	if err != nil {
+		r.testingT.Fatalf("upgrade CRD preflight: %v", err)
+	}
+	r.createScenarioNamespaces(scope, namespace, workloads...)
+	if err := r.adoptUpgradeCRDs(plan); err != nil {
+		r.testingT.Fatal(err)
+	}
+	r.current.release = release
+	r.installUpgradeBaseline(plan)
+	r.waitForOperatorReady(namespace)
+	return plan
+}
 
-		r.runCommand("kubectl", "label", "crd", crd, "app.kubernetes.io/managed-by=Helm", "--overwrite")
-		r.runCommand("kubectl", "annotate", "crd", crd,
-			"meta.helm.sh/release-name="+release,
-			"meta.helm.sh/release-namespace="+namespace,
-			"--overwrite",
-		)
+// Only schedule cleanup of namespaces this runner successfully created.
+func (r *upgradeRunner) createScenarioNamespaces(scope, namespace string, workloads ...string) {
+	r.createNamespace(namespace)
+	r.current = scenarioState{name: scope, operatorNamespace: namespace}
+	r.enableFailureDiagnosticsAndCleanup()
+	for _, name := range workloads {
+		r.createNamespace(name)
+		r.appendCurrentNamespaces(name)
 	}
 }
 
@@ -746,15 +712,12 @@ func (r *upgradeRunner) existingNamespaces(namespaces []string) []string {
 }
 
 func (r *upgradeRunner) namespaceExists(namespace string) bool {
-	cmd := exec.Command("kubectl", "get", "namespace", namespace, "--ignore-not-found", "-o", "name")
-	cmd.Dir = r.repoRoot
-	cmd.Env = os.Environ()
-	out, err := cmd.CombinedOutput()
+	out, err := r.execute(nil, false, "kubectl", "get", "namespace", namespace, "--ignore-not-found", "-o", "name")
 	if err != nil {
-		r.testingT.Logf("command failed while checking namespace %s existence: %s", namespace, strings.TrimSpace(string(out)))
+		r.testingT.Logf("command failed while checking namespace %s existence: %s", namespace, strings.TrimSpace(out))
 		return true
 	}
-	return strings.TrimSpace(string(out)) != ""
+	return strings.TrimSpace(out) != ""
 }
 
 func (r *upgradeRunner) applyClusterManifest(namespace, clusterName string) {
@@ -878,7 +841,7 @@ spec:
 }
 
 func (r *upgradeRunner) createNamespace(namespace string) {
-	r.runCommandAllowFailure("kubectl", "create", "namespace", namespace)
+	r.runCommand("kubectl", "create", "namespace", namespace)
 }
 
 func (r *upgradeRunner) runClusterE2ESuite() {
@@ -977,7 +940,7 @@ func (r *upgradeRunner) assertClusterResourcePresent(kind, name string) {
 }
 
 func (r *upgradeRunner) assertClusterResourceAbsent(kind, name string) {
-	if r.commandSucceeds("kubectl", "get", kind, name) {
+	if strings.TrimSpace(r.runCommand("kubectl", "get", kind, name, "--ignore-not-found", "-o", "name")) != "" {
 		r.testingT.Fatalf("expected %s/%s to be absent", kind, name)
 	}
 }
