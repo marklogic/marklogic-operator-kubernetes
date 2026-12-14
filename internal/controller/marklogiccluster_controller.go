@@ -25,6 +25,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -260,6 +261,7 @@ func (r *MarklogicClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ConfigMap{}, builder.WithPredicates(haproxyStatusHeartbeatPredicate())).
 		Owns(&appsv1.Deployment{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(haproxyPodToCluster)).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.dynamicPodToCluster), builder.WithPredicates(dynamicRoutingPodPredicate())).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.secretToClusters), builder.WithPredicates(secretRevisionPredicate())).
 		Complete(r)
 }
@@ -274,4 +276,52 @@ func haproxyPodToCluster(_ context.Context, obj client.Object) []reconcile.Reque
 		return nil
 	}
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: name}}}
+}
+
+// Two joined members may swap readiness between group observations without
+// changing the aggregate count. Watch the individual backend transitions too.
+func dynamicRoutingPodPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPod, _ := e.ObjectOld.(*corev1.Pod)
+			newPod, _ := e.ObjectNew.(*corev1.Pod)
+			before, after := k8sutil.ReadyDynamicBackendGroup(oldPod), k8sutil.ReadyDynamicBackendGroup(newPod)
+			return before != after || (before != "" && (oldPod.UID != newPod.UID ||
+				!reflect.DeepEqual(metav1.GetControllerOf(oldPod), metav1.GetControllerOf(newPod))))
+		},
+	}
+}
+
+// EnqueueRequestsFromMapFunc checks both versions on updates. The old version
+// maps loss of readiness and the new one maps recovery. Labels alone do not
+// establish ownership, especially after a same-name replacement.
+func (r *MarklogicClusterReconciler) dynamicPodToCluster(ctx context.Context, obj client.Object) []reconcile.Request {
+	pod, _ := obj.(*corev1.Pod)
+	name := k8sutil.ReadyDynamicBackendGroup(pod)
+	if name == "" {
+		return nil
+	}
+	owner := func(child, parent client.Object, apiVersion, kind string) bool {
+		ref := metav1.GetControllerOf(child)
+		if ref == nil || ref.Kind != kind || ref.APIVersion != apiVersion || ref.UID == "" || ref.Name == "" {
+			return false
+		}
+		key := client.ObjectKey{Namespace: pod.Namespace, Name: ref.Name}
+		if err := r.Get(ctx, key, parent); err != nil {
+			if !errors.IsNotFound(err) {
+				log.FromContext(ctx).Error(err, "Reading dynamic backend owner", "kind", kind, "key", key)
+			}
+			return false
+		}
+		return parent.GetUID() == ref.UID
+	}
+	sts := &appsv1.StatefulSet{}
+	group := &marklogicv1.MarklogicGroup{}
+	cluster := &marklogicv1.MarklogicCluster{}
+	if !owner(pod, sts, appsv1.SchemeGroupVersion.String(), "StatefulSet") || sts.Name != name ||
+		!owner(sts, group, marklogicv1.GroupVersion.String(), "MarklogicGroup") || group.Name != name || !group.Spec.IsDynamic ||
+		!owner(group, cluster, marklogicv1.GroupVersion.String(), "MarklogicCluster") {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(cluster)}}
 }

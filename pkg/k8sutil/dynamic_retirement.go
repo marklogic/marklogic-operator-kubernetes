@@ -106,6 +106,25 @@ func routableDynamicMember(host marklogicv1.DynamicHostStatus) bool {
 	return false
 }
 
+// ReadyDynamicBackendGroup identifies a potential routing change for the
+// cluster watch. Membership and recorded UID are checked when rendering.
+func ReadyDynamicBackendGroup(pod *corev1.Pod) string {
+	if pod == nil || pod.Labels["app.kubernetes.io/component"] != marklogicComponentDynamicHost ||
+		pod.UID == "" || pod.DeletionTimestamp != nil || !isPodLocallyReady(pod) {
+		return ""
+	}
+	group := pod.Labels["app.kubernetes.io/instance"]
+	if group == "" || pod.Name != fmt.Sprintf("%s-%d", group, podOrdinal(pod.Name)) {
+		return ""
+	}
+	for key, value := range getSelectorLabelsByComponent(group, true) {
+		if pod.Labels[key] != value {
+			return ""
+		}
+	}
+	return group
+}
+
 // Headless DNS publishes unready Pods. Require both a joined member and a
 // live, ready Pod with the same UID before adding the ordinal to either frontend.
 func unjoinedDynamicBackends(ctx context.Context, reader client.Reader, group *marklogicv1.MarklogicGroup, replicas int32) (map[int]bool, error) {
@@ -132,7 +151,7 @@ func unjoinedDynamicBackends(ctx context.Context, reader client.Reader, group *m
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		ordinal := podOrdinal(pod.Name)
-		if pod.UID != "" && members[pod.Name] == string(pod.UID) && pod.DeletionTimestamp == nil && isPodLocallyReady(pod) && pod.Name == fmt.Sprintf("%s-%d", group.Name, ordinal) {
+		if members[pod.Name] == string(pod.UID) && ReadyDynamicBackendGroup(pod) == group.Name {
 			delete(blocked, int(ordinal))
 		}
 	}
