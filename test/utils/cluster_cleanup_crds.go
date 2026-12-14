@@ -24,8 +24,11 @@ const (
 )
 
 // Keep the full spec, including fields unknown to this version of the Go client.
+// Use explicit wire fields here. Embedding TypeMeta alongside ObjectMeta makes
+// controller-gen discover this test snapshot as an additional API kind.
 type MarkLogicCRD struct {
-	metav1.TypeMeta   `json:",inline"`
+	APIVersion        string `json:"apiVersion"`
+	Kind              string `json:"kind"`
 	metav1.ObjectMeta `json:"metadata"`
 	Spec              map[string]any                                 `json:"spec"`
 	Status            apiextensionsv1.CustomResourceDefinitionStatus `json:"status"`

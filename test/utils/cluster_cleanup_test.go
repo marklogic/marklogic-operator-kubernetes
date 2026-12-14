@@ -139,6 +139,27 @@ func renderedCRDs(t *testing.T) string {
 	return b.String()
 }
 
+func TestCRDSnapshotPreservesWireFields(t *testing.T) {
+	// Explicit fields keep this snapshot out of controller-gen discovery.
+	want := MarkLogicCRD{
+		APIVersion: "apiextensions.k8s.io/v1",
+		Kind:       "CustomResourceDefinition",
+		ObjectMeta: metav1.ObjectMeta{Name: marklogicCRDs[0], UID: "original", ResourceVersion: "17"},
+	}
+	raw := fmt.Sprintf(`{"apiVersion":"%s","kind":"%s","metadata":{"name":"%s","uid":"original","resourceVersion":"17"},"spec":{"futureField":{"nested":true}}}`, want.APIVersion, want.Kind, want.Name)
+	var got MarkLogicCRD
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.APIVersion != want.APIVersion || got.Kind != want.Kind || got.Name != want.Name ||
+		got.UID != want.UID || got.ResourceVersion != want.ResourceVersion {
+		t.Fatal("CRD snapshot lost its API identity or metadata")
+	}
+	if field, ok := got.Spec["futureField"].(map[string]any); !ok || field["nested"] != true {
+		t.Fatal("CRD snapshot lost an unknown spec field")
+	}
+}
+
 func TestAdoptEmptyMarkLogicCRDs(t *testing.T) {
 	target, err := DecodeMarkLogicCRDs(renderedCRDs(t))
 	if err != nil {
