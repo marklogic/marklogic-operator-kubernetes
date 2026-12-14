@@ -32,10 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/e2e-framework/klient"
-	"sigs.k8s.io/e2e-framework/klient/k8s"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 	frameworkutils "sigs.k8s.io/e2e-framework/pkg/utils"
@@ -53,17 +50,6 @@ const (
 	resizeTargetSize   = "3Gi"
 	resizeWaitTimeout  = 15 * time.Minute
 )
-
-// resizeOutcome captures the per-namespace result for the final summary banner.
-type resizeOutcome struct {
-	namespace    string
-	initialSize  string
-	requestSize  string
-	observedSize string
-	phase        string
-	passed       bool
-	failReason   string
-}
 
 // TestVolumeResizeClusterScoped resizes PVCs in two namespaces concurrently
 // against the cluster-scoped operator and prints a clear pass/fail summary.
@@ -110,7 +96,7 @@ func TestVolumeResizeClusterScoped(t *testing.T) {
 
 	// ── Wait for node-0 in BOTH namespaces in parallel ────────────────────────
 	feature.Assess("MarkLogic pods Ready in both namespaces", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		client := c.Client()
+		client := c.Client().Resources().GetControllerRuntimeClient()
 		var wg sync.WaitGroup
 		errCh := make(chan error, len(resizeNamespaces))
 		for _, ns := range resizeNamespaces {
@@ -118,7 +104,7 @@ func TestVolumeResizeClusterScoped(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if err := utils.WaitForPod(ctx, t, client, ns, "node-0", 5*time.Minute, true); err != nil {
+				if err := utils.WaitForPodWithReader(ctx, t, client, ns, "node-0", 5*time.Minute, true); err != nil {
 					errCh <- fmt.Errorf("[%s] node-0 not ready: %w", ns, err)
 				}
 			}()
@@ -133,19 +119,26 @@ func TestVolumeResizeClusterScoped(t *testing.T) {
 
 	// ── Trigger resize and verify outcome in parallel ─────────────────────────
 	feature.Assess("PVCs resized to target size in both namespaces", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		client := c.Client()
+		client := c.Client().Resources().GetControllerRuntimeClient()
 
 		var (
 			wg       sync.WaitGroup
 			mu       sync.Mutex
-			outcomes = make([]resizeOutcome, 0, len(resizeNamespaces))
+			outcomes = make([]utils.ResizeOutcome, 0, len(resizeNamespaces))
 		)
 		for _, ns := range resizeNamespaces {
 			ns := ns
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				out := triggerAndWaitForResize(ctx, t, client, ns)
+				out := utils.ResizeAndWait(ctx, t, client, utils.ResizeRequest{
+					Cluster:     ctrlclient.ObjectKey{Namespace: ns, Name: resizeClusterName},
+					Group:       resizeGroupName,
+					ExtraPVC:    resizeExtraPVCName,
+					InitialSize: resizeInitialSize,
+					TargetSize:  resizeTargetSize,
+					Timeout:     resizeWaitTimeout,
+				})
 				mu.Lock()
 				outcomes = append(outcomes, out)
 				mu.Unlock()
@@ -156,9 +149,9 @@ func TestVolumeResizeClusterScoped(t *testing.T) {
 		printResizeSummary(t, "Volume Resize — Cluster-Scoped", outcomes)
 
 		for _, o := range outcomes {
-			if !o.passed {
-				dumpResizeDiagnostics(t, o.namespace)
-				t.Errorf("[%s] resize did NOT complete: %s", o.namespace, o.failReason)
+			if !o.Passed {
+				dumpResizeDiagnostics(t, o.Namespace)
+				t.Errorf("[%s] resize did NOT complete: %s", o.Namespace, o.FailReason)
 			}
 		}
 		return ctx
@@ -246,136 +239,6 @@ func createResizeNamespaceAndCluster(ctx context.Context, t *testing.T, client c
 	return nil
 }
 
-// triggerAndWaitForResize patches the cluster persistence size to the target
-// value and polls until either the MarklogicGroup VolumeResizeStatus reports
-// Completed (and the PVC capacity matches) or the timeout elapses.
-func triggerAndWaitForResize(ctx context.Context, t *testing.T, client klient.Client, ns string) resizeOutcome {
-	out := resizeOutcome{namespace: ns, initialSize: resizeInitialSize, requestSize: resizeTargetSize}
-
-	templatePrefixes := map[string]string{
-		"datadir":          "datadir-" + resizeGroupName + "-",
-		resizeExtraPVCName: resizeExtraPVCName + "-" + resizeGroupName + "-",
-	}
-
-	// Capture current capacities for the per-namespace summary.
-	if sizes, err := minPVCCapacityByTemplate(ctx, client, ns, templatePrefixes); err == nil {
-		out.initialSize = formatTemplateSizes(sizes)
-	}
-
-	// Patch both datadir and additional volume template target sizes.
-	patch := []byte(fmt.Sprintf(`{"spec":{"persistence":{"size":"%s"},"additionalVolumeClaimTemplates":[{"metadata":{"name":"%s"},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"%s"}}}}]}}`,
-		resizeTargetSize, resizeExtraPVCName, resizeTargetSize))
-	cluster := &marklogicv1.MarklogicCluster{
-		ObjectMeta: metav1.ObjectMeta{Name: resizeClusterName, Namespace: ns},
-	}
-	if err := client.Resources(ns).Patch(ctx, cluster, k8s.Patch{PatchType: types.MergePatchType, Data: patch}); err != nil {
-		out.failReason = fmt.Sprintf("patch cluster: %v", err)
-		return out
-	}
-	t.Logf("[%s] patched MarklogicCluster persistence.size + additionalVolumeClaimTemplates[%s].storage → %s", ns, resizeExtraPVCName, resizeTargetSize)
-
-	// Poll until Completed or timeout.
-	deadline := time.Now().Add(resizeWaitTimeout)
-	for time.Now().Before(deadline) {
-		grp := &marklogicv1.MarklogicGroup{}
-		if err := client.Resources(ns).Get(ctx, resizeGroupName, ns, grp); err != nil {
-			time.Sleep(10 * time.Second)
-			continue
-		}
-		if grp.Status.VolumeResizeStatus != nil {
-			out.phase = string(grp.Status.VolumeResizeStatus.Phase)
-		}
-		sizes, _ := minPVCCapacityByTemplate(ctx, client, ns, templatePrefixes)
-		out.observedSize = formatTemplateSizes(sizes)
-
-		// Success criteria: phase=Completed AND every target PVC family reaches the target.
-		if out.phase == string(marklogicv1.VolumeResizePhaseCompleted) &&
-			templateSizeEquals(sizes, "datadir", resizeTargetSize) &&
-			templateSizeEquals(sizes, resizeExtraPVCName, resizeTargetSize) {
-			out.passed = true
-			return out
-		}
-		// Hard-fail criteria: phase=Failed.
-		if out.phase == string(marklogicv1.VolumeResizePhaseFailed) {
-			out.failReason = fmt.Sprintf("phase=Failed reason=%s msg=%s",
-				grp.Status.VolumeResizeStatus.Reason, grp.Status.VolumeResizeStatus.Message)
-			return out
-		}
-		t.Logf("[%s] resize in progress: phase=%s observed=%s target=%s", ns, out.phase, out.observedSize, resizeTargetSize)
-		time.Sleep(15 * time.Second)
-	}
-	out.failReason = fmt.Sprintf("timeout after %s (last phase=%s observed=%s)", resizeWaitTimeout, out.phase, out.observedSize)
-	return out
-}
-
-// minPVCCapacityByTemplate returns the smallest .status.capacity.storage for
-// each tracked PVC template prefix in the namespace.
-func minPVCCapacityByTemplate(ctx context.Context, client klient.Client, ns string, templatePrefixes map[string]string) (map[string]string, error) {
-	pvcs := &corev1.PersistentVolumeClaimList{}
-	if err := client.Resources(ns).List(ctx, pvcs); err != nil {
-		return nil, err
-	}
-	minByTemplate := make(map[string]*resource.Quantity, len(templatePrefixes))
-	for i := range pvcs.Items {
-		pvc := &pvcs.Items[i]
-		matchedTemplate := ""
-		for templateName, prefix := range templatePrefixes {
-			if strings.HasPrefix(pvc.Name, prefix) {
-				matchedTemplate = templateName
-				break
-			}
-		}
-		if matchedTemplate == "" {
-			continue
-		}
-		q, ok := pvc.Status.Capacity[corev1.ResourceStorage]
-		if !ok {
-			continue
-		}
-		min := minByTemplate[matchedTemplate]
-		if min == nil || q.Cmp(*min) < 0 {
-			qq := q.DeepCopy()
-			minByTemplate[matchedTemplate] = &qq
-		}
-	}
-	out := make(map[string]string, len(templatePrefixes))
-	for templateName := range templatePrefixes {
-		if minByTemplate[templateName] == nil {
-			return nil, fmt.Errorf("no PVC capacity reported yet for template %s", templateName)
-		}
-		out[templateName] = minByTemplate[templateName].String()
-	}
-	return out, nil
-}
-
-func templateSizeEquals(sizes map[string]string, templateName, target string) bool {
-	if sizes == nil {
-		return false
-	}
-	current, ok := sizes[templateName]
-	if !ok {
-		return false
-	}
-	return sizesEqual(current, target)
-}
-
-func formatTemplateSizes(sizes map[string]string) string {
-	if sizes == nil {
-		return ""
-	}
-	return fmt.Sprintf("datadir=%s %s=%s", sizes["datadir"], resizeExtraPVCName, sizes[resizeExtraPVCName])
-}
-
-// sizesEqual compares two storage size strings (e.g. "3Gi" == "3072Mi").
-func sizesEqual(a, b string) bool {
-	qa, errA := resource.ParseQuantity(a)
-	qb, errB := resource.ParseQuantity(b)
-	if errA != nil || errB != nil {
-		return false
-	}
-	return qa.Cmp(qb) == 0
-}
-
 // dumpResizeDiagnostics prints, for a failing namespace, the resources most
 // likely to explain why the resize did not complete: PVCs, the StatefulSet,
 // the MarklogicCluster + MarklogicGroup CRs, recent Kubernetes events in the
@@ -419,19 +282,19 @@ func operatorLogLinesForNamespace(logs, ns string, limit int) []string {
 
 // printResizeSummary prints an easy-to-read banner describing each namespace's
 // outcome. Designed to stand out in CI log scrollback.
-func printResizeSummary(t *testing.T, title string, outcomes []resizeOutcome) {
+func printResizeSummary(t *testing.T, title string, outcomes []utils.ResizeOutcome) {
 	t.Helper()
 	line := strings.Repeat("=", 78)
 	t.Logf("\n%s\n  %s — RESULT SUMMARY\n%s", line, title, line)
 	for _, o := range outcomes {
 		status := "✅ PASS"
-		if !o.passed {
+		if !o.Passed {
 			status = "❌ FAIL"
 		}
 		t.Logf("  [%-12s] %s  initial=%-6s  requested=%-6s  observed=%-6s  phase=%s",
-			o.namespace, status, o.initialSize, o.requestSize, o.observedSize, o.phase)
-		if !o.passed && o.failReason != "" {
-			t.Logf("                    reason: %s", o.failReason)
+			o.Namespace, status, o.InitialSize, o.RequestSize, o.ObservedSize, o.Phase)
+		if !o.Passed && o.FailReason != "" {
+			t.Logf("                    reason: %s", o.FailReason)
 		}
 	}
 	t.Logf("%s\n", line)

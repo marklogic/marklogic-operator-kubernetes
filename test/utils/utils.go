@@ -33,6 +33,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/e2e-framework/klient"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/utils"
@@ -256,6 +257,12 @@ func GetProjectDir() (string, error) {
 //   - WaitForPod(ctx, t, client, ns, name, timeout) // waits for Running only
 //   - WaitForPod(ctx, t, client, ns, name, timeout, true) // waits for Running + Ready
 func WaitForPod(ctx context.Context, t *testing.T, client klient.Client, namespace, podName string, timeout time.Duration, checkReady ...bool) error {
+	return WaitForPodWithReader(ctx, t, client.Resources(namespace).GetControllerRuntimeClient(), namespace, podName, timeout, checkReady...)
+}
+
+// WaitForPodWithReader lets parallel workers use explicit keys without changing
+// the namespace on a shared e2e-framework client.
+func WaitForPodWithReader(ctx context.Context, t *testing.T, reader ctrlclient.Reader, namespace, podName string, timeout time.Duration, checkReady ...bool) error {
 	// Default to checking only Running phase
 	waitForReady := false
 	if len(checkReady) > 0 {
@@ -285,7 +292,7 @@ func WaitForPod(ctx context.Context, t *testing.T, client klient.Client, namespa
 		t.Logf("Waiting for pod %s in namespace %s to be %s", podName, namespace, statusMsg)
 		p := utils.RunCommand("kubectl get pods --namespace " + namespace)
 		t.Logf("Kubernetes Pods: %s", p.Result())
-		err := client.Resources(namespace).Get(ctx, podName, namespace, pod)
+		err := reader.Get(ctx, ctrlclient.ObjectKey{Namespace: namespace, Name: podName}, pod)
 
 		if err == nil {
 			if pod.DeletionTimestamp != nil {
