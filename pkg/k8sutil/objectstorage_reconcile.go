@@ -167,6 +167,9 @@ func (cc *ClusterContext) newBootstrapCredentialClient(ctx context.Context, clus
 	if err != nil {
 		return nil, err
 	}
+	if err := verifyBootstrapService(ctx, cc.objectStorageReader(), cluster); err != nil {
+		return nil, err
+	}
 	username, password, err := cc.readBootstrapAdminCredentials(ctx, cluster)
 	if err != nil {
 		return nil, err
@@ -185,6 +188,32 @@ func (cc *ClusterContext) newBootstrapCredentialClient(ctx context.Context, clus
 		return nil, err
 	}
 	return credentialClient, nil
+}
+
+// Credential reconciliation also runs after a core reconciliation error. A
+// same-named bootstrap group can belong to another cluster in this namespace.
+// Check the live owner chain before authenticating to its DNS name.
+func verifyBootstrapService(ctx context.Context, reader client.Reader, cluster *marklogicv1.MarklogicCluster) error {
+	for _, spec := range cluster.Spec.MarkLogicGroups {
+		if spec == nil || !spec.IsBootstrap {
+			continue
+		}
+		key := client.ObjectKey{Namespace: cluster.Namespace, Name: spec.Name}
+		group := &marklogicv1.MarklogicGroup{}
+		if err := reader.Get(ctx, key, group); err != nil || group.DeletionTimestamp != nil ||
+			group.UID == "" || !metav1.IsControlledBy(group, cluster) || group.Spec.Name != spec.Name ||
+			group.Spec.IsDynamic || group.Spec.BootstrapHost != "" {
+			return &bootstrapPrerequisiteError{message: "the bootstrap group is missing or its ownership cannot be verified."}
+		}
+		svc := &corev1.Service{}
+		if err := reader.Get(ctx, key, svc); err != nil || svc.DeletionTimestamp != nil ||
+			!metav1.IsControlledBy(svc, group) || svc.Spec.ClusterIP != corev1.ClusterIPNone ||
+			!equality.Semantic.DeepEqual(svc.Spec.Selector, getSelectorLabels(spec.Name)) {
+			return &bootstrapPrerequisiteError{message: "the bootstrap headless Service or its ownership cannot be verified."}
+		}
+		return nil
+	}
+	return &bootstrapPrerequisiteError{message: "the bootstrap group is not defined."}
 }
 
 func bootstrapManagementEndpoint(cluster *marklogicv1.MarklogicCluster) (string, bool, error) {

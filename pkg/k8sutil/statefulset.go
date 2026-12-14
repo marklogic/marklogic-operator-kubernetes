@@ -166,8 +166,6 @@ func (oc *OperatorContext) ReconcileStatefulset() (reconcile.Result, error) {
 			patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
 			patch.IgnoreField("kind"))
 	}
-	logger.Info("Patch Diff:", "Diff", patchDiff.String())
-	logger.Info("statefulSetDef Spec:", "Spec", statefulSetDef.Spec.Replicas)
 	if err != nil {
 		logger.Error(err, "Error calculating patch")
 		return result.Error(err).Output()
@@ -198,7 +196,7 @@ func (oc *OperatorContext) ReconcileStatefulset() (reconcile.Result, error) {
 		if err != nil {
 			logger.Error(err, "Error getting pods for statefulset")
 		}
-		logger.Info("Pods in statefulSet: ", "Pods", pods.Items)
+		logger.Info("Pods in statefulSet", "count", len(pods.Items))
 	}
 
 	patchClient := client.MergeFrom(oc.MarklogicGroup.DeepCopy())
@@ -529,6 +527,9 @@ func (oc *OperatorContext) GetStatefulSet(namespace string, stateful string) (*a
 	err := oc.Client.Get(oc.Ctx, client.ObjectKey{Namespace: namespace, Name: stateful}, statefulInfo)
 	if err != nil {
 		logger.Info("MarkLogic statefulSet get action failed")
+		return nil, err
+	}
+	if err := oc.verifyGroupResource(statefulInfo, "StatefulSet"); err != nil {
 		return nil, err
 	}
 	logger.Info("MarkLogic statefulSet get action was successful")

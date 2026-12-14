@@ -138,6 +138,10 @@ func markLogicGroupCreateUpdateDeletePredicate() predicate.Predicate {
 				}
 				oldObj := e.ObjectOld.(*marklogicv1.MarklogicGroup)
 				newObj := e.ObjectNew.(*marklogicv1.MarklogicGroup)
+				// A dynamic group's finalizer delays the delete event until cleanup runs.
+				if newObj.Spec.IsDynamic && oldObj.DeletionTimestamp == nil && newObj.DeletionTimestamp != nil {
+					return true
+				}
 				if !reflect.DeepEqual(oldObj.Spec, newObj.Spec) {
 					return true // Reconcile if the spec has changed
 				}

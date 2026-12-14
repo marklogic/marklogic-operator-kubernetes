@@ -228,9 +228,8 @@ func TestHAProxyPathBasedEnabled(t *testing.T) {
 		service := fmt.Sprintf("marklogic-haproxy.%s.svc.cluster.local", haProxyPathNS)
 		requests := startRequestLoop(t, haProxyPathNS, "ml-0", mlContainerName,
 			fmt.Sprintf("http://%s:%d/adminUI", service, cr.Spec.HAProxy.FrontendPort), adminUsername, adminPassword)
-		// The Service publishes only the frontend port, so the TCP `listen` port is reached
-		// through one replica's pod IP; the reload still replaces that replica's worker.
-		connection := startLongLivedConnection(t, haProxyPathNS, "ml-0", mlContainerName, podSnapshot[0].Status.PodIP, 8011)
+		// Reach the TCP listener through the same Service as HTTP clients.
+		connection := startLongLivedConnection(t, haProxyPathNS, "ml-0", mlContainerName, service, 8011)
 		time.Sleep(5 * time.Second)
 		if answered, problem := connection.exchanges(); answered == 0 || problem != "" {
 			t.Fatalf("the long-lived connection does not work before the reload: answered=%d problem=%q", answered, problem)
@@ -341,6 +340,22 @@ func TestHAProxyPathBasedEnabled(t *testing.T) {
 		}
 		if committedHAProxyConfig(ctx, t, kube, haProxyPathNS) != committed {
 			t.Fatal("a failed activation replaced the committed ConfigMap")
+		}
+		svc := &corev1.Service{}
+		if err := kube.Get(ctx, "marklogic-haproxy", haProxyPathNS, svc); err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, port := range svc.Spec.Ports {
+			if port.Port == conflictPort {
+				t.Fatal("a failed activation published its port on the Service")
+			}
+			if port.Port == 8011 && port.TargetPort.IntValue() == 8011 {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("rollback lost the committed TCP listener on the Service")
 		}
 		waitPodsRun(ctx, t, kube, haProxyPathNS, committed)
 

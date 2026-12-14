@@ -113,7 +113,27 @@ const (
 	osCluster   = "ml"
 )
 
+func bootstrapFixture(cluster *marklogicv1.MarklogicCluster) (*marklogicv1.MarklogicGroup, *corev1.Service) {
+	cc := &ClusterContext{}
+	group := cc.GenerateMarkLogicGroupDef(cluster, 0, generateMarkLogicGroupParams(cluster, 0, generateMarkLogicClusterParams(cluster)))
+	group.UID = "bootstrap-uid"
+	svc := generateServiceDef(generateObjectMeta(group.Name, group.Namespace, nil, nil), marklogicServerAsOwner(group), generateServiceParams(group))
+	return group, svc
+}
+
 func newOSHarness(t *testing.T, mutate func(*marklogicv1.MarklogicCluster)) *osHarness {
+	t.Helper()
+	h := newOSHarnessWithoutBootstrap(t, mutate)
+	group, svc := bootstrapFixture(h.cluster())
+	for _, obj := range []client.Object{group, svc} {
+		if err := h.c.Create(context.Background(), obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return h
+}
+
+func newOSHarnessWithoutBootstrap(t *testing.T, mutate func(*marklogicv1.MarklogicCluster)) *osHarness {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{marklogicv1.AddToScheme, corev1.AddToScheme, appsv1.AddToScheme, networkingv1.AddToScheme, rbacv1.AddToScheme} {

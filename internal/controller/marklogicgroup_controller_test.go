@@ -45,6 +45,47 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 )
 
+func TestDynamicGroupDeletionWatch(t *testing.T) {
+	group := &marklogicv1.MarklogicGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "enode", Namespace: "test", Finalizers: []string{"marklogic.progress.com/dynamic-group-cleanup"}},
+		Spec:       marklogicv1.MarklogicGroupSpec{IsDynamic: true},
+	}
+	scheme := runtime.NewScheme()
+	if err := marklogicv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(group).Build()
+	if err := c.Delete(context.Background(), group.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	deleting := &marklogicv1.MarklogicGroup{}
+	if err := c.Get(context.Background(), ctrlclient.ObjectKeyFromObject(group), deleting); err != nil {
+		t.Fatal(err)
+	}
+	if deleting.DeletionTimestamp == nil {
+		t.Fatal("expected deletion to wait for the dynamic group finalizer")
+	}
+	filter := markLogicGroupCreateUpdateDeletePredicate()
+	if !filter.Update(event.UpdateEvent{ObjectOld: group, ObjectNew: deleting}) {
+		t.Fatal("the start of deletion must enqueue dynamic group cleanup")
+	}
+	for _, before := range []*marklogicv1.MarklogicGroup{group, deleting} {
+		after := before.DeepCopy()
+		after.Status.Replicas++
+		if filter.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after}) {
+			t.Fatal("a status-only update must not enqueue the group, even during deletion")
+		}
+	}
+	static := group.DeepCopy()
+	static.Spec.IsDynamic = false
+	static.Finalizers = []string{"example.com/external-cleanup"}
+	terminating := static.DeepCopy()
+	terminating.DeletionTimestamp = deleting.DeletionTimestamp
+	if filter.Update(event.UpdateEvent{ObjectOld: static, ObjectNew: terminating}) {
+		t.Fatal("a static group does not need dynamic finalizer cleanup")
+	}
+}
+
 func TestVolumeAttributesClassPVCWatch(t *testing.T) {
 	scheme := runtime.NewScheme()
 	for _, register := range []func(*runtime.Scheme) error{marklogicv1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme} {

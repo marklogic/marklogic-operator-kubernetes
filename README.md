@@ -78,6 +78,18 @@ kubectl get crd | grep 'marklogic'
 `helm upgrade` updates the CRDs, RBAC and operator in place; StatefulSets, PVCs and data are
 preserved. Review the following before upgrading, because some existing pods are restarted:
 
+* **Check both image tags.** Reusing old Helm values can keep the manager and HAProxy
+  installer on 1.3.x. Verify `controllerManager.manager.image.tag` and any
+  `controllerManager.manager.haproxyReloaderImage` override in the rendered Deployment.
+* **Review the HAProxy Service ports.** The Service now publishes the configured TCP
+  and group-specific listeners. If you changed the Service to NodePort or LoadBalancer,
+  review external access rules before upgrading. A port-based app server with
+  `port: 18000` and `targetPort: 8000` receives traffic on HAProxy port 18000.
+  HAProxy then connects to MarkLogic on port 8000.
+* **Check group names ending in `-cluster`.** The Service named exactly like the group
+  must have `clusterIP: None` for Pod DNS. If an older operator assigned it an IP,
+  schedule a controlled replacement of that Service. The operator reports the conflict
+  and leaves the existing Service intact. Keep the separate `<group>-cluster` client Service.
 * **HAProxy pods roll once.** Every HAProxy Deployment gains the hot-reload init container and
   sidecar (see [HAProxy configuration hot reload](#haproxy-configuration-hot-reload)). The init
   container image defaults to the operator image, so HAProxy pods also roll on every later operator

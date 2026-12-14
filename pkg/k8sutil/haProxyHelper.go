@@ -58,6 +58,7 @@ func (c *HAProxyConfig) excluded(group string, ordinal int) bool {
 
 type FrontEndConfig struct {
 	FrontendName string
+	PortName     string
 	IsPathBased  bool
 	Port         int
 	TargetPort   int
@@ -85,6 +86,13 @@ type TCPConfig struct {
 	GroupName  string
 }
 
+func listenerKey(port, targetPort int32) string {
+	if targetPort == 0 || targetPort == port {
+		return fmt.Sprintf("%d", port)
+	}
+	return fmt.Sprintf("%d-%d", port, targetPort)
+}
+
 func generateHAProxyConfig(ctx context.Context, cr *marklogicv1.MarklogicCluster) *HAProxyConfig {
 	logger := log.FromContext(ctx)
 	logger.Info("Generating HAProxy configuration")
@@ -96,8 +104,12 @@ func generateHAProxyConfig(ctx context.Context, cr *marklogicv1.MarklogicCluster
 	groups := cr.Spec.MarkLogicGroups
 	config.IsPathBased = *cr.Spec.HAProxy.PathBasedRouting
 	for _, group := range groups {
-		if group.HAProxy != nil && !group.HAProxy.Enabled {
+		if group == nil || group.HAProxy != nil && !group.HAProxy.Enabled {
 			continue
+		}
+		replicas := 0
+		if group.Replicas != nil {
+			replicas = int(*group.Replicas)
 		}
 
 		if !config.IsPathBased && group.HAProxy != nil && group.HAProxy.PathBasedRouting != nil && *group.HAProxy.PathBasedRouting {
@@ -121,19 +133,14 @@ func generateHAProxyConfig(ctx context.Context, cr *marklogicv1.MarklogicCluster
 				if tcpPort.TargetPort == 0 {
 					targetPort = int(tcpPort.Port)
 				}
-				var key string
-				if int(tcpPort.Port) == targetPort {
-					key = fmt.Sprintf("%d", tcpPort.Port)
-				} else {
-					key = fmt.Sprintf("%d-%d", tcpPort.Port, targetPort)
-				}
+				key := listenerKey(tcpPort.Port, tcpPort.TargetPort)
 				tcpConfig := TCPConfig{
 					TcpName:    key,
 					Port:       int(tcpPort.Port),
 					TargetPort: targetPort,
 					PortName:   tcpPort.Name,
 					PodName:    group.Name,
-					Replicas:   int(*group.Replicas),
+					Replicas:   replicas,
 					GroupName:  group.Name,
 				}
 				tcpMap[key] = append(tcpMap[key], tcpConfig)
@@ -156,11 +163,7 @@ func generateHAProxyConfig(ctx context.Context, cr *marklogicv1.MarklogicCluster
 			}
 			var key string
 			if !groupPathBased {
-				if int(appServer.Port) == targetPort {
-					key = fmt.Sprintf("%d", appServer.Port)
-				} else {
-					key = fmt.Sprintf("%d-%d", appServer.Port, targetPort)
-				}
+				key = listenerKey(appServer.Port, appServer.TargetPort)
 			} else {
 				// Keep simple paths readable. Encode nested paths without losing
 				// separators and keep '~' out of HAProxy identifiers.
@@ -179,6 +182,7 @@ func generateHAProxyConfig(ctx context.Context, cr *marklogicv1.MarklogicCluster
 				if _, exists := frontendMap[key]; !exists {
 					frontend := FrontEndConfig{
 						FrontendName: frontendName,
+						PortName:     appServer.Name,
 						IsPathBased:  groupPathBased,
 						Port:         int(appServer.Port),
 						TargetPort:   targetPort,
@@ -193,7 +197,7 @@ func generateHAProxyConfig(ctx context.Context, cr *marklogicv1.MarklogicCluster
 				Port:        int(appServer.Port),
 				TargetPort:  targetPort,
 				Path:        appServer.Path,
-				Replicas:    int(*group.Replicas),
+				Replicas:    replicas,
 				IsPathBased: groupPathBased,
 			}
 			backendMap[key] = append(backendMap[key], backend)

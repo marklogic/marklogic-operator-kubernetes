@@ -76,6 +76,9 @@ func (cc *ClusterContext) ReconcileNetworkPolicy() result.ReconcileResult {
 		}
 	} else {
 		logger.Info("MarkLogic NetworkPolicy already exists")
+		if err := cc.verifyClusterResource(currentNetworkPolicy); err != nil {
+			return result.Error(err)
+		}
 		patchDiff, err := patch.DefaultPatchMaker.Calculate(currentNetworkPolicy, networkPolicyDef,
 			patch.IgnoreStatusFields(),
 			patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
@@ -86,7 +89,10 @@ func (cc *ClusterContext) ReconcileNetworkPolicy() result.ReconcileResult {
 		}
 		if !patchDiff.IsEmpty() {
 			logger.Info("MarkLogic NetworkPolicy spec is different from the input NetworkPolicy spec, updating the NetworkPolicy")
-			err := cc.Client.Update(cc.Ctx, networkPolicyDef)
+			currentNetworkPolicy.Spec = networkPolicyDef.Spec
+			currentNetworkPolicy.Labels = networkPolicyDef.Labels
+			currentNetworkPolicy.Annotations = networkPolicyDef.Annotations
+			err := cc.Client.Update(cc.Ctx, currentNetworkPolicy)
 			if err != nil {
 				logger.Error(err, "Error updating NetworkPolicy")
 				return result.Error(err)

@@ -17,6 +17,10 @@ func generateIngressDef(ingressMeta metav1.ObjectMeta, ownerRef metav1.OwnerRefe
 	pathType := networkingv1.PathTypePrefix
 	var ingressRules []networkingv1.IngressRule
 	for _, appServer := range cr.Spec.HAProxy.AppServers {
+		port := appServer.Port
+		if routing := cr.Spec.HAProxy.PathBasedRouting; routing != nil && *routing {
+			port = cr.Spec.HAProxy.FrontendPort
+		}
 		ingressRules = append(ingressRules, networkingv1.IngressRule{
 			Host: cr.Spec.HAProxy.Ingress.Host,
 			IngressRuleValue: networkingv1.IngressRuleValue{
@@ -28,7 +32,7 @@ func generateIngressDef(ingressMeta metav1.ObjectMeta, ownerRef metav1.OwnerRefe
 								Service: &networkingv1.IngressServiceBackend{
 									Name: "marklogic-haproxy",
 									Port: networkingv1.ServiceBackendPort{
-										Number: cr.Spec.HAProxy.FrontendPort,
+										Number: port,
 									},
 								},
 							},
@@ -41,8 +45,10 @@ func generateIngressDef(ingressMeta metav1.ObjectMeta, ownerRef metav1.OwnerRefe
 	ingressRules = append(ingressRules, cr.Spec.HAProxy.Ingress.AdditionalHosts...)
 
 	ingressSpec := networkingv1.IngressSpec{
-		IngressClassName: &cr.Spec.HAProxy.Ingress.IngressClassName,
-		Rules:            ingressRules,
+		Rules: ingressRules,
+	}
+	if cr.Spec.HAProxy.Ingress.IngressClassName != "" {
+		ingressSpec.IngressClassName = &cr.Spec.HAProxy.Ingress.IngressClassName
 	}
 	if cr.Spec.HAProxy.Ingress.TLS != nil {
 		ingressSpec.TLS = cr.Spec.HAProxy.Ingress.TLS
@@ -104,6 +110,9 @@ func (cc *ClusterContext) ReconcileIngress() result.ReconcileResult {
 		}
 	} else {
 		logger.Info("MarkLogic Ingress already exists")
+		if err := cc.verifyClusterResource(currentIngress); err != nil {
+			return result.Error(err)
+		}
 		patchDiff, err := patch.DefaultPatchMaker.Calculate(currentIngress, ingressDef,
 			patch.IgnoreStatusFields(),
 			patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
@@ -114,7 +123,10 @@ func (cc *ClusterContext) ReconcileIngress() result.ReconcileResult {
 		}
 		if !patchDiff.IsEmpty() {
 			logger.Info("MarkLogic Ingress spec is different from the input Ingress spec, updating the Ingress")
-			err := cc.Client.Update(cc.Ctx, ingressDef)
+			currentIngress.Spec = ingressDef.Spec
+			currentIngress.Labels = ingressDef.Labels
+			currentIngress.Annotations = ingressDef.Annotations
+			err := cc.Client.Update(cc.Ctx, currentIngress)
 			if err != nil {
 				logger.Error(err, "Error updating Ingress")
 				return result.Error(err)

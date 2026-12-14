@@ -45,7 +45,9 @@ func (oc *OperatorContext) ReconcileConfigMap() result.ReconcileResult {
 			return result.Error(err)
 		}
 	} else {
-		// ConfigMap exists, check if it needs to be updated
+		if err := oc.verifyGroupResource(configmap, "ConfigMap"); err != nil {
+			return result.Error(err)
+		}
 		desiredConfigMap := oc.generateConfigMapDef(objectMeta, marklogicServerAsOwner(cr))
 		if err := oc.updateConfigMapIfNeeded(configmap, desiredConfigMap, "MarkLogic ConfigMap"); err != nil {
 			return result.Error(err)

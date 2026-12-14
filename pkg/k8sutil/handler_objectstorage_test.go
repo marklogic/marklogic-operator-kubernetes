@@ -155,13 +155,30 @@ func failCreateOf[T client.Object](err error) func(client.Object) error {
 
 func TestClusterHandlerHappyPathAppliesObjectStorageAfterGroups(t *testing.T) {
 	t.Parallel()
-	h := handlerHarness(t, nil)
+	h := newOSHarnessWithoutBootstrap(t, func(c *marklogicv1.MarklogicCluster) { c.Spec.ObjectStorage.Azure = nil })
+	h.setSecret("aws-creds", "aws-uid-1", awsMaterial("1"))
 	res, err := h.context().ReconsileMarklogicClusterHandler()
-	if err != nil || res.RequeueAfter != 0 {
-		t.Fatalf("unexpected result %+v, %v", res, err)
+	if err != nil || res.RequeueAfter != objectStorageBootstrapRetry || h.creds.probes != 0 {
+		t.Fatalf("must await the group's governing Service, got %+v, %v", res, err)
 	}
-	if !h.groupExists("dnode") {
-		t.Fatalf("core group reconciliation should have run")
+	assertPhase(t, h.entry(providerAWS), marklogicv1.ObjectStoragePhasePending, marklogicv1.ObjectStorageReasonBootstrapNotReady)
+	// The fake API server does not assign a UID on Create.
+	group := &marklogicv1.MarklogicGroup{}
+	if err := h.c.Get(t.Context(), client.ObjectKey{Namespace: osNamespace, Name: "dnode"}, group); err != nil {
+		t.Fatal(err)
+	}
+	group.UID = "new-group"
+	if err := h.c.Update(t.Context(), group); err != nil {
+		t.Fatal(err)
+	}
+	oc := &OperatorContext{Ctx: t.Context(), Client: h.c, MarklogicGroup: group}
+	if step := oc.ReconcileServices(); step.Completed() {
+		_, err := step.Output()
+		t.Fatalf("creating bootstrap Service: %v", err)
+	}
+	res, err = h.context().ReconsileMarklogicClusterHandler()
+	if err != nil || res.RequeueAfter != 0 || h.creds.probes != 1 || len(h.creds.aws) != 1 {
+		t.Fatalf("expected one application after bootstrap, got %+v, %v", res, err)
 	}
 	assertPhase(t, h.entry(providerAWS), marklogicv1.ObjectStoragePhaseApplied, "")
 }
@@ -169,7 +186,8 @@ func TestClusterHandlerHappyPathAppliesObjectStorageAfterGroups(t *testing.T) {
 func TestClusterHandlerServiceAccountFailureStillEvaluatesObjectStorage(t *testing.T) {
 	t.Parallel()
 	failure := errors.New("serviceaccount create failed")
-	h := handlerHarness(t, func(c *marklogicv1.MarklogicCluster) { c.Spec.ServiceAccountName = "workload" })
+	h := newOSHarnessWithoutBootstrap(t, func(c *marklogicv1.MarklogicCluster) { c.Spec.ServiceAccountName = "workload" })
+	h.setSecret("aws-creds", "aws-uid-1", awsMaterial("1"))
 	h.createErr = failCreateOf[*corev1.ServiceAccount](failure)
 
 	res, err := h.context().ReconsileMarklogicClusterHandler()
@@ -179,7 +197,11 @@ func TestClusterHandlerServiceAccountFailureStillEvaluatesObjectStorage(t *testi
 	if h.groupExists("dnode") {
 		t.Fatalf("existing prerequisite ordering must be preserved: groups are not created after a service account failure")
 	}
-	assertPhase(t, h.entry(providerAWS), marklogicv1.ObjectStoragePhaseApplied, "")
+	assertPhase(t, h.entry(providerAWS), marklogicv1.ObjectStoragePhasePending, marklogicv1.ObjectStorageReasonBootstrapNotReady)
+	assertPhase(t, h.entry(providerAzure), marklogicv1.ObjectStoragePhaseFailed, marklogicv1.ObjectStorageReasonSecretNotFound)
+	if h.creds.probes != 0 {
+		t.Fatal("must not authenticate to an unverified bootstrap")
+	}
 }
 
 func TestClusterHandlerAdminSecretFailureStillPersistsResolutionFailures(t *testing.T) {
@@ -203,7 +225,7 @@ func TestClusterHandlerAdminSecretFailureStillPersistsResolutionFailures(t *test
 func TestClusterHandlerGroupFailureDoesNotSkipObjectStorage(t *testing.T) {
 	t.Parallel()
 	failure := errors.New("group create failed")
-	h := handlerHarness(t, nil)
+	h := handlerHarness(t, withAdditionalGroup)
 	h.createErr = failCreateOf[*marklogicv1.MarklogicGroup](failure)
 
 	_, err := h.context().ReconsileMarklogicClusterHandler()
@@ -246,7 +268,7 @@ func TestClusterHandlerObjectStorageFailureDoesNotGateGroups(t *testing.T) {
 func TestClusterHandlerCoreErrorTakesPrecedenceOverObjectStorageRetry(t *testing.T) {
 	t.Parallel()
 	failure := errors.New("group create failed")
-	h := handlerHarness(t, nil)
+	h := handlerHarness(t, withAdditionalGroup)
 	h.creds.readyErr = errors.New("not ready")
 	h.createErr = failCreateOf[*marklogicv1.MarklogicGroup](failure)
 
@@ -255,6 +277,10 @@ func TestClusterHandlerCoreErrorTakesPrecedenceOverObjectStorageRetry(t *testing
 		t.Fatalf("a core error must not be turned into a timed retry, got %+v, %v", res, err)
 	}
 	assertPhase(t, h.entry(providerAWS), marklogicv1.ObjectStoragePhasePending, marklogicv1.ObjectStorageReasonBootstrapNotReady)
+}
+
+func withAdditionalGroup(c *marklogicv1.MarklogicCluster) {
+	c.Spec.MarkLogicGroups = append(c.Spec.MarkLogicGroups, &marklogicv1.MarklogicGroups{Name: "enode"})
 }
 
 func TestClusterHandlerObjectStorageRetryIsReturnedWithoutErrors(t *testing.T) {
