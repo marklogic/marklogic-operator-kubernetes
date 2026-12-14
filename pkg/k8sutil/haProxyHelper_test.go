@@ -17,6 +17,7 @@ import (
 	"time"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 )
 
 func TestSelectedBackendExcludesQueryConsoleFromHeaderRewrite(t *testing.T) {
@@ -154,6 +155,18 @@ func testNestedPathTraffic(t *testing.T, binary string, root bool) {
 	other.Name = "other"
 	other.HAProxy.AppServers = []marklogicv1.AppServers{{Port: 18050, TargetPort: 8000, Path: "/team/internal/"}}
 	cr.Spec.MarkLogicGroups = append(cr.Spec.MarkLogicGroups, other)
+	// Explicitly publishing the child on a second host must not
+	// redirect requests that the primary host previously sent to /team.
+	kind := networkingv1.PathTypePrefix
+	var extra networkingv1.IngressRule
+	extra.Host = "extra.example.test"
+	extra.HTTP = &networkingv1.HTTPIngressRuleValue{Paths: []networkingv1.HTTPIngressPath{{
+		Path: "/team/internal/", PathType: &kind,
+		Backend: networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{
+			Name: "marklogic-haproxy", Port: networkingv1.ServiceBackendPort{Number: cr.Spec.HAProxy.FrontendPort},
+		}},
+	}}}
+	cr.Spec.HAProxy.Ingress.AdditionalHosts = []networkingv1.IngressRule{extra}
 	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Seen-Host", r.Host)
 		w.Header().Set("Seen-Referer", r.Referer())

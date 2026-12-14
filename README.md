@@ -284,9 +284,15 @@ A group-only app does not automatically get an Ingress rule. On a shared
 frontend, a public `/team` prefix can still reach a group route such as
 `/team/b`. For compatibility, a group-only `/team/b/` under that prefix
 keeps its existing match on `/team/b/`. It does not take over requests for
-`/team/b` or `/team/b/child`. To serve the whole subtree, publish the child
-prefix explicitly. Keep internal routes outside public prefixes and check
-access controls before enabling the Ingress.
+`/team/b` or `/team/b/child`. HAProxy selects a backend by path across the
+shared frontend. To serve the whole subtree, publish the child prefix
+explicitly on every host with an overlapping Prefix or Exact rule. Otherwise
+the existing match is retained across hosts. Paths that differ only by a
+trailing slash keep separate backend pools when their groups differ.
+Disabling Ingress management can leave the previous rules in place. Verify
+the live Ingress and Service before treating a path as withdrawn.
+Keep internal routes outside public prefixes and check access controls
+before enabling the Ingress.
 
 Each path listener needs a nonempty path.
 A generated prefix must resolve to one backend for its host. When no matching

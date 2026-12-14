@@ -4,6 +4,7 @@ package k8sutil
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 
 	networkingv1 "k8s.io/api/networking/v1"
@@ -22,22 +23,40 @@ func (config *HAProxyConfig) ingressPort(proxy *marklogicv1.HAProxy, app marklog
 	_, direct := config.FrontEndConfigMap[listenerKey(app.Port, app.TargetPort)]
 	preferPath := proxy.PathBasedRouting != nil && *proxy.PathBasedRouting
 	if config.IsPathBased && config.pathTargets[routePrefix(app.Path)] == appTargetPort(app) &&
-		(!direct || preferPath && config.exactPaths[app.Path]) {
+		(!direct || preferPath && config.pathGroups[app.Path] != nil) {
 		return proxy.FrontendPort, true
 	}
 	return app.Port, direct
 }
 
-// Only Prefix rules that actually use the shared listener can forward
-// descendant paths to a group. Other Services and direct ports cannot.
-func (config *HAProxyConfig) sharedIngressPaths(proxy *marklogicv1.HAProxy) map[string]bool {
-	if !config.IsPathBased || !proxy.Ingress.Enabled {
+type sharedHostPaths struct {
+	prefixes map[string]bool
+	exact    []string
+}
+
+// A declaration on one host does not publish a path on other hosts.
+// Only rules forwarding to the shared listener can reach its backends.
+func (config *HAProxyConfig) sharedIngressPaths(proxy *marklogicv1.HAProxy) map[string]*sharedHostPaths {
+	// Disabling Ingress management leaves the existing object in place.
+	// It must not change which backend handles the same request.
+	if !config.IsPathBased {
 		return nil
 	}
-	paths := make(map[string]bool)
+	hosts := make(map[string]*sharedHostPaths)
+	add := func(host, path string, kind networkingv1.PathType) {
+		if hosts[host] == nil {
+			hosts[host] = &sharedHostPaths{prefixes: make(map[string]bool)}
+		}
+		switch kind {
+		case networkingv1.PathTypePrefix:
+			hosts[host].prefixes[routePrefix(path)] = true
+		case networkingv1.PathTypeExact:
+			hosts[host].exact = append(hosts[host].exact, path)
+		}
+	}
 	for _, app := range proxy.AppServers {
 		if port, ok := config.ingressPort(proxy, app); ok && port == proxy.FrontendPort {
-			paths[app.Path] = true
+			add(proxy.Ingress.Host, app.Path, networkingv1.PathTypePrefix)
 		}
 	}
 	for _, rule := range proxy.Ingress.AdditionalHosts {
@@ -46,35 +65,62 @@ func (config *HAProxyConfig) sharedIngressPaths(proxy *marklogicv1.HAProxy) map[
 		}
 		for _, path := range rule.HTTP.Paths {
 			svc := path.Backend.Service
-			if path.PathType != nil && *path.PathType == networkingv1.PathTypePrefix &&
-				svc != nil && svc.Name == "marklogic-haproxy" &&
+			if path.PathType != nil && svc != nil && svc.Name == "marklogic-haproxy" &&
 				(svc.Port.Name == "frontend" || svc.Port.Number == proxy.FrontendPort) {
-				paths[path.Path] = true
+				add(rule.Host, path.Path, *path.PathType)
 			}
 		}
 	}
-	return paths
+	return hosts
 }
 
-func (config *HAProxyConfig) backendPath(path string, published map[string]bool) string {
+func withinRoutePrefix(path, prefix string) bool {
+	return path == prefix || prefix == "/" || strings.HasPrefix(path, prefix+"/")
+}
+
+func (config *HAProxyConfig) backendPath(path string, published map[string]*sharedHostPaths) string {
 	prefix := routePrefix(path)
-	if prefix == path || len(published) == 0 {
+	if prefix == path {
 		return prefix
 	}
-	// Keep distinct pools when one of two existing spellings is group-only.
-	if config.exactPaths[prefix] && published[prefix] != published[path] {
+	// Paths with the same target port can still serve different groups.
+	// Merge aliases only if they already have the same backend pool.
+	if groups := config.pathGroups[prefix]; groups != nil && !maps.Equal(groups, config.pathGroups[path]) {
 		return path
 	}
-	if published[path] || published[prefix] {
-		return prefix
-	}
-	// A group-only "/team/b/" below public "/team" used to match the
-	// literal path, but not "/team/b" or "/team/b/child". Normalizing it
-	// would divert those requests away from the parent.
-	for parent := range published {
-		if parent == "/" || strings.HasPrefix(prefix, routePrefix(parent)+"/") {
-			return path
+	// A deeper rule can only lose an existing backend to this prefix
+	// if a parent already served its URL. A literal trailing slash
+	// (including the old root match) did not serve ordinary descendants.
+	parent := false
+	for other := range config.pathGroups {
+		if !strings.HasSuffix(other, "/") && strings.HasPrefix(prefix, other+"/") {
+			parent = true
+			break
 		}
+	}
+	// HAProxy selects by path on a single shared frontend. An explicit
+	// child on one host cannot expand an implicit route on another.
+	explicit := false
+	for _, host := range published {
+		if host.prefixes[prefix] {
+			explicit = true
+			continue
+		}
+		for p := range host.prefixes {
+			if withinRoutePrefix(prefix, p) || parent && withinRoutePrefix(p, prefix) {
+				return path
+			}
+		}
+		for _, p := range host.exact {
+			if parent && withinRoutePrefix(p, prefix) {
+				return path
+			}
+		}
+	}
+	// The frontend can also be reached through a retained Ingress or
+	// directly. Preserve an unlisted child over an existing parent.
+	if parent && !explicit {
+		return path
 	}
 	return prefix
 }

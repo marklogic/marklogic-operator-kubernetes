@@ -49,7 +49,7 @@ type HAProxyConfig struct {
 	// Validate effective paths before merging backends. An empty path
 	// and the root path would otherwise produce the same backend key.
 	pathTargets map[string]int
-	exactPaths  map[string]bool
+	pathGroups  map[string]map[string]bool // exact spelling -> participating groups
 	pathError   error
 	// Excluded lists, per group, pod ordinals that must not receive traffic even though they
 	// are within the group's replica count, such as a dynamic host whose retirement is underway.
@@ -120,7 +120,7 @@ func routePrefix(path string) string {
 }
 
 func effectiveHAProxyListeners(cr *marklogicv1.MarklogicCluster) *HAProxyConfig {
-	config := &HAProxyConfig{pathTargets: make(map[string]int), exactPaths: make(map[string]bool)}
+	config := &HAProxyConfig{pathTargets: make(map[string]int), pathGroups: make(map[string]map[string]bool)}
 	var paths []BackendConfig
 	frontendMap := make(map[string]FrontEndConfig)
 	backendMap := make(map[string][]BackendConfig)
@@ -190,7 +190,10 @@ func effectiveHAProxyListeners(cr *marklogicv1.MarklogicCluster) *HAProxyConfig 
 				}
 				config.IsPathBased = true
 				config.pathTargets[prefix] = targetPort
-				config.exactPaths[appServer.Path] = true
+				if config.pathGroups[appServer.Path] == nil {
+					config.pathGroups[appServer.Path] = make(map[string]bool)
+				}
+				config.pathGroups[appServer.Path][group.Name] = true
 				paths = append(paths, backend)
 				continue
 			}

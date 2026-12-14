@@ -216,7 +216,7 @@ func TestIngressKeepsGroupOnlyTrailingPathsWithinTheirOriginalMatch(t *testing.T
 		{"public child", "/team", "/team/b/", true, false, false},
 		{"ordinary child", "/team", "/team/b", false, false, false},
 		{"adjacent prefixes", "/team", "/teamx/b/", false, false, false},
-		{"without Ingress", "/team", "/team/b/", false, true, false},
+		{"Ingress management disabled", "/team", "/team/b/", false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
@@ -252,12 +252,15 @@ func TestIngressKeepsGroupOnlyTrailingPathsWithinTheirOriginalMatch(t *testing.T
 }
 
 func TestIngressKeepsDistinctGroupPoolsAcrossTrailingSlashAliases(t *testing.T) {
-	for _, public := range []string{"/team", "/team/"} {
+	for _, public := range []string{"/team", "/team/", "both"} {
 		cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
 		proxy := cr.Spec.HAProxy
 		proxy.Ingress.Enabled = true
 		proxy.PathBasedRouting = boolPtr(true)
 		proxy.AppServers = []marklogicv1.AppServers{{Port: 8000, Path: public}}
+		if public == "both" {
+			proxy.AppServers = []marklogicv1.AppServers{{Port: 8000, Path: "/team"}, {Port: 8000, Path: "/team/"}}
+		}
 		a := cr.Spec.MarkLogicGroups[0]
 		a.HAProxy = &marklogicv1.HAProxyGroup{Enabled: true, AppServers: []marklogicv1.AppServers{{Port: 8000, Path: "/team"}}}
 		b := a.DeepCopy()
@@ -323,6 +326,72 @@ func TestIngressProtectsAdditionalSharedPrefixesOnly(t *testing.T) {
 			if strings.Contains(front, "if { path /team/b/ }") != tc.preserve ||
 				strings.Contains(front, "if { path /team/b }") == tc.preserve {
 				t.Fatalf("unexpected group match: %s", front)
+			}
+		})
+	}
+}
+
+func TestIngressConsidersSharedRoutesOnEachHostBeforeExpandingPrefixes(t *testing.T) {
+	for _, tc := range []struct {
+		name, primary, extra      string
+		exact, sameHost, preserve bool
+	}{
+		{"exact descendant", "/else", "/team/b/child", true, false, true},
+		{"exact base", "/else", "/team/b", true, false, true},
+		{"prefix descendant", "/else", "/team/b/child", false, false, true},
+		{"same host descendant", "/else", "/team/b/child", true, true, true},
+		{"ancestor on another host", "/team", "/team/b/", false, false, true},
+		{"ancestor and alias on another host", "/team", "/team/b", false, false, true},
+		{"public child", "/else", "/team/b/", false, false, false},
+		{"public child on same host", "/team", "/team/b/", false, true, false},
+		{"unlisted child keeps direct service target", "/else", "/other", false, false, true},
+		{"published child and extra exact descendant", "/team/b/", "/team/b/child", true, false, true},
+		{"published child and extra descendant", "/team/b/", "/team/b/child", false, false, true},
+		{"adjacent exact", "/team/b/", "/team/beta/child", true, false, false},
+		{"adjacent prefix", "/team/b/", "/teams", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
+			p := cr.Spec.HAProxy
+			p.PathBasedRouting = boolPtr(true)
+			p.FrontendPort = 8080
+			p.Ingress.Enabled = true
+			p.Ingress.Host = "primary.example.test"
+			p.AppServers = []marklogicv1.AppServers{{Port: 8000, Path: tc.primary}}
+			if tc.primary == "/team/b/" {
+				p.AppServers[0].Port = 8030
+			}
+			a := cr.Spec.MarkLogicGroups[0]
+			a.HAProxy = &marklogicv1.HAProxyGroup{Enabled: true, AppServers: []marklogicv1.AppServers{{Port: 8000, Path: "/team"}, {Port: 8000, Path: "/else"}}}
+			b := a.DeepCopy()
+			b.Name = "other"
+			b.HAProxy.AppServers = []marklogicv1.AppServers{{Port: 8030, Path: "/team/b/"}}
+			cr.Spec.MarkLogicGroups = []*marklogicv1.MarklogicGroups{a, b}
+			var rule networkingv1.IngressRule
+			rule.Host = "extra.example.test"
+			if tc.sameHost {
+				rule.Host = p.Ingress.Host
+			}
+			kind := networkingv1.PathTypePrefix
+			if tc.exact {
+				kind = networkingv1.PathTypeExact
+			}
+			for _, port := range []networkingv1.ServiceBackendPort{{Name: "frontend"}, {Number: 8080}} {
+				rule.HTTP = &networkingv1.HTTPIngressRuleValue{Paths: []networkingv1.HTTPIngressPath{{
+					Path: tc.extra, PathType: &kind, Backend: networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{Name: "marklogic-haproxy", Port: port}},
+				}}}
+				p.Ingress.AdditionalHosts = []networkingv1.IngressRule{rule}
+				cfg := effectiveHAProxyListeners(cr)
+				rules, err := ingressRules(p, cfg)
+				if err != nil || len(rules) != 2 || !reflect.DeepEqual(rules[1], rule) {
+					t.Fatalf("additional rule changed: %v err=%v", rules, err)
+				}
+				front := generateFrontendConfig(cr, cfg)
+				if strings.Contains(front, "if { path /team/b/ }") != tc.preserve ||
+					strings.Contains(front, "if { path /team/b }") == tc.preserve {
+					t.Fatalf("wrong path selection with %v: %s", port, front)
+				}
+				cr.Spec.MarkLogicGroups = []*marklogicv1.MarklogicGroups{b, a}
 			}
 		})
 	}
