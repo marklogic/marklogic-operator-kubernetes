@@ -30,6 +30,7 @@ import (
 	testutils "github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/e2e-framework/klient/conf"
@@ -298,7 +299,14 @@ func TestMain(m *testing.M) {
 				}
 			}
 
-			if err := adoptExistingCRDsForHelm(); err != nil {
+			resources := cfg.Client().Resources()
+			if err := apiextensionsv1.AddToScheme(resources.GetScheme()); err != nil {
+				return ctx, err
+			}
+			if err := marklogicv1.AddToScheme(resources.GetScheme()); err != nil {
+				return ctx, err
+			}
+			if err := testutils.AdoptEmptyMarkLogicCRDs(ctx, resources.GetControllerRuntimeClient(), helmRelease, helmNS, 2*time.Minute); err != nil {
 				return ctx, err
 			}
 
@@ -428,45 +436,6 @@ func TestMain(m *testing.M) {
 	}
 	printTestSummary()
 	os.Exit(exitCode)
-}
-
-func adoptExistingCRDsForHelm() error {
-	crds := []string{
-		"marklogicclusters.marklogic.progress.com",
-		"marklogicgroups.marklogic.progress.com",
-	}
-
-	for _, crd := range crds {
-		checkCmd := exec.Command("kubectl", "--request-timeout=20s", "get", "crd", crd, "-o", "name", "--ignore-not-found")
-		checkOut, err := checkCmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("failed checking CRD %s: %w: %s", crd, err, strings.TrimSpace(string(checkOut)))
-		}
-		if strings.TrimSpace(string(checkOut)) == "" {
-			continue
-		}
-
-		log.Printf("Adopting existing CRD %s into Helm release ownership", crd)
-
-		labelCmd := exec.Command("kubectl", "--request-timeout=20s", "label", "crd", crd, "app.kubernetes.io/managed-by=Helm", "--overwrite")
-		labelOut, err := labelCmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("failed labeling CRD %s for Helm ownership: %w: %s", crd, err, strings.TrimSpace(string(labelOut)))
-		}
-
-		annotateCmd := exec.Command(
-			"kubectl", "--request-timeout=20s", "annotate", "crd", crd,
-			"meta.helm.sh/release-name="+helmRelease,
-			"meta.helm.sh/release-namespace="+helmNS,
-			"--overwrite",
-		)
-		annotateOut, err := annotateCmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("failed annotating CRD %s for Helm ownership: %w: %s", crd, err, strings.TrimSpace(string(annotateOut)))
-		}
-	}
-
-	return nil
 }
 
 func resetMarkLogicCRDsForHelmInstall() error {

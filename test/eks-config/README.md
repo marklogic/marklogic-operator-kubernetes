@@ -189,8 +189,8 @@ setup before counting a run towards the release matrix. These jobs do not
 upgrade the EKS control plane.
 
 Use the dedicated test cluster only. Setup scales workers up, tests create
-workloads and volumes, and cleanup scales the worker group to zero. The cluster
-suite can delete MarkLogic CRDs and test namespaces. Do not use a shared
+workloads and volumes, and cleanup scales the worker group to zero. Tests can
+delete test namespaces and change CRD ownership. Do not use a shared
 application cluster. Confirm the AWS account, worker capacity, default dynamic
 storage provisioning, ECR access and cost authorization before running.
 
@@ -248,7 +248,13 @@ For a conflicting operator, the check reports its Deployment namespace, name
 and Helm release name when available. Zero ready replicas can mean the workers
 are idle. Scaling up may restart that operator. Confirm ownership before retiring
 an installation, or use a separate dedicated test cluster.
-Empty retained CRDs are allowed. If teardown takes more than five minutes,
+The fresh cluster suite checks the CRDs and their instances through the Kubernetes API
+before deploying and before removing the operator. A terminating definition, remaining
+instances or a failed query blocks teardown until resolved. The suite records the UIDs
+of its namespace and cluster RBAC for cleanup. It leaves empty CRDs in place for the
+fresh Helm suite, which checks both definitions and uses resource versions when setting
+release metadata. If a deployment fails partway through, inspect the remaining RBAC and
+confirm ownership before removing anything. If teardown takes more than five minutes,
 inspect the reported resources before retrying. A read error or dirty cluster
 blocks the next install. An ordinary test failure still fails the build, but
 subsequent suites may run once cleanup is confirmed.
