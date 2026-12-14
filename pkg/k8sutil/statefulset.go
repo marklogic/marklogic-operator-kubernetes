@@ -795,9 +795,6 @@ func generateContainerParams(cr *marklogicv1.MarklogicGroup) containerParameters
 	if cr.Spec.HugePages.Enabled {
 		containerParams.HugePages = cr.Spec.HugePages
 	}
-	if cr.Spec.LogCollection.Enabled {
-		containerParams.LogCollection = cr.Spec.LogCollection
-	}
 
 	return containerParams
 }
@@ -865,7 +862,7 @@ func generateVolumes(stsName string, containerParams containerParameters) []core
 			VolumeSource: corev1.VolumeSource{
 				ConfigMap: &corev1.ConfigMapVolumeSource{
 					LocalObjectReference: corev1.LocalObjectReference{
-						Name: "fluent-bit",
+						Name: fluentBitConfigName(stsName),
 					},
 				},
 			},

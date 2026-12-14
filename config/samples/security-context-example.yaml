@@ -98,7 +98,7 @@ spec:
   # pod-level security context but can have its own container-level context
   logCollection:
     enabled: true
-    image: "fluent/fluent-bit:2.1.10"  # Updated to a more secure version
+    image: "fluent/fluent-bit:5.2.1"
 
     # Container-level security context for fluent-bit sidecar
     # fluent-bit shares the parent pod's podSecurityContext (see above)
@@ -126,9 +126,9 @@ spec:
       auditLogs: true
 
     outputs: |
-      [OUTPUT]
-          name  stdout
-          match *
+      - name: stdout
+        match: "*"
+        format: json_lines
 
   # ============================================================================
   # MarkLogic Groups
@@ -142,7 +142,7 @@ spec:
       # including the securityContext for fluent-bit if needed
       logCollection:
         enabled: true
-        image: "fluent/fluent-bit:2.1.10"
+        image: "fluent/fluent-bit:5.2.1"
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -170,7 +170,7 @@ spec:
       # or override with group-specific values
       logCollection:
         enabled: true
-        image: "fluent/fluent-bit:2.1.10"
+        image: "fluent/fluent-bit:5.2.1"
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true

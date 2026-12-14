@@ -86,6 +86,10 @@ preserved. Review the following before upgrading, because some existing pods are
   review external access rules before upgrading. A port-based app server with
   `port: 18000` and `targetPort: 8000` receives traffic on HAProxy port 18000.
   HAProxy then connects to MarkLogic on port 8000.
+* **Plan the Fluent Bit rollout.** Each logging group now mounts its own
+  `<group>-fluent-bit` ConfigMap. Existing pods keep the shared configuration until
+  replaced. For `OnDelete`, schedule a controlled rotation before changing log destinations
+  or removing the group that owns the old ConfigMap. See the [migration notes](docs/log-collection.md).
 * **Check group names ending in `-cluster`.** The Service named exactly like the group
   must have `clusterIP: None` for Pod DNS. If an older operator assigned it an IP,
   schedule a controlled replacement of that Service. The operator reports the conflict

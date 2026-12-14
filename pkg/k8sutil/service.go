@@ -4,6 +4,7 @@ package k8sutil
 
 import (
 	"fmt"
+	"maps"
 
 	"github.com/cisco-open/k8s-objectmatcher/patch"
 	corev1 "k8s.io/api/core/v1"
@@ -30,7 +31,7 @@ func generateServiceParams(cr *marklogicv1.MarklogicGroup) serviceParameters {
 		IsDynamic:   cr.Spec.IsDynamic,
 		Type:        cr.Spec.Service.Type,
 		Ports:       cr.Spec.Service.AdditionalPorts,
-		Annotations: cr.Spec.Service.Annotations,
+		Annotations: maps.Clone(cr.Spec.Service.Annotations),
 	}
 }
 
@@ -150,7 +151,7 @@ func (oc *OperatorContext) ReconcileServices() result.ReconcileResult {
 			patchDiff, err := patch.DefaultPatchMaker.Calculate(currentSvc, svcDef,
 				patch.IgnoreStatusFields(),
 				patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
-				patch.IgnoreField("kind"))
+				patch.IgnoreField("kind"), patch.IgnoreField("apiVersion"))
 
 			if err != nil {
 				logger.Error(err, "Error calculating patch")
@@ -158,12 +159,14 @@ func (oc *OperatorContext) ReconcileServices() result.ReconcileResult {
 			}
 			if !patchDiff.IsEmpty() {
 				logger.Info("MarkLogic service spec is different from the MarkLogicGroup spec, updating the service")
-				currentSvc.Spec = svcDef.Spec
-				currentSvc.ObjectMeta.Annotations = svcDef.ObjectMeta.Annotations
-				currentSvc.ObjectMeta.Labels = svcDef.ObjectMeta.Labels
-				if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(currentSvc); err != nil {
-					logger.Error(err, "Failed to set last applied annotation for MarkLogic service")
+				// Recording a live resourceVersion as desired state makes every
+				// subsequent reconcile update the same Service again.
+				if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(svcDef); err != nil {
+					return result.Error(err)
 				}
+				currentSvc.Spec = svcDef.Spec
+				currentSvc.Annotations = svcDef.Annotations
+				currentSvc.Labels = svcDef.Labels
 				err := oc.Client.Update(oc.Ctx, currentSvc)
 				if err != nil {
 					logger.Error(err, "Error updating MarkLogic service")

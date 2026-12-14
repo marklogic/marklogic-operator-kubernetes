@@ -62,7 +62,7 @@ func (oc *OperatorContext) reconcileMarklogicGroup(resizeWait *reconcile.Result)
 		return result.Output()
 	}
 
-	if oc.MarklogicGroup.Spec.LogCollection.Enabled {
+	if logs := oc.MarklogicGroup.Spec.LogCollection; logs != nil && logs.Enabled {
 		if result := oc.ReconcileFluentBitConfigMap(); result.Completed() {
 			return result.Output()
 		}

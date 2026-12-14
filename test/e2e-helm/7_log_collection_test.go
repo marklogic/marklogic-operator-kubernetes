@@ -4,13 +4,14 @@ package e2ehelm
 
 import (
 	"context"
-	"strings"
+	"slices"
 	"testing"
 	"time"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
@@ -23,6 +24,9 @@ import (
 const (
 	logNS        = "ml-ns-log" // must be in watchedNamespaces
 	logGroupName = "lognode"
+
+	logConfigMapName  = logGroupName + "-fluent-bit"
+	logCollectorImage = "fluent/fluent-bit:5.2.1"
 )
 
 func createLogCluster(ctx context.Context, t *testing.T, c *envconf.Config, cr *marklogicv1.MarklogicCluster) {
@@ -89,8 +93,8 @@ func TestLogCollectionDisabled(t *testing.T) {
 
 	feature.Assess("Fluent-bit ConfigMap not created", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		var cm corev1.ConfigMap
-		if err := c.Client().Resources().Get(ctx, "fluent-bit", logNS, &cm); err == nil {
-			t.Fatal("fluent-bit ConfigMap should not exist when LogCollection is disabled")
+		if err := c.Client().Resources().Get(ctx, logConfigMapName, logNS, &cm); !apierrors.IsNotFound(err) {
+			t.Fatalf("Expected NotFound for disabled ConfigMap %s, got %v", logConfigMapName, err)
 		}
 		t.Log("Verified: fluent-bit ConfigMap is NOT created when LogCollection is disabled")
 		return ctx
@@ -121,7 +125,7 @@ func TestLogCollectionPartialLogs(t *testing.T) {
 			},
 			LogCollection: &marklogicv1.LogCollection{
 				Enabled: true,
-				Image:   "fluent/fluent-bit:5.2.1",
+				Image:   logCollectorImage,
 				Files: marklogicv1.LogFilesConfig{
 					ErrorLogs:   true,
 					AccessLogs:  false,
@@ -129,7 +133,6 @@ func TestLogCollectionPartialLogs(t *testing.T) {
 					CrashLogs:   false,
 					AuditLogs:   false,
 				},
-				Outputs: "[OUTPUT]\n\tname stdout\n\tmatch *\n\tformat json_lines",
 			},
 		},
 	}
@@ -140,35 +143,15 @@ func TestLogCollectionPartialLogs(t *testing.T) {
 	})
 
 	feature.Assess("Pod created with fluent-bit container", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		client := c.Client()
-		if err := utils.WaitForPod(ctx, t, client, logNS, "lognode-0", 300*time.Second); err != nil {
-			logDiagnostics(t, logNS)
-			t.Fatalf("Failed to wait for pod: %v", err)
-		}
-		var pod corev1.Pod
-		if err := client.Resources().Get(ctx, "lognode-0", logNS, &pod); err != nil {
-			t.Fatalf("Failed to get pod: %v", err)
-		}
-		if len(pod.Spec.Containers) != 2 {
-			t.Fatalf("Expected 2 containers (marklogic-server + fluent-bit), found %d", len(pod.Spec.Containers))
-		}
+		utils.WaitForFluentBit(ctx, t, c, logNS, logGroupName, logCollectorImage)
 		t.Log("Verified: pod has fluent-bit container for partial log collection")
 		return ctx
 	})
 
 	feature.Assess("Fluent-bit ConfigMap has only error logs", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		var cm corev1.ConfigMap
-		if err := c.Client().Resources().Get(ctx, "fluent-bit", logNS, &cm); err != nil {
-			t.Fatalf("Failed to get fluent-bit ConfigMap: %v", err)
-		}
-		cfg := cm.Data["fluent-bit.yaml"]
-		if !strings.Contains(cfg, "ErrorLog.txt") {
-			t.Fatal("ErrorLog.txt should be present in configuration")
-		}
-		for _, unexpected := range []string{"AccessLog.txt", "RequestLog.txt", "CrashLog.txt", "AuditLog.txt"} {
-			if strings.Contains(cfg, unexpected) {
-				t.Fatalf("%s should not be present when disabled", unexpected)
-			}
+		inputs := utils.ReadLogPipeline(ctx, t, c, logNS, logConfigMapName, "*").Inputs
+		if len(inputs) != 1 || inputs[0].Name != "tail" || inputs[0].Path != "/var/opt/MarkLogic/Logs/*ErrorLog.txt" {
+			t.Fatal("Expected only the ErrorLog tail input")
 		}
 		t.Log("Verified: only error logs are configured in fluent-bit")
 		return ctx
@@ -210,10 +193,9 @@ func TestLogCollectionCustomResources(t *testing.T) {
 			},
 			LogCollection: &marklogicv1.LogCollection{
 				Enabled:   true,
-				Image:     "fluent/fluent-bit:5.1.0",
+				Image:     logCollectorImage,
 				Resources: customRes,
 				Files:     marklogicv1.LogFilesConfig{ErrorLogs: true},
-				Outputs:   "[OUTPUT]\n\tname stdout\n\tmatch *",
 			},
 		},
 	}
@@ -224,10 +206,8 @@ func TestLogCollectionCustomResources(t *testing.T) {
 	})
 
 	feature.Assess("Pod created with custom resources", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		if err := utils.WaitForPod(ctx, t, c.Client(), logNS, "lognode-0", 300*time.Second); err != nil {
-			logDiagnostics(t, logNS)
-			t.Fatalf("Failed to wait for pod: %v", err)
-		}
+		utils.WaitForFluentBit(ctx, t, c, logNS, logGroupName, logCollectorImage)
+		utils.ReadLogPipeline(ctx, t, c, logNS, logConfigMapName, "*")
 		return ctx
 	})
 
@@ -292,10 +272,10 @@ func TestLogCollectionCustomFilters(t *testing.T) {
 			},
 			LogCollection: &marklogicv1.LogCollection{
 				Enabled: true,
-				Image:   "fluent/fluent-bit:5.1.0",
+				Image:   logCollectorImage,
 				Files:   marklogicv1.LogFilesConfig{ErrorLogs: true},
 				Filters: customFilters,
-				Outputs: "[OUTPUT]\n\tname stdout\n\tmatch *",
+				Outputs: "- name: stdout\n  match: kube.marklogic.logs.error\n  format: json_lines",
 			},
 		},
 	}
@@ -306,23 +286,15 @@ func TestLogCollectionCustomFilters(t *testing.T) {
 	})
 
 	feature.Assess("Pod created with custom filters", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		if err := utils.WaitForPod(ctx, t, c.Client(), logNS, "lognode-0", 300*time.Second); err != nil {
-			logDiagnostics(t, logNS)
-			t.Fatalf("Failed to wait for pod: %v", err)
-		}
+		utils.WaitForFluentBit(ctx, t, c, logNS, logGroupName, logCollectorImage)
 		return ctx
 	})
 
 	feature.Assess("Custom filters are in fluent-bit ConfigMap", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		var cm corev1.ConfigMap
-		if err := c.Client().Resources().Get(ctx, "fluent-bit", logNS, &cm); err != nil {
-			t.Fatalf("Failed to get fluent-bit ConfigMap: %v", err)
-		}
-		cfg := cm.Data["fluent-bit.yaml"]
-		for _, want := range []string{"name: grep", "regex: log ERROR", "name: modify", "custom_field custom_value"} {
-			if !strings.Contains(cfg, want) {
-				t.Fatalf("Expected %q in fluent-bit config, not found", want)
-			}
+		filters := utils.ReadLogPipeline(ctx, t, c, logNS, logConfigMapName, "kube.marklogic.logs.error").Filters
+		if len(filters) != 2 || filters[0].Name != "grep" || filters[0].Match != "*" || filters[0].Regex != "log ERROR" ||
+			filters[1].Name != "modify" || filters[1].Match != "*" || !slices.Equal(filters[1].Add, []string{"custom_field custom_value"}) {
+			t.Fatal("Expected the configured grep and modify filters in order")
 		}
 		t.Log("Verified: custom filters are correctly configured in fluent-bit")
 		return ctx

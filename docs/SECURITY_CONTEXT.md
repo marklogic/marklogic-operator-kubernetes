@@ -85,7 +85,7 @@ Configure fluent-bit security at cluster level in `spec.logCollection` and/or pe
 ```yaml
 logCollection:
   enabled: true
-  image: "fluent/fluent-bit:2.1.10"
+  image: "fluent/fluent-bit:5.2.1"
 
   # Container-level security context for fluent-bit
   securityContext:
@@ -119,7 +119,7 @@ markLogicGroups:
 
     logCollection:
       enabled: true
-      image: "fluent/fluent-bit:2.1.10"
+      image: "fluent/fluent-bit:5.2.1"
       securityContext:
         allowPrivilegeEscalation: false
       resources:
