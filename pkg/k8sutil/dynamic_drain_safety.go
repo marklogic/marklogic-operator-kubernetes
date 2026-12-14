@@ -164,8 +164,11 @@ func (p *drainPass) freshActionWithMode(terminating bool) (bool, *drainFailure) 
 func (p *drainPass) actionFailure(failure *drainFailure, resume marklogicv1.DynamicDrainPhase) result.ReconcileResult {
 	if failure.reason == drainReasonWaitingForWork {
 		if p.next.Checkpoint != nil && !p.next.Checkpoint.RemovalRequested {
+			// Keep the exact reduction and its target across retries and
+			// replica reversals. Neither the old gates nor the patch permit
+			// can be reused when work has resumed.
 			p.next.Checkpoint.AuthorizedAt = nil
-			p.next.Checkpoint.ReplicasFrom, p.next.Checkpoint.ReplicasTo = 0, 0
+			p.next.Checkpoint.DrainVerifiedAt = nil
 		}
 		p.transition(marklogicv1.DynamicDrainPhaseWaitingForWork, "", failure.message)
 		return p.persist(p.poll)
@@ -200,7 +203,14 @@ func (p *drainPass) verifyDrainParent(group *marklogicv1.MarklogicGroup) error {
 	return fmt.Errorf("parent and group replica intent do not match")
 }
 
-func (p *drainPass) verifyCancellationTarget(hostID string) error {
+func (p *drainPass) awaitingRetainedPod() bool {
+	target := p.next.Target
+	return target.PodUID == "" && target.PVCBacked && target.HostID != ""
+}
+
+// verifyReadyTarget verifies the same live owners, Pod and online membership
+// for the first binding of a retained Pod and for traffic restoration.
+func (p *drainPass) verifyReadyTarget(hostID string) error {
 	ctx, cancel := context.WithTimeout(p.oc.Ctx, 30*time.Second)
 	defer cancel()
 	target := p.next.Target
@@ -211,7 +221,7 @@ func (p *drainPass) verifyCancellationTarget(hostID string) error {
 	if string(group.UID) != target.GroupUID || group.Generation != p.oc.MarklogicGroup.Generation || group.DeletionTimestamp != nil ||
 		target.GroupName != resolvedMarkLogicGroupName(group) || target.PVCBacked != isDynamicPVCBacked(group) ||
 		target.Hostname != dynamicPodFQDN(group, target.PodName) || validateDrainRecord(p.prev, dynamicDrainRecord(group)) != nil {
-		return fmt.Errorf("group changed before route restoration")
+		return fmt.Errorf("group changed during drain target verification")
 	}
 	if err := p.verifyDrainParent(group); err != nil {
 		return err
@@ -221,13 +231,13 @@ func (p *drainPass) verifyCancellationTarget(hostID string) error {
 		return err
 	}
 	if string(sts.UID) != target.StatefulSetUID || !metav1.IsControlledBy(sts, group) || sts.DeletionTimestamp != nil {
-		return fmt.Errorf("StatefulSet changed before route restoration")
+		return fmt.Errorf("StatefulSet changed during drain target verification")
 	}
 	if target.PodUID == "" {
 		// A retained registration may precede its Pod. Only bind that
 		// registration, never a replacement for a previously bound UID.
 		pod := p.findPod(target.PodName)
-		if !target.PVCBacked || target.HostID == "" || p.retirementCommitted() || p.next.TrafficRestoreAuthorized ||
+		if !p.awaitingRetainedPod() || hostID != target.HostID || p.retirementCommitted() || p.next.TrafficRestoreAuthorized ||
 			sts.Spec.Replicas == nil || *sts.Spec.Replicas != p.next.HeldReplicas ||
 			target.Ordinal != statefulSetOrdinalStart(sts)+*sts.Spec.Replicas-1 || target.PodName != fmt.Sprintf("%s-%d", sts.Name, target.Ordinal) ||
 			pod == nil || pod.UID == "" || pod.DeletionTimestamp != nil || !metav1.IsControlledBy(pod, sts) || !isPodLocallyReady(pod) {

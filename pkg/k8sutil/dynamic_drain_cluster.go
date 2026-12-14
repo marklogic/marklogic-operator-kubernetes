@@ -44,7 +44,7 @@ func DynamicDrainExcludedOrdinal(group *marklogicv1.MarklogicGroup) (int32, bool
 	if drain == nil || dynamicDrainTerminal(drain.Phase) || drain.Target.PodName == "" {
 		return 0, false
 	}
-	if drain.TrafficRestoreAuthorized {
+	if drain.TrafficRestoreAuthorized && !drainRetirementCommitted(drain) {
 		return 0, false
 	}
 	return drain.Target.Ordinal, true

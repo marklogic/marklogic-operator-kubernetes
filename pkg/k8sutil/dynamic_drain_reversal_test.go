@@ -552,7 +552,7 @@ func TestDynamicDrainReversalAfterPVCAuthorization(t *testing.T) {
 				}
 				if mode == "new work" {
 					if d.Phase != marklogicv1.DynamicDrainPhaseWaitingForWork || d.Checkpoint == nil || d.Checkpoint.AuthorizedAt != nil ||
-						d.Checkpoint.ReplicasFrom != 0 || d.Checkpoint.ReplicasTo != 0 || h.replicas() != 2 {
+						d.Checkpoint.DrainVerifiedAt != nil || d.Checkpoint.ReplicasFrom != 2 || d.Checkpoint.ReplicasTo != 1 || h.replicas() != 2 {
 						t.Fatalf("fresh work must revoke permission to reduce: %+v", d)
 					}
 					return

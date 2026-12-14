@@ -402,6 +402,12 @@ any gate. Pre-commit retry can rediscover identity. Committed recovery preserves
 the original target and uncertain removal/reduction intent. Parent
 reconciliation preserves the child's annotation and finalizers.
 
+If a retained PVC member has no pod when the operation times out, retry
+resumes target selection for the same ordinal and host. The operator verifies
+the returning pod's ownership, readiness and membership, then records the UID
+before continuing the drain or restoring traffic. A pod already terminating
+at first observation cannot supply this binding.
+
 ### Cancellation
 
 Increasing the authoritative replica count so that the target is required
@@ -416,6 +422,12 @@ were joined. Unrelated old workers do not block verified cancellation completion
 After commitment, preserve exclusion and finish the recorded retirement first.
 Ordinary scale-up then restores capacity. A changed desired count or expired
 deadline cannot undo an already accepted DELETE or replica patch.
+
+For retained membership, confirmation alone can precede the first replica
+authorization. If new work arrives after authorization and before the patch,
+the operator clears `authorizedAt` and the prior drain evidence but retains
+`replicasFrom`, `replicasTo` and the target. The count pair records the
+commitment. Applying the reduction requires fresh checks and authorization.
 
 ## 7. Status, conditions and events
 
