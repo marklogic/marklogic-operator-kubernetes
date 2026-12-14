@@ -2367,6 +2367,122 @@ func legacyJoinedHostForTest(t *testing.T) marklogicv1.DynamicHostStatus {
 	return host
 }
 
+// A 1.3.1 record can lose its joined state during startup or recovery.
+// Neither state nor the presence of hostId identifies the current Pod.
+func TestLegacyInstanceEvidenceAcrossTransitions(t *testing.T) {
+	for _, state := range []string{"joined", "failed", "pending", "rejoining", "rejoin-pending"} {
+		for _, withID := range []bool{true, false} {
+			for _, scenario := range []string{"original", "direct", "not ready", "token failure", "missing pod", "two replacements", "new join"} {
+				t.Run(fmt.Sprintf("%s/id=%t/%s", state, withID, scenario), func(t *testing.T) {
+					checkLegacyInstanceTransition(t, state, withID, scenario)
+				})
+			}
+		}
+	}
+}
+
+func checkLegacyInstanceTransition(t *testing.T, state string, withID bool, scenario string) {
+	t.Helper()
+	h := newDrainHarness(t, 1, 1, false)
+	routed := dynamicMembershipRouteForTest(t, h)
+	old := legacyJoinedHostForTest(t)
+	old.State = state
+	if state == "failed" {
+		old.Message = dynamicPodStartupTimeoutMessage + ": " + old.PodName
+	}
+	if !withID {
+		old.HostID = ""
+	}
+	setDynamicHostRecords(t, h, old)
+	h.ml.members = nil
+	calls := 0
+	h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) {
+		if scenario == "new join" {
+			return "token", nil
+		}
+		return "", errors.New("connection refused")
+	}
+	show := func(id string) { h.ml.members = []mlmanage.GroupHost{{Name: old.Hostname, HostID: id, Online: true}} }
+	h.ml.joinFn = func(_, _ string) error {
+		calls++
+		show("")
+		return nil
+	}
+	pass := func(ready int32) {
+		t.Helper()
+		if err := runRecoveryLifecycleForTest(h); err != nil {
+			t.Fatal(err)
+		}
+		s := h.group().Status.Dynamic
+		if s.ReadyReplicas != ready || routed() != (ready == 1) {
+			t.Fatalf("want ready=%d and matching route, init=%d removed=%v status=%+v", ready, calls, h.ml.removed, s)
+		}
+	}
+	if scenario == "original" {
+		p := makeDynamicPodReadyForTest(t, h)
+		p.CreationTimestamp = metav1.NewTime(old.LastUpdated.Add(-time.Hour))
+		if err := h.client.Update(t.Context(), p); err != nil {
+			t.Fatal(err)
+		}
+		p.Status.Conditions = nil
+		if err := h.client.Status().Update(t.Context(), p); err != nil {
+			t.Fatal(err)
+		}
+		show("1000")
+		pass(0)
+		makeDynamicPodReadyForTest(t, h)
+		pass(1)
+		if calls != 0 || len(h.ml.removed) != 0 {
+			t.Fatal("original member replaced during readiness recovery")
+		}
+		return
+	}
+	if scenario == "missing pod" {
+		h.deletePod(old.PodName)
+		pass(0)
+		pass(0)
+		show("")
+		pass(0)
+		if row, found := findDynamicHostStatusByPod(h.group().Status.Dynamic.Hosts, old.PodName); !found || !row.LastUpdated.Equal(old.LastUpdated) {
+			t.Fatalf("lost prior instance time without a Pod: %+v", row)
+		}
+	}
+	recreateDynamicPodForTest(t, h, "replacement", scenario != "not ready", scenario != "missing pod")
+	switch scenario {
+	case "not ready", "token failure", "two replacements":
+		pass(0)
+		pass(0)
+		if scenario == "not ready" {
+			makeDynamicPodReadyForTest(t, h)
+		}
+		if scenario == "two replacements" {
+			h.deletePod(old.PodName)
+			pass(0)
+			recreateDynamicPodForTest(t, h, "next", true, false)
+			pass(0)
+		}
+	case "new join":
+		pass(0) // Even an accepted init needs an identifiable member.
+		pass(0)
+		show("4000")
+		pass(1)
+		if calls != 1 || len(h.ml.removed) != 0 || h.group().Status.Dynamic.Hosts[0].MemberPodUID != "replacement" {
+			t.Fatal("replacement was retried, removed or misidentified")
+		}
+		return
+	}
+	show("")
+	pass(0)
+	if calls != 0 || len(h.ml.removed) != 0 {
+		t.Fatal("took action on a name-only member")
+	}
+	show("1000")
+	pass(0)
+	if calls != 0 || len(h.ml.removed) != 1 || h.ml.removed[0] != "1000" {
+		t.Fatalf("expected only stale member removal, init=%d removed=%v", calls, h.ml.removed)
+	}
+}
+
 func TestUpgradedDynamicMemberRecoversReadinessAndRoute(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string

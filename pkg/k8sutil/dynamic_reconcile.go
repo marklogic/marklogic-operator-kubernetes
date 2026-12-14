@@ -737,6 +737,13 @@ func couldBePreviousMember(previous marklogicv1.DynamicHostStatus, member mlmana
 	return id == "" || id == strings.TrimSpace(previous.HostID)
 }
 
+// A 1.3.x record can identify an earlier instance through startup or
+// recovery failures, even without hostId. Retain this evidence for detecting
+// replacements. Startup exemptions separately require a confirmed member.
+func hasDynamicInstanceHistory(host marklogicv1.DynamicHostStatus) bool {
+	return host.PodUID != "" || host.MemberPodUID != "" || !host.LastUpdated.IsZero() || host.HostID != "" || host.PendingInit != nil
+}
+
 // Membership ownership does not change with local readiness or removal retry state.
 func isStaleEmptyDirMember(pod corev1.Pod, previous marklogicv1.DynamicHostStatus, member mlmanage.GroupHost) bool {
 	if isRecordedStaleRemoval(previous, member) {
@@ -751,7 +758,7 @@ func isStaleEmptyDirMember(pod corev1.Pod, previous marklogicv1.DynamicHostStatu
 		}
 		return previous.PendingInit == nil || previous.PendingInit.PodUID != string(pod.UID) || couldBePreviousMember(previous, member)
 	}
-	return isDynamicHostMembershipState(previous.State) && dynamicPodReplaced(pod, previous) &&
+	return dynamicPodReplaced(pod, previous) &&
 		(strings.TrimSpace(previous.HostID) == "" || couldBePreviousMember(previous, member))
 }
 
@@ -2074,7 +2081,7 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			// Preserve that evidence even when the first membership read is
 			// empty, before the new UID and LastUpdated replace it.
 			if emptyDir && hostStatus.MemberPodUID == "" && (staleEmptyDirMember ||
-				(!memberFound && hostStatus.HostID != "" && isDynamicHostMembershipState(previousStatus.State) && dynamicPodReplaced(pod, previousStatus))) {
+				(!memberFound && dynamicPodReplaced(pod, previousStatus))) {
 				hostStatus.MemberPodUID = dynamicUnknownMemberOwner
 				if previousStatus.PodUID != "" && previousStatus.PodUID != string(pod.UID) {
 					hostStatus.MemberPodUID = previousStatus.PodUID
@@ -2218,9 +2225,10 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			continue
 		}
 		if previousStatus, hasPrevious := statusByPod[podName]; hasPrevious && emptyDir &&
-			isDynamicHostMembershipState(previousStatus.State) && previousStatus.HostID != "" && couldBePreviousMember(previousStatus, member) {
-			// Without a Pod or a distinct member, keep the last confirmed
-			// ID and timestamp. The latter may be the only legacy UID evidence.
+			previousStatus.MemberPodUID == "" && hasDynamicInstanceHistory(previousStatus) &&
+			(strings.TrimSpace(previousStatus.HostID) == "" || couldBePreviousMember(previousStatus, member)) {
+			// Keep the original evidence until a Pod is observed. Changing
+			// even the state would refresh the only timestamp in a 1.3.x row.
 			statuses = append(statuses, previousStatus)
 		} else if hasPrevious && previousStatus.State == dynamicHostStateRetained {
 			statuses = append(statuses, marklogicv1.DynamicHostStatus{PodName: podName, Hostname: member.Name, HostID: member.HostID, State: dynamicHostStateRetained, Message: previousStatus.Message, Attempts: previousStatus.Attempts})
@@ -2253,8 +2261,7 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 		if emptyDir && !inScope && (unconfirmedReplacement(previousStatus) || previousStatus.PendingInit != nil) {
 			continue
 		}
-		keepIdentity := emptyDir && inScope && (previousStatus.PendingInit != nil || (previousStatus.HostID != "" &&
-			(unconfirmedReplacement(previousStatus) || previousStatus.State == dynamicHostStateReplacementPending || isDynamicHostMembershipState(previousStatus.State))))
+		keepIdentity := emptyDir && inScope && hasDynamicInstanceHistory(previousStatus)
 		if keepIdentity || previousStatus.State == dynamicHostStateRetained || previousStatus.State == dynamicHostStateFailed || previousStatus.State == dynamicHostStateRemoving || previousStatus.State == dynamicHostStateRemoved || previousStatus.State == dynamicHostStateRejoinPending {
 			statuses = append(statuses, previousStatus)
 			statusSeen[podName] = true
@@ -2305,7 +2312,9 @@ func (oc *OperatorContext) dynamicInitDispatch(groupClient mlmanage.Client, pod 
 				// The checkpoint binds this attempted join to PodUID. Keep the
 				// old HostID excluded even if the response or status write is lost.
 				hosts[i].MemberPodUID = dynamicUnconfirmedReplacement
-			} else if podIP != "" && previousOwner != "" && previousOwner != string(pod.UID) && hosts[i].HostID != "" {
+			} else if podIP != "" && previousOwner != "" && previousOwner != string(pod.UID) {
+				// A name alone cannot confirm this Pod's join even if the
+				// earlier instance had no recorded host ID.
 				hosts[i].State = dynamicHostStateRejoiningReplacement
 			}
 			if podIP != "" {

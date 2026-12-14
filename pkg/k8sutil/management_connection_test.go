@@ -84,7 +84,8 @@ func TestDynamicJoinChecksTrustBeforeClaimingMember(t *testing.T) {
 		t.Errorf("self-signed bootstrap must not depend on the joining group's CA: %v", err)
 	}
 	pod := readyDynamicPod("dynamic-0")
-	hosts := []marklogicv1.DynamicHostStatus{{PodName: pod.Name, MemberPodUID: "old"}}
+	previous := marklogicv1.DynamicHostStatus{PodName: pod.Name, PodUID: string(pod.UID), MemberPodUID: "old"}
+	hosts := []marklogicv1.DynamicHostStatus{previous}
 	persisted, sent := 0, 0
 	original := NewDynamicManagementClient
 	t.Cleanup(func() { NewDynamicManagementClient = original })
@@ -103,7 +104,13 @@ func TestDynamicJoinChecksTrustBeforeClaimingMember(t *testing.T) {
 			return nil
 		}}
 	}
-	dispatch := oc.dynamicInitDispatch(&stubDynamicManagementClient{}, *pod, drainPodFQDN(pod.Name), hosts, func() error { persisted++; return nil })
+	dispatch := oc.dynamicInitDispatch(&stubDynamicManagementClient{}, *pod, drainPodFQDN(pod.Name), hosts, func() error {
+		if hosts[0].MemberPodUID != string(pod.UID) || dynamicHostPendingInit(hosts, *pod) == nil {
+			t.Fatal("the checkpoint must bind init to the verified Pod")
+		}
+		persisted++
+		return nil
+	})
 	var prep *dynamicInitPreparationError
 	if err := dispatch("test"); !errors.As(err, &prep) || persisted != 0 || sent != 0 || hosts[0].MemberPodUID != "old" {
 		t.Fatalf("missing CA must not claim a member, checkpoints=%d sends=%d err=%v", persisted, sent, err)
@@ -115,9 +122,20 @@ func TestDynamicJoinChecksTrustBeforeClaimingMember(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"join-ca", ""} {
+		hosts[0] = previous
 		group.Spec.Tls.CaSecretName = name
 		if err := dispatch("test"); err != nil {
 			t.Fatal(err)
+		}
+		// A successful TLS request does not identify the member that
+		// appears under the replacement's inherited host name.
+		member := mlmanage.GroupHost{Name: drainPodFQDN(pod.Name), Online: true}
+		if !unconfirmedReplacement(hosts[0]) || recordDynamicMemberOwner(hosts, *pod, member) == nil {
+			t.Fatal("credited a name-only member to a replacement")
+		}
+		member.HostID = "new"
+		if err := recordDynamicMemberOwner(hosts, *pod, member); err != nil || hosts[0].MemberPodUID != string(pod.UID) || hosts[0].PendingInit != nil {
+			t.Fatalf("confirmed member not credited after init: host=%+v err=%v", hosts[0], err)
 		}
 	}
 	if persisted != 2 || sent != 2 || hosts[0].MemberPodUID != string(pod.UID) {
