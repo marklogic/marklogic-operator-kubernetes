@@ -368,6 +368,16 @@ func (oc *OperatorContext) reconcileDynamicLifecycle(groupClient mlmanage.Client
 		return oc.reconcileDynamicDeletionLifecycle(groupClient, clusterName, groupName, desiredReplicas, pods)
 	}
 
+	// Check once before adding a marker or releasing one for an unexpected
+	// deletion. Steady Pods need no additional API read.
+	for i := range pods {
+		if pods[i].DeletionTimestamp != nil || !controllerutil.ContainsFinalizer(&pods[i], dynamicHostCleanupFinalizer) {
+			if err := oc.verifyDynamicPodSelection(pods); err != nil {
+				return result.Error(err)
+			}
+			break
+		}
+	}
 	if err := oc.ensureDynamicPodFinalizers(pods); err != nil {
 		if statusErr := oc.setDynamicStatus(dynamicPhaseDegraded, dynamicReasonJoinFailed, fmt.Sprintf("failed to ensure pod cleanup finalizers: %v", err), true, true, true); statusErr != nil {
 			return result.Error(statusErr)
@@ -420,6 +430,9 @@ func (oc *OperatorContext) reconcileDynamicLifecycle(groupClient mlmanage.Client
 	// gone, retained rows must not preempt joins or rechecks in scope.
 	if hasPodsAboveDesiredOrdinal(pods, desiredReplicas) ||
 		(!isDynamicPVCBacked(oc.MarklogicGroup) && hasExcessDynamicMembers(members, desiredReplicas)) {
+		if err := oc.verifyDynamicPodSelection(pods); err != nil {
+			return result.Error(err)
+		}
 		return oc.reconcileDynamicScaleDown(groupClient, clusterName, groupName, desiredReplicas, false, pods, members, hostStatuses, localReadyReplicas, readyReplicas)
 	}
 
@@ -526,6 +539,11 @@ func (oc *OperatorContext) reconcileDynamicDeletionLifecycle(groupClient mlmanag
 		return result.RequeueSoon(dynamicJoinRequeueSeconds)
 	}
 
+	// Membership can change while ListGroupHosts is in flight. Check
+	// before either bulk release or the highest-ordinal cleanup.
+	if err := oc.verifyDynamicPodSelection(pods); err != nil {
+		return result.Error(err)
+	}
 	previousHosts := []marklogicv1.DynamicHostStatus{}
 	if oc.MarklogicGroup.Status.Dynamic != nil {
 		previousHosts = oc.MarklogicGroup.Status.Dynamic.Hosts
@@ -2783,6 +2801,25 @@ func (oc *OperatorContext) patchDynamicGroupFinalizer(group *marklogicv1.Marklog
 	return true, nil
 }
 
+// A label selector can return fresh Pods of a replacement Group. A version
+// check on those Pods alone cannot establish that our Group is still current.
+// The StatefulSet may already be gone during namespace teardown.
+func (oc *OperatorContext) verifyDynamicPodSelection(pods []corev1.Pod) error {
+	if len(pods) == 0 {
+		return nil
+	}
+	group := oc.MarklogicGroup
+	current := &marklogicv1.MarklogicGroup{}
+	if err := oc.drainReader().Get(oc.Ctx, client.ObjectKeyFromObject(group), current); err != nil {
+		return err
+	}
+	if group.UID == "" || current.UID != group.UID || group.ResourceVersion == "" || current.ResourceVersion != group.ResourceVersion {
+		return apierrors.NewConflict(marklogicv1.GroupVersion.WithResource("marklogicgroups").GroupResource(), group.Name,
+			fmt.Errorf("group changed while selecting dynamic Pods; retrying with a fresh observation"))
+	}
+	return nil
+}
+
 func (oc *OperatorContext) ensureDynamicPodFinalizers(pods []corev1.Pod) error {
 	for i := range pods {
 		pod := &pods[i]
@@ -2925,6 +2962,9 @@ func (oc *OperatorContext) namespaceTerminating() (bool, error) {
 func (oc *OperatorContext) releaseDynamicFinalizersWithoutBootstrap() result.ReconcileResult {
 	pods, err := oc.listDynamicPods()
 	if err != nil {
+		return result.Error(err)
+	}
+	if err := oc.verifyDynamicPodSelection(pods); err != nil {
 		return result.Error(err)
 	}
 	if err := oc.releaseDynamicPodFinalizers(pods); err != nil {

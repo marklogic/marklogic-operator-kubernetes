@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
+	"github.com/marklogic/marklogic-operator-kubernetes/pkg/mlmanage"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -223,5 +225,143 @@ func TestDynamicPodFinalizerSamePassAndNotFound(t *testing.T) {
 	}
 	if err := oc.ensureDynamicPodFinalizers([]corev1.Pod{*before}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDynamicFinalizersRecheckGroupAfterListingPods(t *testing.T) {
+	for _, flow := range []string{"deleting", "without-bootstrap", "adding", "terminating"} {
+		for _, change := range []string{"replacement", "new-member"} {
+			t.Run(flow+"/"+change, func(t *testing.T) {
+				ctx := t.Context()
+				h := newDrainHarness(t, 1, 1, false)
+				h.ml.members = nil
+				must := func(err error) {
+					t.Helper()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				group := h.group()
+				group.Finalizers = []string{dynamicGroupCleanupFinalizer, "example.org/other"}
+				must(h.client.Update(ctx, group))
+				if flow == "deleting" || flow == "without-bootstrap" {
+					must(h.client.Delete(ctx, group))
+				}
+				pod := readyDynamicPod("dynamic-0")
+				must(h.client.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+				if flow == "adding" {
+					pod.Finalizers = nil
+					must(h.client.Update(ctx, pod))
+				}
+				if flow == "terminating" {
+					must(h.client.Delete(ctx, pod))
+					must(h.client.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+				}
+				snapshot := h.group()
+				if change == "replacement" {
+					// A delayed reconciliation still refers to the old Group. The
+					// list returns a current Pod of the new, same-name Group.
+					snapshot.UID = "old-group"
+				}
+				listed := false
+				cached := interceptor.NewClient(h.client, interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						must(c.List(ctx, list, opts...))
+						if _, ok := list.(*corev1.PodList); ok && !listed {
+							listed = true
+							if change == "new-member" {
+								setDynamicHostRecords(t, h, marklogicv1.DynamicHostStatus{PodName: pod.Name, HostID: "2000"})
+							}
+						}
+						return nil
+					},
+				})
+				oc := OperatorContext{Ctx: ctx, Client: cached, APIReader: h.client, MarklogicGroup: snapshot, Recorder: h.recorder}
+				var err error
+				if flow == "without-bootstrap" {
+					_, err = oc.releaseDynamicFinalizersWithoutBootstrap().Output()
+				} else {
+					step := oc.reconcileDynamicLifecycle(h.ml, "ml", "dynamic", "PT15M", 1)
+					if step.Completed() {
+						_, err = step.Output()
+					}
+				}
+				current := &corev1.Pod{}
+				must(h.client.Get(ctx, client.ObjectKeyFromObject(pod), current))
+				if !listed || !apierrors.IsConflict(err) || current.ResourceVersion != pod.ResourceVersion ||
+					!controllerutil.ContainsFinalizer(h.group(), dynamicGroupCleanupFinalizer) {
+					t.Fatalf("stale Group acted on a fresh Pod: listed=%t finalizers=%v err=%v", listed, current.Finalizers, err)
+				}
+			})
+		}
+	}
+}
+
+func TestDynamicNamespaceTeardownWithoutStatefulSet(t *testing.T) {
+	h := teardownHarness(t, true)
+	ctx := t.Context()
+	g := h.group()
+	sts := &appsv1.StatefulSet{}
+	if err := h.client.Get(ctx, client.ObjectKeyFromObject(g), sts); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.client.Delete(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	c := interceptor.NewClient(h.client, interceptor.Funcs{
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			return namespaceTerminatingError()
+		},
+	})
+	oc := OperatorContext{Ctx: ctx, Client: c, APIReader: h.client, MarklogicGroup: g, Recorder: h.recorder}
+	step, handled := oc.releaseDynamicFinalizersForNamespaceTeardown()
+	if !handled || !step.Completed() {
+		t.Fatal("namespace teardown should complete after StatefulSet deletion")
+	}
+	if _, err := step.Output(); err != nil {
+		t.Fatal(err)
+	}
+	pods, err := oc.listDynamicPods()
+	if err != nil || len(pods) != 0 || controllerutil.ContainsFinalizer(h.group(), dynamicGroupCleanupFinalizer) {
+		t.Fatalf("teardown remained blocked: pods=%d err=%v", len(pods), err)
+	}
+}
+
+func TestDynamicDeletionRechecksGroupAfterMembershipRead(t *testing.T) {
+	for _, nonempty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("nonempty=%t", nonempty), func(t *testing.T) {
+			h := newDrainHarness(t, 2, 2, false)
+			ctx := t.Context()
+			group := h.group()
+			group.Finalizers = []string{dynamicGroupCleanupFinalizer, "example.org/other"}
+			if err := h.client.Update(ctx, group); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.client.Delete(ctx, group); err != nil {
+				t.Fatal(err)
+			}
+			oc := OperatorContext{Ctx: ctx, Client: h.client, APIReader: h.client, MarklogicGroup: h.group(), Recorder: h.recorder}
+			ml := &stubDynamicManagementClient{listGroupFn: func(string) ([]mlmanage.GroupHost, error) {
+				// While the membership query is in flight, another reconcile
+				// observes a new host. The highest Pod has no visible member.
+				setDynamicHostRecords(t, h, marklogicv1.DynamicHostStatus{PodName: "dynamic-1", HostID: "2000"})
+				if nonempty {
+					return h.ml.members[:1], nil
+				}
+				return nil, nil
+			}}
+			if _, err := oc.reconcileDynamicLifecycle(ml, "ml", "dynamic", "PT15M", 2).Output(); !apierrors.IsConflict(err) {
+				t.Fatalf("expected stale Group conflict, got %v", err)
+			}
+			pods, err := oc.listDynamicPods()
+			if err != nil || len(pods) != 2 {
+				t.Fatalf("expected both Pods: %v", err)
+			}
+			for i := range pods {
+				if !controllerutil.ContainsFinalizer(&pods[i], dynamicHostCleanupFinalizer) {
+					t.Fatalf("released %s before noticing the group conflict", pods[i].Name)
+				}
+			}
+		})
 	}
 }
