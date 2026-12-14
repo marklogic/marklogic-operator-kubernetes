@@ -1248,6 +1248,9 @@ func TestPinnedJoinVerifiesDNSNameAndConfiguredCA(t *testing.T) {
 		if tc.ok && err != nil || !tc.ok && !errors.As(err, &tlsErr) {
 			t.Fatalf("host=%s success=%t error=%v", tc.name, tc.ok, err)
 		}
+		if !tc.ok && (!strings.Contains(err.Error(), "DNS SAN") || !strings.Contains(err.Error(), tc.name)) {
+			t.Fatalf("missing remediation or DNS name: %v", err)
+		}
 		if tr.TLSClientConfig.ServerName != "" {
 			t.Fatal("join changed shared TLS settings")
 		}
@@ -1284,5 +1287,44 @@ func TestManagementSelfSignedBasicDoesNotFollowRedirects(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusTemporaryRedirect {
 		t.Fatalf("got %d, expected the original redirect response", resp.StatusCode)
+	}
+}
+
+func TestManagementServerVerifiesCAAndSubjectAlternativeName(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "example.com:8002" || r.TLS.ServerName != "example.com" {
+			t.Error("unexpected management server name")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	for _, tc := range []struct {
+		name  string
+		roots *x509.CertPool
+		ok    bool
+	}{
+		{"example.com", roots, true}, {"wrong.invalid", roots, false}, {"example.com", x509.NewCertPool(), false},
+	} {
+		c := newManagementClient(ClientOptions{Host: tc.name, UseTLS: true, RootCAs: tc.roots})
+		tr := c.httpClient.Transport.(*http.Transport)
+		tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if address != tc.name+":8002" {
+				return nil, fmt.Errorf("unexpected destination %s", address)
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+		}
+		resp, err := c.doRequestWithAuth(t.Context(), http.MethodGet, c.baseURL+"/manage/v2/hosts", nil, nil)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		if tc.ok {
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("trusted management endpoint rejected: %v", err)
+			}
+		} else if !IsCertificateVerificationError(err) || !strings.Contains(err.Error(), "DNS SAN") || !strings.Contains(err.Error(), tc.name) {
+			t.Fatalf("expected a certificate error identifying the host and remedy: %v", err)
+		}
 	}
 }

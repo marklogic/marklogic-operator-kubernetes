@@ -467,6 +467,9 @@ func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP,
 		return fmt.Errorf("dynamic host init POST /admin/v1/init: %w", err)
 	}
 	resp, err := httpClient.Do(req)
+	if IsCertificateVerificationError(err) {
+		return certificateDiagnosis(host, err)
+	}
 	if err != nil {
 		return sent(err)
 	}
@@ -811,6 +814,20 @@ func (c *managementClient) doPlainText(ctx context.Context, method, path string,
 	)
 }
 
+// IsCertificateVerificationError identifies a rejected TLS handshake even
+// when net/http wraps it in a URL error containing the init endpoint.
+func IsCertificateVerificationError(err error) bool {
+	var verification *tls.CertificateVerificationError
+	return errors.As(err, &verification)
+}
+
+func certificateDiagnosis(host string, err error) error {
+	if !IsCertificateVerificationError(err) {
+		return err
+	}
+	return fmt.Errorf("TLS verification failed for %s (check the CA chain and certificate DNS SAN): %w", host, err)
+}
+
 func (c *managementClient) doRequestWithAuth(ctx context.Context, method, endpoint string, headers map[string]string, body []byte) (*http.Response, error) {
 	req, err := newRequest(ctx, method, endpoint, headers, body)
 	if err != nil {
@@ -819,7 +836,7 @@ func (c *managementClient) doRequestWithAuth(ctx context.Context, method, endpoi
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, certificateDiagnosis(req.URL.Hostname(), err)
 	}
 	if resp.StatusCode != http.StatusUnauthorized {
 		return resp, nil
@@ -858,7 +875,8 @@ func (c *managementClient) doRequestWithAuth(ctx context.Context, method, endpoi
 	} else {
 		authReq.SetBasicAuth(c.username, c.password)
 	}
-	return c.httpClient.Do(authReq)
+	resp, err = c.httpClient.Do(authReq)
+	return resp, certificateDiagnosis(authReq.URL.Hostname(), err)
 }
 
 // Commas separate both challenges and their parameters; only a token not followed

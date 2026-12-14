@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +18,6 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/marklogic/marklogic-operator-kubernetes/test/utils"
-	"github.com/tidwall/gjson"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
 	"sigs.k8s.io/e2e-framework/klient/wait"
 	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
@@ -333,42 +331,8 @@ func TestTlsWithNamedCert(t *testing.T) {
 	feature.Assess("Verify Named Certificate", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		podName := "marklogic-1"
 		hostnamesSlice := []string{"marklogic-0.marklogic.marklogic-tlsnamed.svc.cluster.local", "marklogic-1.marklogic.marklogic-tlsnamed.svc.cluster.local"}
-		time.Sleep(5 * time.Second)
-		url := "https://localhost:8002/manage/v2/certificates?format=json"
-		command := fmt.Sprintf("curl -k --anyauth -u %s:%s %s", adminUsername, adminPassword, url)
-		certs, err := utils.ExecCmdInPod(podName, namespace, mlContainerName, command)
-		if err != nil {
-			t.Fatalf("Failed to get certificates list: %v", err)
-		}
-		certURIs := gjson.Get(certs, `certificate-default-list.list-items.list-item.#.uriref`).Array()
-		t.Log("Certificates URL list", certURIs)
-		if len(certURIs) < 2 {
-			t.Fatalf("Expected at least 2 certificates, found %d", len(certURIs))
-		}
-		cert0Url := fmt.Sprintf("https://localhost:8002%s?format=json", certURIs[0])
-		cert1Url := fmt.Sprintf("https://localhost:8002%s?format=json", certURIs[1])
-		certDetailCommand := fmt.Sprintf("curl -k --anyauth -u %s:%s %s", adminUsername, adminPassword, cert0Url)
-		cert0Detail, err := utils.ExecCmdInPod(podName, namespace, mlContainerName, certDetailCommand)
-		if err != nil {
-			t.Fatalf("Failed to execute and get first certificate: %v", err)
-		}
-		cert0Temporary := gjson.Get(cert0Detail, `certificate-default.temporary`).Bool()
-		cert0HostName := gjson.Get(cert0Detail, `certificate-default.host-name`).String()
-
-		certDetailCommand = fmt.Sprintf("curl -k --anyauth -u %s:%s %s", adminUsername, adminPassword, cert1Url)
-		cert1Detail, err := utils.ExecCmdInPod(podName, namespace, mlContainerName, certDetailCommand)
-		if err != nil {
-			t.Fatalf("Failed to execute and get second certificate: %v", err)
-		}
-		cert1Temporary := gjson.Get(cert1Detail, `certificate-default.temporary`).Bool()
-		cert1HostName := gjson.Get(cert1Detail, `certificate-default.host-name`).String()
-		if cert0Temporary || cert1Temporary {
-			t.Logf("Certificate 0: %v, Certificate 1: %v", cert0Temporary, cert1Temporary)
-			t.Fatalf("Certificate is temporary")
-		}
-		if !slices.Contains(hostnamesSlice, cert0HostName) || !slices.Contains(hostnamesSlice, cert1HostName) {
-			t.Logf("Certificate 0: %v, Certificate 1: %v", cert0HostName, cert1HostName)
-			t.Fatalf("Certificate host name is not in the list of hostnames")
+		if err := utils.VerifyNamedTLSEndpoints(ctx, podName, namespace, mlContainerName, hostnamesSlice); err != nil {
+			t.Fatal(err)
 		}
 		return ctx
 	})
@@ -570,83 +534,8 @@ func TestTlsWithMultiNode(t *testing.T) {
 		podName := "dnode-0"
 		hostnamesSlice := []string{"enode-0.enode.marklogic-tlsednode.svc.cluster.local", "dnode-0.dnode.marklogic-tlsednode.svc.cluster.local"}
 
-		// Wait longer for TLS to be fully configured on management port 8002
-		t.Log("Waiting for TLS configuration to be applied to port 8002...")
-		time.Sleep(30 * time.Second)
-
-		// Verify HTTPS is actually configured (not HTTP)
-		t.Log("Verifying HTTPS is configured on port 8002...")
-		httpsCheck := "curl -k -s -o /dev/null -w '%{http_code}' https://localhost:8002/admin/v1/timestamp"
-		var httpsReady bool
-		for i := 0; i < 60; i++ {
-			output, err := utils.ExecCmdInPod(podName, namespace, mlContainerName, httpsCheck)
-			if err == nil && (strings.Contains(output, "200") || strings.Contains(output, "401")) {
-				t.Log("HTTPS is configured and responding")
-				httpsReady = true
-				break
-			}
-			// Check if still HTTP (should fail)
-			httpCheck := "curl -s -o /dev/null -w '%{http_code}' http://localhost:8002/admin/v1/timestamp"
-			output, _ = utils.ExecCmdInPod(podName, namespace, mlContainerName, httpCheck)
-			if strings.Contains(output, "200") || strings.Contains(output, "401") {
-				t.Logf("Port 8002 still using HTTP (attempt %d/60), waiting for TLS configuration...", i+1)
-			} else {
-				t.Logf("Port 8002 not ready yet (attempt %d/60)...", i+1)
-			}
-
-			if i == 59 {
-				t.Fatalf("HTTPS not configured on port 8002 after 2 minutes. TLS configuration may have failed.")
-			}
-			time.Sleep(2 * time.Second)
-		}
-
-		if !httpsReady {
-			t.Fatal("HTTPS endpoint never became ready")
-		}
-
-		// Poll until the expected non-temporary node certificates are visible via the
-		// management API. Certificate list order is not stable during TLS convergence.
-		certsURL := "https://localhost:8002/manage/v2/certificates?format=json"
-		certsCommand := fmt.Sprintf("curl -k --anyauth -u %s:%s %s", adminUsername, adminPassword, certsURL)
-
-		var certs string
-		var err error
-		certificatesByHostname := make(map[string]string, len(hostnamesSlice))
-		for i := 0; i < 90; i++ {
-			certs, err = utils.ExecCmdInPod(podName, namespace, mlContainerName, certsCommand)
-			if err != nil {
-				t.Logf("Failed to get certificates (attempt %d/90): %v", i+1, err)
-				time.Sleep(2 * time.Second)
-				continue
-			}
-
-			certURIs := gjson.Get(certs, `certificate-default-list.list-items.list-item.#.uriref`).Array()
-			certificatesByHostname = make(map[string]string, len(hostnamesSlice))
-			for _, certURI := range certURIs {
-				certURL := fmt.Sprintf("https://localhost:8002%s?format=json", certURI.String())
-				certDetailCommand := fmt.Sprintf("curl -k --anyauth -u %s:%s %s", adminUsername, adminPassword, certURL)
-				certDetail, detailErr := utils.ExecCmdInPod(podName, namespace, mlContainerName, certDetailCommand)
-				if detailErr != nil {
-					t.Logf("Failed to get certificate %s (attempt %d/90): %v", certURI.String(), i+1, detailErr)
-					continue
-				}
-
-				hostname := gjson.Get(certDetail, `certificate-default.host-name`).String()
-				if !gjson.Get(certDetail, `certificate-default.temporary`).Bool() && slices.Contains(hostnamesSlice, hostname) {
-					certificatesByHostname[hostname] = certURI.String()
-				}
-			}
-
-			t.Logf("TLS certificate convergence check (attempt %d/90): expected-certificates=%d/%d", i+1, len(certificatesByHostname), len(hostnamesSlice))
-			if len(certificatesByHostname) == len(hostnamesSlice) {
-				break
-			}
-
-			time.Sleep(2 * time.Second)
-		}
-		if len(certificatesByHostname) != len(hostnamesSlice) {
-			t.Logf("Last certs payload: %s", certs)
-			t.Fatalf("Timed out waiting for non-temporary TLS certificates for hosts %v; found %v", hostnamesSlice, certificatesByHostname)
+		if err := utils.VerifyNamedTLSEndpoints(ctx, podName, namespace, mlContainerName, hostnamesSlice); err != nil {
+			t.Fatal(err)
 		}
 		return ctx
 	})

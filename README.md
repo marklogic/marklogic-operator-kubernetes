@@ -78,6 +78,25 @@ kubectl get crd | grep 'marklogic'
 `helm upgrade` updates the CRDs, RBAC and operator in place; StatefulSets, PVCs and data are
 preserved. Review the following before upgrading, because some existing pods are restarted:
 
+* **Verify management TLS before upgrading.** When TLS on default app servers uses
+  `tls.caSecretName`, 1.4.0 verifies the server chain against the Secret's `cacert.pem`
+  and the Pod DNS name against a DNS subject alternative name (SAN). A CN alone fails.
+  Check the bootstrap Manage endpoint (8002) for dynamic groups and object storage,
+  and each dynamic Admin endpoint (8001) before joining, including future HPA ordinals.
+  The operator verifies the Pod FQDN even when connecting by Pod IP. A CA Secret alone
+  works only if the endpoint already presents a trusted certificate for that name.
+  For named certificates the Pod also selects the file by exact CN. From this source
+  tree, run the offline check for each named certificate using public PEM files only.
+
+  ```sh
+  go run ./hack/check-management-cert dnode-0.dnode.prod.svc.cluster.local cacert.pem tls.crt
+  ```
+
+  Use your actual group, namespace and cluster domain. Reissue mismatched certificates,
+  install the required chain and verify what the live ports serve before upgrading.
+  A file check cannot confirm which certificate a running server presents. The existing
+  self-signed mode without a configured CA still encrypts traffic without verifying the
+  server identity. Keep the CA configured for authenticated TLS.
 * **Check both image tags.** Reusing old Helm values can keep the manager and HAProxy
   installer on 1.3.x. Verify `controllerManager.manager.image.tag` and any
   `controllerManager.manager.haproxyReloaderImage` override in the rendered Deployment.

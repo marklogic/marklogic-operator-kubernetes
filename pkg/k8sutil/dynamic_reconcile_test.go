@@ -4,6 +4,8 @@ package k8sutil
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"strings"
@@ -2056,6 +2058,31 @@ func TestStartupTimeoutIgnoresPodWhoseMemberOwnerIsThisInstance(t *testing.T) {
 		hosts := markDynamicPodStartupTimeouts(group, []corev1.Pod{pod}, []marklogicv1.DynamicHostStatus{record}, time.Now())
 		if host, _ := findDynamicHostStatusByPod(hosts, "dynamic-0"); host.State == dynamicHostStateFailed {
 			t.Fatalf("pass %d: a pod that already joined must not hit the startup timeout: %+v", pass, host)
+		}
+	}
+}
+
+func TestRestartRecoveryCertificateFailureNeverRecreatesPod(t *testing.T) {
+	h := newDrainHarness(t, 1, 1, false)
+	h.ml.members = nil
+	h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) { return "secret-token", nil }
+	// net/http includes the URL even though the handshake failed before any POST.
+	certErr := &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}
+	h.ml.joinFn = func(_, _ string) error {
+		return fmt.Errorf("Post https://192.0.2.1:8001/admin/v1/init: %w", certErr)
+	}
+	setDynamicHostRecords(t, h, marklogicv1.DynamicHostStatus{
+		PodName: "dynamic-0", PodUID: "dynamic-0-uid", MemberPodUID: "previous-owner",
+		Hostname: drainPodFQDN("dynamic-0"), HostID: "1000", State: dynamicHostStateJoined,
+	})
+	for i := 0; i < 2; i++ {
+		restartRecoveryPass(t, h)
+		host := h.group().Status.Dynamic.Hosts[0]
+		if host.PendingInit != nil || host.MemberPodUID != "previous-owner" || dynamicPodMarkedDeleted(t, h, "dynamic-0-uid") {
+			t.Fatalf("unsent init changed member ownership or scheduled recovery: %+v", host)
+		}
+		if !strings.Contains(host.Message, "certificate") || strings.Contains(host.Message, "secret-token") {
+			t.Fatalf("missing or unsafe certificate diagnosis: %s", host.Message)
 		}
 	}
 }
