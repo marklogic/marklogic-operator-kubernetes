@@ -780,13 +780,7 @@ func isStaleEmptyDirMember(pod corev1.Pod, previousStatus marklogicv1.DynamicHos
 		return previousStatus.MemberPodUID != string(pod.UID) &&
 			(previousStatus.PendingInit == nil || previousStatus.PendingInit.PodUID != string(pod.UID))
 	}
-	if pod.CreationTimestamp.IsZero() || previousStatus.LastUpdated == nil {
-		return false
-	}
-	if !isDynamicHostMembershipState(previousStatus.State) {
-		return false
-	}
-	if !pod.CreationTimestamp.Time.After(previousStatus.LastUpdated.Time) {
+	if !isDynamicHostMembershipState(previousStatus.State) || !dynamicPodReplaced(pod, previousStatus) {
 		return false
 	}
 	if strings.TrimSpace(member.HostID) == "" {
@@ -2053,6 +2047,16 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			hostStatus.Message = previousStatus.Message
 			hostStatus.HostID = previousStatus.HostID
 			hostStatus.MemberPodUID = previousStatus.MemberPodUID
+			// A 1.3.x record may only identify the old instance by time.
+			// Preserve that evidence even when the first membership read is
+			// empty, before the new UID and LastUpdated replace it.
+			if emptyDir && hostStatus.MemberPodUID == "" && (staleEmptyDirMember ||
+				(!memberFound && hostStatus.HostID != "" && isDynamicHostMembershipState(previousStatus.State) && dynamicPodReplaced(pod, previousStatus))) {
+				hostStatus.MemberPodUID = dynamicUnknownMemberOwner
+				if previousStatus.PodUID != "" && previousStatus.PodUID != string(pod.UID) {
+					hostStatus.MemberPodUID = previousStatus.PodUID
+				}
+			}
 			if emptyDir && unconfirmedReplacement(previousStatus) {
 				// The transient dispatch state may change while membership is
 				// still absent. Preserve which identity cannot be credited.
@@ -2077,7 +2081,11 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 
 		clearedRemoval := !memberFound && emptyDir && hostStatus.RemovalAttempts > 0
 		if clearedRemoval {
-			hostStatus.HostID = ""
+			// An absent old member ends the removal attempt, but does not
+			// prove that a replacement's in-flight join has completed.
+			if !unconfirmedReplacement(hostStatus) {
+				hostStatus.HostID = ""
+			}
 			hostStatus.RemovalAttempts = 0
 			hostStatus.Message = ""
 		}
@@ -2096,8 +2104,12 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 				}
 				preservePreviousState := false
 				switch previousStatus.State {
-				case dynamicHostStateRetained, dynamicHostStateRemoving, dynamicHostStateRemoved, dynamicHostStateRejoined:
+				case dynamicHostStateRetained, dynamicHostStateRemoved, dynamicHostStateRejoined:
 					preservePreviousState = true
+				case dynamicHostStateRemoving:
+					// Only a stale-member removal is scoped to a specific old
+					// HostID. An ordinary scale-in must keep excluding the pod.
+					preservePreviousState = previousStatus.RemovalAttempts == 0 || isRecordedStaleRemoval(previousStatus, member)
 				case dynamicHostStateFailed:
 					preservePreviousState = shouldPreserveFailedDynamicHostState(previousStatus, pod, member)
 				}
@@ -2116,15 +2128,6 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			}
 			if member.HostID != "" {
 				hostStatus.HostID = member.HostID
-			}
-			if hostStatus.MemberPodUID == "" {
-				// Keep explicit evidence that the member belongs to an earlier pod instance. A record
-				// written by 1.3.x has no UID at all, and an empty owner would let the next pass count
-				// the old member for this pod.
-				hostStatus.MemberPodUID = dynamicUnknownMemberOwner
-				if previousStatus.PodUID != "" && previousStatus.PodUID != string(pod.UID) {
-					hostStatus.MemberPodUID = previousStatus.PodUID
-				}
 			}
 			if (previousStatus.State == dynamicHostStateRemoving || previousStatus.State == dynamicHostStateFailed) &&
 				(previousStatus.RemovalAttempts == 0 || hostStatus.RemovalAttempts > 0) {
@@ -2204,7 +2207,15 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 		if podName == "" || statusSeen[podName] {
 			continue
 		}
-		if previousStatus.State == dynamicHostStateRetained || previousStatus.State == dynamicHostStateFailed || previousStatus.State == dynamicHostStateRemoving || previousStatus.State == dynamicHostStateRemoved || previousStatus.State == dynamicHostStateRejoinPending {
+		// A replacement and the old member can both be absent for a pass.
+		// Keep the ownership evidence until this ordinal leaves desired scope.
+		inScope := podOrdinal(podName) < int(desiredDynamicReplicas(oc.MarklogicGroup))
+		if emptyDir && !inScope && unconfirmedReplacement(previousStatus) {
+			continue
+		}
+		keepIdentity := emptyDir && inScope && previousStatus.HostID != "" &&
+			(unconfirmedReplacement(previousStatus) || isDynamicHostMembershipState(previousStatus.State))
+		if keepIdentity || previousStatus.State == dynamicHostStateRetained || previousStatus.State == dynamicHostStateFailed || previousStatus.State == dynamicHostStateRemoving || previousStatus.State == dynamicHostStateRemoved || previousStatus.State == dynamicHostStateRejoinPending {
 			statuses = append(statuses, previousStatus)
 			statusSeen[podName] = true
 		}
@@ -2286,7 +2297,7 @@ func dynamicPodReplaced(pod corev1.Pod, recorded marklogicv1.DynamicHostStatus) 
 	if recorded.PodUID != "" {
 		return recorded.PodUID != string(pod.UID)
 	}
-	return recorded.LastUpdated != nil && !pod.CreationTimestamp.IsZero() && pod.CreationTimestamp.Time.After(recorded.LastUpdated.Time)
+	return !recorded.LastUpdated.IsZero() && !pod.CreationTimestamp.IsZero() && pod.CreationTimestamp.Time.After(recorded.LastUpdated.Time)
 }
 
 func shouldPreserveFailedDynamicHostState(previousStatus marklogicv1.DynamicHostStatus, pod corev1.Pod, member mlmanage.GroupHost) bool {
