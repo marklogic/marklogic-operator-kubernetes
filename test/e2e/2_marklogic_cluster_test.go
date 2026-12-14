@@ -15,7 +15,6 @@ import (
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	coreV1 "k8s.io/api/core/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -129,21 +128,18 @@ func TestMarklogicCluster(t *testing.T) {
 	runTopLevelParallel(t)
 	feature := features.New("Marklogic Cluster Test").WithLabel("type", "cluster-test")
 
-	// Create dedicated test namespace
+	// Register each successful creation immediately. A skipped or failed
+	// setup can bypass the e2e-framework teardown step.
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		t.Log("Creating test namespace: " + mlNamespace)
-		client := c.Client()
-		mlNs := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   mlNamespace,
-				Labels: namespaceLabels(),
-			},
-		}
-		if err := client.Resources().Create(ctx, mlNs); err != nil {
-			if !apierrors.IsAlreadyExists(err) {
-				t.Fatalf("Failed to create namespace %s: %v", mlNamespace, err)
+		client := c.Client().Resources().GetControllerRuntimeClient()
+		for _, name := range []string{mlNamespace, "loki", "grafana"} {
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+			if name == mlNamespace {
+				ns.Labels = namespaceLabels()
 			}
-			t.Logf("Namespace %s already exists", mlNamespace)
+			if err := utils.CreateTestFixture(ctx, t, client, ns); err != nil {
+				t.Fatalf("Creating logging namespace: %v", err)
+			}
 		}
 		return ctx
 	})
@@ -158,31 +154,6 @@ func TestMarklogicCluster(t *testing.T) {
 				utils.SkipCheckf(t, "Skipping Loki/Grafana-dependent checks due external Helm repository connectivity issue: %v", err)
 			}
 			t.Fatalf("Failed to add helm repo: %v", err)
-		}
-
-		// Clean up any existing Loki installation
-		t.Log("Cleaning up any existing Loki installation...")
-		e2eutils.RunCommand("helm uninstall loki -n loki --ignore-not-found 2>/dev/null || true")
-
-		// Delete loki namespace and wait for it to fully terminate before reinstalling
-		t.Log("Ensuring loki namespace is clean...")
-		lokiNs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "loki"}}
-		client.Resources().Delete(ctx, lokiNs)
-		t.Log("Waiting for loki namespace to fully terminate...")
-		terminated := false
-		for i := 0; i < 24; i++ { // up to 120 seconds
-			existing := &corev1.Namespace{}
-			if err := client.Resources().Get(ctx, "loki", "", existing); err != nil {
-				if apierrors.IsNotFound(err) {
-					terminated = true
-					break // namespace is fully gone
-				}
-				// transient API error — keep polling
-			}
-			time.Sleep(5 * time.Second)
-		}
-		if !terminated {
-			t.Fatal("Loki namespace did not terminate within 120 seconds")
 		}
 
 		t.Log("Installing the Loki Helm chart")
@@ -279,7 +250,7 @@ func TestMarklogicCluster(t *testing.T) {
 		t.Log("All Loki pods are ready")
 
 		t.Log("Installing the Grafana Helm chart")
-		err = utils.InstallHelmChart("grafana", "grafana/grafana", "grafana", "8.3.2")
+		err = utils.InstallHelmChart("grafana", "grafana/grafana", "grafana", "8.3.2", "grafana.yaml")
 		if err != nil {
 			t.Fatalf("Failed to install grafana helm chart: %v", err)
 		}
@@ -339,7 +310,7 @@ func TestMarklogicCluster(t *testing.T) {
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 
-		if err := client.Resources(mlNamespace).Create(ctx, marklogiccluster); err != nil {
+		if err := utils.CreateTestFixture(ctx, t, client.Resources().GetControllerRuntimeClient(), marklogiccluster); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
 		}
 		// wait for resource to be created
@@ -514,32 +485,6 @@ func TestMarklogicCluster(t *testing.T) {
 			return ctx
 		})
 	}
-
-	// Using feature.Teardown to clean up
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		client := c.Client()
-		if err := client.Resources(mlNamespace).Delete(ctx, marklogiccluster); err != nil {
-			if !apierrors.IsNotFound(err) {
-				t.Fatalf("Failed to delete MarklogicCluster: %s", err)
-			}
-		}
-		if err := client.Resources().Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "grafana"}}); err != nil {
-			if !apierrors.IsNotFound(err) {
-				t.Fatalf("Failed to delete namespace: %s", err)
-			}
-		}
-		if err := client.Resources().Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "loki"}}); err != nil {
-			if !apierrors.IsNotFound(err) {
-				t.Fatalf("Failed to delete namespace: %s", err)
-			}
-		}
-		if err := client.Resources().Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: mlNamespace}}); err != nil {
-			if !apierrors.IsNotFound(err) {
-				t.Fatalf("Failed to delete test namespace: %s", err)
-			}
-		}
-		return ctx
-	})
 
 	// submit the feature to be tested
 	testEnv.Test(t, feature.Feature())

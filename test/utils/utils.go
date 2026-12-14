@@ -481,7 +481,7 @@ func AddHelmRepo(chartName, url string) error {
 }
 
 func InstallHelmChart(releaseName string, chartName string, namespace string, version string, valuesFile ...string) error {
-	cmd := exec.Command("helm", "install", releaseName, chartName, "--namespace", namespace, "--create-namespace", "--version", version)
+	cmd := exec.Command("helm", "install", releaseName, chartName, "--namespace", namespace, "--version", version)
 	if len(valuesFile) > 0 {
 		valuesFilePath := filepath.Join("test", "e2e", "data", valuesFile[0])
 

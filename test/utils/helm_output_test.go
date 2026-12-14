@@ -9,7 +9,26 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"sigs.k8s.io/yaml"
 )
+
+func TestHelmGrafanaFixtureRBAC(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "e2e", "data", "grafana.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values struct {
+		RBAC           struct{ Namespaced bool }
+		ServiceAccount struct{ Name string }
+	}
+	if err := yaml.Unmarshal(data, &values); err != nil {
+		t.Fatal(err)
+	}
+	if !values.RBAC.Namespaced || values.ServiceAccount.Name != "grafana-logging-test" {
+		t.Fatal("Grafana must use namespace-scoped RBAC and a dedicated service account")
+	}
+}
 
 // Run in a separate test process so the check never redirects the parent
 // runner's stdout/stderr while other tests are writing their events.
@@ -22,8 +41,10 @@ func TestHelmHelpersKeepTestOutputClean(t *testing.T) {
 		if err := os.MkdirAll(data, 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(data, "loki.yaml"), nil, 0600); err != nil {
-			t.Fatal(err)
+		for _, values := range []string{"loki.yaml", "grafana.yaml"} {
+			if err := os.WriteFile(filepath.Join(data, values), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
 		}
 		cmd.Env = append(os.Environ(), child+"=1")
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -38,7 +59,10 @@ func TestHelmHelpersKeepTestOutputClean(t *testing.T) {
 printf '%s' 'fake-private-stdout'
 printf '%s' 'fake-private-stderr' >&2
 case "$1 $2" in
-  "repo add"|"install loki"|"install grafana") exit 0 ;;
+  "repo add") exit 0 ;;
+  "install loki"|"install grafana")
+    case " $* " in *" --create-namespace "*) exit 43 ;; esac
+    case "$*" in *" -f test/e2e/data/$2.yaml") exit 0 ;; *) exit 44 ;; esac ;;
   *) exit 42 ;;
 esac
 `
@@ -59,7 +83,7 @@ esac
 	if err := InstallHelmChart("loki", "grafana/loki", "loki", "6.6.5", "loki.yaml"); err != nil {
 		t.Fatal(err)
 	}
-	if err := InstallHelmChart("grafana", "grafana/grafana", "grafana", "8.3.2"); err != nil {
+	if err := InstallHelmChart("grafana", "grafana/grafana", "grafana", "8.3.2", "grafana.yaml"); err != nil {
 		t.Fatal(err)
 	}
 	if err := InstallHelmChart("fail", "fake-private-chart", "test", "0"); err == nil ||

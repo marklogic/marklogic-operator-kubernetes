@@ -111,6 +111,14 @@ make e2e-setup-minikube MINIKUBE_PROFILE=e2e-namespace MINIKUBE_REUSE=true E2E_S
 wait
 ```
 
+The cluster logging test requires `ml-cluster-test`, `loki` and `grafana` to be
+absent. It creates those namespaces and deletes them using the original UIDs,
+including when setup fails or skips. The upgrade runner waits for their removal.
+After an interrupted run, verify ownership of any remaining namespaces before
+retrying. Grafana uses a dedicated service account and namespace-scoped RBAC.
+The log check requires a matching entry in the Loki `Line` column. The query
+expression in Grafana metadata cannot satisfy the check.
+
 ---
 
 ## EKS (CI / full test run)

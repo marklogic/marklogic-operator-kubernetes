@@ -714,7 +714,14 @@ func (r *upgradeRunner) deployMarkLogicCluster(namespace, clusterName string) {
 // deleteNamespaceAndWait reports a namespace that is not deleted in time as a test error but lets
 // cleanup continue, so the remaining resources are still cleaned up and reported.
 func (r *upgradeRunner) deleteNamespaceAndWait(namespace string) bool {
-	r.runCommandAllowFailure("kubectl", "delete", "namespace", namespace, "--ignore-not-found", "--wait=false")
+	// The logging test already requested deletion with UID preconditions.
+	// A name-only delete here could remove a replacement or another user's release.
+	switch namespace {
+	case "ml-cluster-test", "loki", "grafana":
+		r.testingT.Logf("Waiting for logging fixture %s to finish cleanup", namespace)
+	default:
+		r.runCommandAllowFailure("kubectl", "delete", "namespace", namespace, "--ignore-not-found", "--wait=false")
+	}
 	deadline := time.Now().Add(defaultNamespaceWaitTimeout)
 	for time.Now().Before(deadline) {
 		if !r.namespaceExists(namespace) {

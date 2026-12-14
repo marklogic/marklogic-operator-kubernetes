@@ -47,6 +47,8 @@ var (
 	useExistingOperator     = strings.EqualFold(os.Getenv("E2E_USE_EXISTING_OPERATOR"), "true")
 	topLevelParallelEnabled = !strings.EqualFold(envOrDefault("E2E_TOP_LEVEL_PARALLEL", "true"), "false")
 
+	// Logging namespaces (ml-cluster-test, loki and grafana) are owned by
+	// their creating test and must never be pre-deleted by name.
 	staleE2ENamespaces = []string{
 		"ml-dynamic-host",
 		"ml-dynamic-drain-pvc",
@@ -57,7 +59,6 @@ var (
 		"ml-dynamic-drain-cancel-emptydir",
 		"ml-dynamic-drain-hpa-pvc",
 		"ml-dynamic-drain-hpa-emptydir",
-		"ml-cluster-test",
 		"ednode",
 		"tls-self-signed",
 		"marklogic-tlsnamed",
@@ -78,8 +79,6 @@ var (
 		"istio-resilience-test",
 		"istio-multinode-test",
 		"non-istio-test",
-		"loki",
-		"grafana",
 	}
 )
 

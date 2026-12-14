@@ -62,7 +62,7 @@ func TestCleanupFakeCLIHelper(t *testing.T) {
 	}
 	if mode == "scenario" {
 		r.current = scenarioState{name: "fake", release: "mlop-upg-cluster-x", operatorNamespace: "mlop-upg-cluster-x",
-			namespaces: []string{"ml-upg-base-x", "mlop-upg-cluster-x"}}
+			namespaces: []string{"ml-upg-base-x", "mlop-upg-cluster-x", "ml-cluster-test", "loki", "grafana"}}
 		r.cleanupCurrentScenario()
 		return
 	}
@@ -114,7 +114,9 @@ func TestCleanupFailsClosed(t *testing.T) {
 			wantCalls:   []string{"kubectl delete namespace ml-upg-base-x"},
 			forbidCalls: []string{"delete clusterrole", "kubectl delete namespace mlop-upg-cluster-x"}},
 		{name: "scenario cleanup", mode: "scenario", owner: upgradeOwner, wantRBACDeletes: rbacDeletes,
-			wantCalls: []string{"helm uninstall", "kubectl delete namespace mlop-upg-cluster-x"}},
+			wantCalls: []string{"helm uninstall", "kubectl delete namespace mlop-upg-cluster-x",
+				"get namespace ml-cluster-test", "get namespace loki", "get namespace grafana"},
+			forbidCalls: []string{"delete namespace ml-cluster-test", "delete namespace loki", "delete namespace grafana"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bin := t.TempDir()
