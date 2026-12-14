@@ -96,7 +96,7 @@ func generateDynamicDrainHAProxyData(ctx context.Context, reader client.Reader, 
 }
 
 func routableDynamicMember(host marklogicv1.DynamicHostStatus) bool {
-	if host.PodUID == "" || host.PodUID != host.MemberPodUID || host.PendingInit != nil {
+	if host.PodUID == "" || host.PodUID != host.MemberPodUID || host.PendingInit != nil || identityHistoryFull(host) {
 		return false
 	}
 	switch host.State {

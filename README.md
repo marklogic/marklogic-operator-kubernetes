@@ -78,6 +78,12 @@ kubectl get crd | grep 'marklogic'
 `helm upgrade` updates the CRDs, RBAC and operator in place; StatefulSets, PVCs and data are
 preserved. Review the following before upgrading, because some existing pods are restarted:
 
+* **Install the matching CRDs before starting the new controller.** Use the
+  chart and controller from the same build, including when moving between
+  release candidates. Dynamic EmptyDir groups record additional host IDs
+  while replacing a Pod. An older Group CRD can discard this information.
+  The controller requires a valid status checkpoint before sending init.
+  See [dynamic host identity recovery](docs/dynamic-enode-hpa-technical.md#dynamic-host-identity-recovery).
 * **Verify management TLS before upgrading.** When TLS on default app servers uses
   `tls.caSecretName`, 1.4.0 verifies the server chain against the Secret's `cacert.pem`
   and the Pod DNS name against a DNS subject alternative name (SAN). A CN alone fails.

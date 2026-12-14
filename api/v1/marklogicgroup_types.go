@@ -473,6 +473,19 @@ type DynamicHostStatus struct {
 	// PendingInit records a restart-recovery init whose outcome is unknown. It belongs to the pod
 	// instance the init was sent to and is dropped when that pod is replaced.
 	PendingInit *DynamicHostPendingInit `json:"pendingInit,omitempty"`
+	// IdentityHistory preserves additional host IDs across unresolved EmptyDir replacements.
+	// It is cleared when membership is confirmed.
+	IdentityHistory *DynamicHostIdentityHistory `json:"identityHistory,omitempty"`
+}
+
+// DynamicHostIdentityHistory records exclusions, never permission to route traffic.
+type DynamicHostIdentityHistory struct {
+	// Observed maps each additional host ID to the only Pod UID that could have joined
+	// with it, or an empty string if it predates the pending join.
+	// +kubebuilder:validation:MaxProperties=16
+	Observed map[string]string `json:"observed,omitempty"`
+	// Exhausted stops automatic recovery if another identity cannot be recorded safely.
+	Exhausted bool `json:"exhausted,omitempty"`
 }
 
 // DynamicHostPendingInit identifies an init request whose outcome is unknown.

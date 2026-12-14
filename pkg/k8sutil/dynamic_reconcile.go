@@ -48,6 +48,7 @@ const (
 	dynamicReasonInvalidConfig       = "InvalidConfiguration"
 	dynamicReasonGroupConfigFailed   = "GroupConfigFailed"
 	dynamicReasonJoinFailed          = "JoinFailed"
+	dynamicReasonIdentityHistoryFull = "HostIdentityHistoryFull"
 	dynamicReasonRemoveFailed        = "RemoveFailed"
 	dynamicReasonPodStartupTimeout   = "PodStartupTimeout"
 	dynamicReasonRetryBudgetExceeded = "RetryBudgetExhausted"
@@ -420,13 +421,29 @@ func (oc *OperatorContext) reconcileDynamicLifecycle(groupClient mlmanage.Client
 	}
 
 	staleReplacementCandidates := oc.staleEmptyDirReplacementCandidates(pods, members, previousHosts)
-	if len(staleReplacementCandidates) > 0 {
-		return oc.reconcileDynamicStaleReplacement(groupClient, clusterName, desiredReplicas, hostStatuses, localReadyReplicas, readyReplicas, staleReplacementCandidates)
+	for i, candidate := range staleReplacementCandidates {
+		// This observation may have exhausted the history for just this
+		// ordinal. Never dispatch its removal, even on the first such pass.
+		if host, found := findDynamicHostStatusByPod(hostStatuses, candidate.PodName); found && !identityHistoryFull(host) {
+			return oc.reconcileDynamicStaleReplacement(groupClient, clusterName, desiredReplicas, hostStatuses, localReadyReplicas, readyReplicas, staleReplacementCandidates[i:])
+		}
 	}
 
 	restartRecoveryCandidates := oc.dynamicRestartRecoveryCandidates(pods, members, hostStatuses)
 	if len(restartRecoveryCandidates) > 0 {
 		return oc.reconcileDynamicRestartRecovery(groupClient, clusterName, groupName, tokenDuration, desiredReplicas, pods, members, hostStatuses, localReadyReplicas, readyReplicas, restartRecoveryCandidates)
+	}
+
+	if len(joinCandidates) == 0 {
+		for _, host := range hostStatuses {
+			if identityHistoryFull(host) {
+				message := fmt.Sprintf("cannot safely distinguish host IDs for %s. Verify membership before resuming dynamic recovery", host.PodName)
+				if err := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonIdentityHistoryFull, message, true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
+					return result.Error(err)
+				}
+				return result.Done()
+			}
+		}
 	}
 
 	if desiredReplicas <= readyReplicas {
@@ -741,12 +758,82 @@ func couldBePreviousMember(previous marklogicv1.DynamicHostStatus, member mlmana
 // recovery failures, even without hostId. Retain this evidence for detecting
 // replacements. Startup exemptions separately require a confirmed member.
 func hasDynamicInstanceHistory(host marklogicv1.DynamicHostStatus) bool {
-	return host.PodUID != "" || host.MemberPodUID != "" || !host.LastUpdated.IsZero() || host.HostID != "" || host.PendingInit != nil
+	return host.PodUID != "" || host.MemberPodUID != "" || !host.LastUpdated.IsZero() || host.HostID != "" || host.PendingInit != nil || host.IdentityHistory != nil
+}
+
+// Preserve additional identities only during an unresolved handover. HostID
+// remains the current membership or removal target. A retry must never evict
+// an older exclusion to make a new one fit.
+const (
+	maxAdditionalHostIDs = 16
+	// Bound the raw supplemental ID and UID data to 4 KiB per unresolved
+	// ordinal. Refuse oversized values instead of truncating identities.
+	maxDynamicIdentityBytes = 128
+)
+
+func identityHistoryFull(host marklogicv1.DynamicHostStatus) bool {
+	return host.IdentityHistory != nil && host.IdentityHistory.Exhausted
+}
+
+func rememberDynamicHostID(host *marklogicv1.DynamicHostStatus, id, possibleUID string) {
+	id = strings.TrimSpace(id)
+	if id == "" || identityHistoryFull(*host) {
+		return
+	}
+	if host.IdentityHistory == nil {
+		host.IdentityHistory = &marklogicv1.DynamicHostIdentityHistory{}
+	}
+	history := host.IdentityHistory
+	if _, seen := history.Observed[id]; seen {
+		return
+	}
+	if len(history.Observed) >= maxAdditionalHostIDs || len(id) > maxDynamicIdentityBytes || len(possibleUID) > maxDynamicIdentityBytes {
+		history.Exhausted = true
+		return
+	}
+	if history.Observed == nil {
+		history.Observed = make(map[string]string)
+	}
+	history.Observed[id] = possibleUID
+}
+
+// A token lookup failure does not associate a visible Pod with a subsequent
+// membership observation. Only a prior membership or dispatch can do so.
+func possibleDynamicMemberUID(host marklogicv1.DynamicHostStatus) string {
+	if host.MemberPodUID == host.PodUID || unconfirmedReplacement(host) ||
+		(host.PendingInit != nil && host.PendingInit.PodUID == host.PodUID) {
+		return host.PodUID
+	}
+	return ""
+}
+
+// The active ID has its own slot. Move the displaced ID into the exclusion
+// set and avoid counting a returning ID twice against the bound.
+func replaceUnresolvedHostID(host *marklogicv1.DynamicHostStatus, previous marklogicv1.DynamicHostStatus, id string) {
+	if history := host.IdentityHistory; history != nil {
+		delete(history.Observed, strings.TrimSpace(id))
+	}
+	owner := ""
+	if !unconfirmedReplacement(previous) && previous.RemovalAttempts == 0 && previous.MemberPodUID == previous.PodUID {
+		owner = previous.PodUID
+	}
+	rememberDynamicHostID(host, previous.HostID, owner)
+	host.HostID = id
+}
+
+// Seeing an ID while the Pod is absent cannot authorize a join. Even if
+// the last attempted init took effect, no later UID can own that ID.
+func excludedDynamicHostID(host marklogicv1.DynamicHostStatus, pod corev1.Pod, member mlmanage.GroupHost) bool {
+	if host.IdentityHistory == nil {
+		return false
+	}
+	owner, known := host.IdentityHistory.Observed[strings.TrimSpace(member.HostID)]
+	return known && (owner == "" || owner != string(pod.UID)) && !dynamicPodPredatesLegacyRecord(pod, host)
 }
 
 // Membership ownership does not change with local readiness or removal retry state.
 func isStaleEmptyDirMember(pod corev1.Pod, previous marklogicv1.DynamicHostStatus, member mlmanage.GroupHost) bool {
-	if isRecordedStaleRemoval(previous, member) {
+	if excludedDynamicHostID(previous, pod, member) || isRecordedStaleRemoval(previous, member) {
 		return true
 	}
 	if unconfirmedReplacement(previous) {
@@ -791,7 +878,7 @@ func (oc *OperatorContext) dynamicRestartRecoveryCandidates(pods []corev1.Pod, m
 			continue
 		}
 		hostStatus, hasStatus := hostStatusByPod[pod.Name]
-		if !hasStatus || !isDynamicRestartRecoveryExpectedHost(hostStatus) {
+		if !hasStatus || identityHistoryFull(hostStatus) || !isDynamicRestartRecoveryExpectedHost(hostStatus) {
 			continue
 		}
 		if pending := hostStatus.PendingInit; pending != nil && pending.PodUID == string(pod.UID) && time.Now().Before(pending.RecheckAfter.Time) {
@@ -1173,6 +1260,18 @@ func (oc *OperatorContext) writeDynamicStatus(phase, reason, message string, boo
 	}
 
 	hosts = reconcileDynamicHostLastUpdated(current, hosts, now)
+	// An older CRD silently prunes unknown status fields. Include even an
+	// empty history in an EmptyDir dispatch checkpoint so that strict API
+	// validation rejects the write before init can reach the Pod.
+	var statusOptions []client.SubResourcePatchOption
+	for i := range hosts {
+		if hosts[i].PendingInit != nil && hosts[i].IdentityHistory == nil {
+			hosts[i].IdentityHistory = &marklogicv1.DynamicHostIdentityHistory{}
+		}
+		if hosts[i].IdentityHistory != nil && len(statusOptions) == 0 {
+			statusOptions = append(statusOptions, client.FieldValidation(metav1.FieldValidationStrict))
+		}
+	}
 
 	next := &marklogicv1.DynamicGroupStatus{
 		Phase:               phase,
@@ -1211,7 +1310,11 @@ func (oc *OperatorContext) writeDynamicStatus(phase, reason, message string, boo
 
 	oc.MarklogicGroup.Status.Dynamic = next
 	expectedDrain := drain.DeepCopy()
-	if err := oc.Client.Status().Patch(oc.Ctx, oc.MarklogicGroup, patch); err != nil {
+	if err := oc.Client.Status().Patch(oc.Ctx, oc.MarklogicGroup, patch, statusOptions...); err != nil {
+		if len(statusOptions) != 0 && (apierrors.IsBadRequest(err) || apierrors.IsInvalid(err)) {
+			// A strict PATCH error may contain the entire resource.
+			return fmt.Errorf("Kubernetes rejected the dynamic host identity checkpoint (%s). Verify the installed MarklogicGroup CRD matches the operator", apierrors.ReasonForError(err))
+		}
 		return err
 	}
 	if drainChanged {
@@ -1380,9 +1483,11 @@ func reconcileDynamicHostLastUpdated(current *marklogicv1.DynamicGroupStatus, ho
 		// A membership read without a Pod can fill in a missing legacy
 		// ID. Keep the time of the last Pod observation if that is the
 		// only change: it may predate a replacement already in flight.
-		if found && previous.PodUID == "" && previous.MemberPodUID == "" && previous.LastUpdated != nil &&
-			previous.LastUpdated.Equal(host.LastUpdated) && strings.TrimSpace(previous.HostID) == "" && strings.TrimSpace(host.HostID) != "" {
-			previous.HostID = host.HostID
+		if found && previous.PodUID == "" && previous.MemberPodUID == "" && previous.LastUpdated != nil && previous.LastUpdated.Equal(host.LastUpdated) {
+			if strings.TrimSpace(previous.HostID) == "" && strings.TrimSpace(host.HostID) != "" {
+				previous.HostID = host.HostID
+			}
+			previous.IdentityHistory = host.IdentityHistory
 		}
 		if found && dynamicHostEquivalentWithoutTimestamp(previous, host) && previous.LastUpdated != nil {
 			updated.LastUpdated = previous.LastUpdated.DeepCopy()
@@ -1414,6 +1519,7 @@ func dynamicHostEquivalentWithoutTimestamp(left, right marklogicv1.DynamicHostSt
 		left.MemberPodUID == right.MemberPodUID &&
 		left.RemovalAttempts == right.RemovalAttempts &&
 		reflect.DeepEqual(left.PendingInit, right.PendingInit) &&
+		reflect.DeepEqual(left.IdentityHistory, right.IdentityHistory) &&
 		left.Hostname == right.Hostname &&
 		left.HostID == right.HostID &&
 		left.State == right.State &&
@@ -2091,6 +2197,9 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			hostStatus.Message = previousStatus.Message
 			hostStatus.HostID = previousStatus.HostID
 			hostStatus.MemberPodUID = previousStatus.MemberPodUID
+			if emptyDir {
+				hostStatus.IdentityHistory = previousStatus.IdentityHistory.DeepCopy()
+			}
 			// A 1.3.x record may only identify the old instance by time.
 			// Preserve that evidence even when the first membership read is
 			// empty, before the new UID and LastUpdated replace it.
@@ -2131,7 +2240,10 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			hostStatus.Message = ""
 		}
 
-		if memberFound && !staleEmptyDirMember {
+		if identityHistoryFull(hostStatus) {
+			hostStatus.State = dynamicHostStateFailed
+			hostStatus.Message = "host identity history exhausted. Verify membership before recovery"
+		} else if memberFound && !staleEmptyDirMember {
 			hostStatus.State = dynamicHostStateJoined
 			hostStatus.HostID = member.HostID
 			hostStatus.MemberPodUID = string(pod.UID)
@@ -2160,18 +2272,28 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 					hostStatus.Message = previousStatus.Message
 				}
 			}
+			if emptyDir && strings.TrimSpace(member.HostID) != "" {
+				if locallyReady && pod.DeletionTimestamp == nil && isDynamicHostMembershipState(hostStatus.State) {
+					hostStatus.IdentityHistory = nil
+				} else if hasPrevious && !couldBePreviousMember(previousStatus, member) {
+					// A second replacement can arrive before this Pod is ready.
+					replaceUnresolvedHostID(&hostStatus, previousStatus, member.HostID)
+				}
+			}
 			// A timed-out member is withheld from HAProxy. Keep the
 			// readiness shortfall so reconciliation explicitly retries
 			// while the owner or ID still needs confirmation.
-			if locallyReady && !isDynamicPodStartupTimeoutFailure(hostStatus) {
+			if locallyReady && !identityHistoryFull(hostStatus) && !isDynamicPodStartupTimeoutFailure(hostStatus) {
 				readyReplicas++
 			}
 		} else if staleEmptyDirMember {
 			if !isRecordedStaleRemoval(previousStatus, member) {
 				hostStatus.RemovalAttempts = 0
 			}
-			if strings.TrimSpace(member.HostID) != "" {
-				hostStatus.HostID = member.HostID
+			if id := strings.TrimSpace(member.HostID); id != "" && id != strings.TrimSpace(hostStatus.HostID) {
+				// A different stale ID becomes the removal target. Keep
+				// the prior ID excluded if it subsequently returns.
+				replaceUnresolvedHostID(&hostStatus, previousStatus, member.HostID)
 			}
 			if (previousStatus.State == dynamicHostStateRemoving || previousStatus.State == dynamicHostStateFailed) &&
 				(previousStatus.RemovalAttempts == 0 || hostStatus.RemovalAttempts > 0) {
@@ -2241,12 +2363,22 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 		if podName == "" || statusSeen[podName] {
 			continue
 		}
-		if previousStatus, hasPrevious := statusByPod[podName]; hasPrevious && emptyDir && hasDynamicInstanceHistory(previousStatus) &&
+		previousStatus, hasPrevious := statusByPod[podName]
+		id := strings.TrimSpace(member.HostID)
+		if hasPrevious && emptyDir && identityHistoryFull(previousStatus) {
+			statuses = append(statuses, previousStatus)
+		} else if hasPrevious && emptyDir && id != "" && strings.TrimSpace(previousStatus.HostID) != "" && !couldBePreviousMember(previousStatus, member) {
+			// No Pod is visible. This ID may confirm the last dispatch,
+			// but it cannot confirm a subsequent Pod's dispatch.
+			previousStatus.IdentityHistory = previousStatus.IdentityHistory.DeepCopy()
+			rememberDynamicHostID(&previousStatus, id, possibleDynamicMemberUID(previousStatus))
+			statuses = append(statuses, previousStatus)
+		} else if hasPrevious && emptyDir && hasDynamicInstanceHistory(previousStatus) &&
 			(previousStatus.MemberPodUID == "" || unconfirmedReplacement(previousStatus)) &&
 			(strings.TrimSpace(previousStatus.HostID) == "" || couldBePreviousMember(previousStatus, member)) {
 			// Fill in a missing ID without inventing a UID for a legacy
 			// row or overwriting an ID already excluded by a replacement.
-			if id := strings.TrimSpace(member.HostID); id != "" && strings.TrimSpace(previousStatus.HostID) == "" {
+			if id != "" && strings.TrimSpace(previousStatus.HostID) == "" {
 				previousStatus.HostID = id
 				if unconfirmedReplacement(previousStatus) && previousStatus.PodUID != "" {
 					// The first ID after dispatch can belong to that UID,
@@ -2287,7 +2419,7 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 		// A replacement and the old member can both be absent for a pass.
 		// Keep the ownership evidence until this ordinal leaves desired scope.
 		inScope := podOrdinal(podName) < int(desiredDynamicReplicas(oc.MarklogicGroup))
-		if emptyDir && !inScope && (unconfirmedReplacement(previousStatus) || previousStatus.PendingInit != nil) {
+		if emptyDir && !inScope && (unconfirmedReplacement(previousStatus) || previousStatus.PendingInit != nil || previousStatus.IdentityHistory != nil) {
 			continue
 		}
 		keepIdentity := emptyDir && inScope && hasDynamicInstanceHistory(previousStatus)
@@ -2387,7 +2519,7 @@ func recordDynamicMemberOwner(hosts []marklogicv1.DynamicHostStatus, pod corev1.
 		if hosts[i].PodName != pod.Name {
 			continue
 		}
-		if unconfirmedReplacement(hosts[i]) && isStaleEmptyDirMember(pod, hosts[i], member) {
+		if identityHistoryFull(hosts[i]) || excludedDynamicHostID(hosts[i], pod, member) || unconfirmedReplacement(hosts[i]) && isStaleEmptyDirMember(pod, hosts[i], member) {
 			return fmt.Errorf("replacement %s has not acquired a new host ID", pod.Name)
 		}
 		hosts[i].MemberPodUID = string(pod.UID)

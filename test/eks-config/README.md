@@ -268,6 +268,18 @@ creating RBAC. If it stops on an old schema, inspect the retained definitions
 and complete an upgrade on the isolated cluster before retrying fresh.
 Do not force ownership or remove finalizers to bypass these checks.
 
+An earlier candidate with the same chart version can have a third schema.
+Even an optional Group status field changes the full spec comparison. Fresh
+requires the target pair. Upgrade accepts the baseline or target pair.
+Both reject any other pair. Prefer a clean, dedicated test cluster. To reuse the old
+cluster, have its owner take exclusive access, back up both definitions and
+verify the exact prior specs, UIDs, resource versions, field managers, Helm
+ownership and absence of instances across all namespaces. Stop if any check
+fails or a release is still active. After reviewing the precise difference,
+the owner can dry-run and apply an in-place schema update with UID and
+resource version preconditions. Stop on conflicts. Recheck both UIDs,
+ownership, readiness, target specs and empty instance lists before retrying.
+
 Upgrade cleanup records namespace UIDs at creation. A separate cleanup run
 uses the UIDs from its initial inventory. Before uninstalling Helm, the runner
 checks the expected release and namespace and confirms the namespace UID.
