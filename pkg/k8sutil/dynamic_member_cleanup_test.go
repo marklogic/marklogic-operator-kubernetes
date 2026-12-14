@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -103,6 +104,93 @@ func TestDynamicGroupDeletionSkipsHistoryOnlyOrdinals(t *testing.T) {
 			reconcileMemberCleanupForTest(t, h)
 			assertMemberCleanupComplete(t, h, true, old.HostID)
 		})
+	}
+}
+
+func TestDynamicGroupDeletionWithLivePods(t *testing.T) {
+	for _, pvc := range []bool{false, true} {
+		for _, members := range []int{2, 3} {
+			t.Run(fmt.Sprintf("pvc=%t/members=%d", pvc, members), func(t *testing.T) {
+				h := newDrainHarness(t, 3, 3, pvc)
+				h.ml.members = h.ml.members[:members]
+				high := &corev1.Pod{}
+				key := client.ObjectKey{Namespace: drainTestNamespace, Name: "dynamic-2"}
+				if err := h.client.Get(t.Context(), key, high); err != nil {
+					t.Fatal(err)
+				}
+				const other = "example.org/keep"
+				controllerutil.AddFinalizer(high, other)
+				if err := h.client.Update(t.Context(), high); err != nil {
+					t.Fatal(err)
+				}
+
+				// The StatefulSet and all its Pods can outlive the Group's
+				// cleanup. The highest ordinal may never have joined.
+				groupKey := client.ObjectKeyFromObject(h.group())
+				startGroupDeletionForCleanup(t, h)
+				for range 3 {
+					if reconcileMemberCleanupForTest(t, h) <= 0 || !controllerutil.ContainsFinalizer(h.group(), dynamicGroupCleanupFinalizer) {
+						t.Fatal("group cleanup must recheck membership before releasing its finalizer")
+					}
+				}
+				want := []string{"1002", "1001", "1000"}[3-members:]
+				if !slices.Equal(h.ml.removed, want) || len(h.ml.members) != 0 {
+					t.Fatalf("removed %v, want %v, remaining %v", h.ml.removed, want, h.ml.members)
+				}
+				reconcileMemberCleanupForTest(t, h)
+				if err := h.client.Get(t.Context(), groupKey, &marklogicv1.MarklogicGroup{}); !apierrors.IsNotFound(err) {
+					t.Fatalf("group finalizer not released: %v", err)
+				}
+				if h.replicas() != 3 {
+					t.Fatal("group cleanup changed the StatefulSet")
+				}
+				for i := range 3 {
+					key.Name = fmt.Sprintf("dynamic-%d", i)
+					pod := &corev1.Pod{}
+					if err := h.client.Get(t.Context(), key, pod); err != nil || pod.DeletionTimestamp != nil ||
+						controllerutil.ContainsFinalizer(pod, dynamicHostCleanupFinalizer) || (i == 2 && !controllerutil.ContainsFinalizer(pod, other)) {
+						t.Fatalf("unexpected cleanup of %s: finalizers=%v err=%v", key.Name, pod.Finalizers, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestDynamicGroupDeletionRechecksUnmarkedPod(t *testing.T) {
+	h := newDrainHarness(t, 2, 2, false)
+	startGroupDeletionForCleanup(t, h)
+	reconcileMemberCleanupForTest(t, h)
+	h.ml.listErr = errors.New("temporary membership query failure")
+	if reconcileMemberCleanupForTest(t, h) <= 0 || !slices.Equal(h.ml.removed, []string{"1001"}) {
+		t.Fatal("a failed listing must not authorize further cleanup")
+	}
+	h.ml.listErr = nil
+
+	// A new listing, not the missing Pod finalizer or a historical ID,
+	// determines whether the higher ordinal still needs cleanup.
+	high := mlmanage.GroupHost{Name: drainPodFQDN("dynamic-1"), Online: true}
+	h.ml.members = append(h.ml.members, high)
+	for _, id := range []string{"", "2001"} {
+		h.ml.members[1].HostID = id
+		if id != "" {
+			h.ml.members = append(h.ml.members, mlmanage.GroupHost{Name: "dynamic-1", HostID: "duplicate"})
+		}
+		if reconcileMemberCleanupForTest(t, h) <= 0 || !slices.Equal(h.ml.removed, []string{"1001"}) {
+			t.Fatalf("bypassed uncertain high ordinal: %v", h.ml.removed)
+		}
+	}
+	h.ml.members = h.ml.members[:2]
+	h.ml.removeErr = errors.New("temporary removal failure")
+	if reconcileMemberCleanupForTest(t, h) <= 0 || !slices.Equal(h.ml.removed, []string{"1001", "2001"}) || len(h.ml.members) != 2 {
+		t.Fatal("failed removal must retain both members and retry")
+	}
+	h.ml.removeErr = nil
+	for range 2 {
+		reconcileMemberCleanupForTest(t, h)
+	}
+	if !slices.Equal(h.ml.removed, []string{"1001", "2001", "2001", "1000"}) || len(h.ml.members) != 0 {
+		t.Fatalf("cleanup did not resume in order: %v", h.ml.removed)
 	}
 }
 

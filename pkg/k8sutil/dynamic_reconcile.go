@@ -625,9 +625,10 @@ func (oc *OperatorContext) reconcileDynamicScaleDown(groupClient mlmanage.Client
 				}
 				return result.RequeueSoon(dynamicJoinRequeueSeconds)
 			}
-			if hostID == "" && pod == nil {
-				// Recovery retains absent ordinals. They have no cleanup work
-				// and must not starve a lower ordinal during group deletion.
+			if hostID == "" && (pod == nil || (deleting && !controllerutil.ContainsFinalizer(pod, dynamicHostCleanupFinalizer))) {
+				// During Group deletion the StatefulSet can keep a cleaned Pod
+				// alive until the Group finalizer is released. Once the listing
+				// confirms absence, move on to the next ordinal.
 				continue
 			}
 			if hostID != "" {
@@ -641,7 +642,11 @@ func (oc *OperatorContext) reconcileDynamicScaleDown(groupClient mlmanage.Client
 						return oc.handleDynamicRemoveFailure(hostStatuses, candidate.PodName, candidate.Hostname, hostID, desiredReplicas, localReadyReplicas, readyReplicas, removeErr, deleting)
 					}
 				}
-				hostStatuses = setDynamicHostStatus(hostStatuses, candidate.PodName, candidate.Hostname, dynamicHostStateRemoved, "host removed from MarkLogic; waiting for pod deletion", hostID, 0)
+				message := "host removed from MarkLogic"
+				if !deleting {
+					message += "; waiting for pod deletion"
+				}
+				hostStatuses = setDynamicHostStatus(hostStatuses, candidate.PodName, candidate.Hostname, dynamicHostStateRemoved, message, hostID, 0)
 			}
 
 			if pod != nil {
@@ -653,10 +658,12 @@ func (oc *OperatorContext) reconcileDynamicScaleDown(groupClient mlmanage.Client
 				}
 
 				phase := dynamicPhaseReconciling
+				message := fmt.Sprintf("waiting for pod %s deletion after cleanup", candidate.PodName)
 				if deleting {
 					phase = dynamicPhaseDeleting
+					message = fmt.Sprintf("rechecking group membership after cleanup of %s", candidate.PodName)
 				}
-				if err := oc.setDynamicStatusDetailed(phase, "", fmt.Sprintf("waiting for pod %s deletion after cleanup", candidate.PodName), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
+				if err := oc.setDynamicStatusDetailed(phase, "", message, true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
 					return result.Error(err)
 				}
 				return result.RequeueSoon(dynamicJoinRequeueSeconds)
