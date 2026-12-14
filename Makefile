@@ -325,14 +325,25 @@ e2e-test-upgrade:
 	@$(MAKE) e2e-test-upgrade-cluster IMG=$(IMG)
 	@$(MAKE) e2e-test-upgrade-helm-namespace IMG=$(IMG)
 
-.PHONY: e2e-test-upgrade-cluster  ## Run the cluster-scoped upgrade validation and then reuse the cluster-scoped e2e suite.
-# NOTE: this target shells out directly to kubectl/helm, so it relies on kubectl's current-context
-# (rather than an explicit --context flag) and is not safe to run concurrently against multiple
-# MINIKUBE_PROFILE clusters from the same shell.
-e2e-test-upgrade-cluster:
-	@echo "=====Running cluster-scoped upgrade validation (minikube profile: $(MINIKUBE_PROFILE))====="
+.PHONY: e2e-test-upgrade-cluster e2e-test-upgrade-helm-namespace
+# These targets rely on kubectl's current context. Separate concurrently running
+# profiles must use separate KUBECONFIGs, as in the Jenkins Minikube shards.
+e2e-test-upgrade-cluster: MINIKUBE_UPGRADE_CASE = TestUpgradeClusterScope
+e2e-test-upgrade-cluster: MINIKUBE_UPGRADE_TIMEOUT = $(E2E_UPGRADE_CLUSTER_TEST_TIMEOUT)
+e2e-test-upgrade-helm-namespace: MINIKUBE_UPGRADE_CASE = TestUpgradeNamespaceScope
+e2e-test-upgrade-helm-namespace: MINIKUBE_UPGRADE_TIMEOUT = $(E2E_UPGRADE_HELM_NAMESPACE_TEST_TIMEOUT)
+e2e-test-upgrade-cluster e2e-test-upgrade-helm-namespace: ## Upgrade the operator and run the matching workload suite.
+	@echo "=====Running $(MINIKUBE_UPGRADE_CASE) (minikube profile: $(MINIKUBE_PROFILE))====="
 	@TARGET_IMG='$(E2E_UPGRADE_TARGET_IMAGE)'; \
-	if minikube -p $(MINIKUBE_PROFILE) status >/dev/null 2>&1; then \
+	if [ '$(E2E_REQUIRE_UPGRADE_TARGET_IMAGE)' = true ]; then \
+		if [ -z "$$TARGET_IMG" ] || [ "$$TARGET_IMG" = '$(LOCAL_E2E_IMG)' ]; then \
+			echo "ERROR: CI requires an explicit upgrade candidate image" >&2; exit 1; \
+		fi; \
+		minikube -p '$(MINIKUBE_PROFILE)' status >/dev/null || exit 1; \
+		docker image inspect "$$TARGET_IMG" >/dev/null || exit 1; \
+		echo "=====Loading candidate $$TARGET_IMG into minikube profile $(MINIKUBE_PROFILE)====="; \
+		minikube -p '$(MINIKUBE_PROFILE)' image load --overwrite=true "$$TARGET_IMG" || exit 1; \
+	elif minikube -p '$(MINIKUBE_PROFILE)' status >/dev/null 2>&1; then \
 		if ! docker image inspect "$$TARGET_IMG" >/dev/null 2>&1; then \
 			if docker image inspect '$(LOCAL_E2E_IMG)' >/dev/null 2>&1; then \
 				echo "=====Requested image $$TARGET_IMG is not in local Docker; falling back to $(LOCAL_E2E_IMG) for minikube upgrade test====="; \
@@ -343,41 +354,14 @@ e2e-test-upgrade-cluster:
 			fi; \
 		fi; \
 		echo "=====Loading operator image $$TARGET_IMG into minikube profile $(MINIKUBE_PROFILE)====="; \
-		minikube -p $(MINIKUBE_PROFILE) image load "$$TARGET_IMG"; \
+		minikube -p '$(MINIKUBE_PROFILE)' image load "$$TARGET_IMG" || exit 1; \
 	else \
 		echo "=====Minikube profile $(MINIKUBE_PROFILE) not found or not running; skipping image load====="; \
 	fi; \
 	E2E_UPGRADE_SOURCE_VERSION='$(E2E_UPGRADE_SOURCE_VERSION)' \
 	E2E_UPGRADE_TARGET_IMAGE="$$TARGET_IMG" \
 	E2E_MARKLOGIC_IMAGE_VERSION='$(E2E_MARKLOGIC_IMAGE_VERSION)' \
-	$(GO_TEST) -tags upgradee2e -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(E2E_UPGRADE_CLUSTER_TEST_TIMEOUT) ./test -run '^TestUpgradeClusterScope$$'
-
-.PHONY: e2e-test-upgrade-helm-namespace  ## Run the namespace-scoped upgrade validation and then reuse the Helm namespace-scoped e2e suite.
-# NOTE: this target shells out directly to kubectl/helm, so it relies on kubectl's current-context
-# (rather than an explicit --context flag) and is not safe to run concurrently against multiple
-# MINIKUBE_PROFILE clusters from the same shell.
-e2e-test-upgrade-helm-namespace:
-	@echo "=====Running namespace-scoped upgrade validation (minikube profile: $(MINIKUBE_PROFILE))====="
-	@TARGET_IMG='$(E2E_UPGRADE_TARGET_IMAGE)'; \
-	if minikube -p $(MINIKUBE_PROFILE) status >/dev/null 2>&1; then \
-		if ! docker image inspect "$$TARGET_IMG" >/dev/null 2>&1; then \
-			if docker image inspect '$(LOCAL_E2E_IMG)' >/dev/null 2>&1; then \
-				echo "=====Requested image $$TARGET_IMG is not in local Docker; falling back to $(LOCAL_E2E_IMG) for minikube upgrade test====="; \
-				TARGET_IMG='$(LOCAL_E2E_IMG)'; \
-			else \
-				echo "=====Requested image $$TARGET_IMG is not in local Docker and fallback image $(LOCAL_E2E_IMG) is unavailable====="; \
-				exit 1; \
-			fi; \
-		fi; \
-		echo "=====Loading operator image $$TARGET_IMG into minikube profile $(MINIKUBE_PROFILE)====="; \
-		minikube -p $(MINIKUBE_PROFILE) image load "$$TARGET_IMG"; \
-	else \
-		echo "=====Minikube profile $(MINIKUBE_PROFILE) not found or not running; skipping image load====="; \
-	fi; \
-	E2E_UPGRADE_SOURCE_VERSION='$(E2E_UPGRADE_SOURCE_VERSION)' \
-	E2E_UPGRADE_TARGET_IMAGE="$$TARGET_IMG" \
-	E2E_MARKLOGIC_IMAGE_VERSION='$(E2E_MARKLOGIC_IMAGE_VERSION)' \
-	$(GO_TEST) -tags upgradee2e -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(E2E_UPGRADE_HELM_NAMESPACE_TEST_TIMEOUT) ./test -run '^TestUpgradeNamespaceScope$$'
+	$(GO_TEST) -tags upgradee2e -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(MINIKUBE_UPGRADE_TIMEOUT) ./test -run '^$(MINIKUBE_UPGRADE_CASE)$$'
 
 .PHONY: e2e-test-upgrade-cleanup  ## Delete upgrade-test releases and namespaces, optionally filtered by E2E_UPGRADE_RUN_ID.
 e2e-test-upgrade-cleanup:
@@ -635,11 +619,7 @@ eks-scale-down: ## Scale EKS worker nodes to 0.
 
 ifeq ($(EKS_WAIT_FOR_SCALE_DOWN), true)
 	@echo "=====Waiting for $(EKS_NODEGROUP_NAME) worker nodes to deregister====="
-	@for attempt in $$(seq 1 80); do \
-	  nodes=$$(kubectl --request-timeout=15s get nodes -l eks.amazonaws.com/nodegroup=$(EKS_NODEGROUP_NAME) -o name) || exit 1; \
-	  if [ -z "$$nodes" ]; then echo "Worker nodes deregistered"; exit 0; fi; \
-	  sleep 15; \
-	done; echo "Timed out waiting for worker nodes to deregister" >&2; exit 1
+	@PATH="$(LOCALBIN):$$PATH" python3 test/eks-config/check_boundary.py --wait-idle "$(EKS_REGION)" "$(EKS_CLUSTER_NAME)" "$(EKS_NODEGROUP_NAME)"
 else
 	@echo "=====Skipping wait for worker node deregistration (EKS_WAIT_FOR_SCALE_DOWN=$(EKS_WAIT_FOR_SCALE_DOWN))====="
 endif

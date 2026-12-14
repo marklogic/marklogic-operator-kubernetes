@@ -69,12 +69,35 @@ def pending(expected):
     return leftovers
 
 
-def require_idle(region, cluster, nodegroup):
+def worker_counts(region, cluster, nodegroup):
     desired = read("aws", "eks", "describe-nodegroup", "--region", region,
                    "--cluster-name", cluster, "--nodegroup-name", nodegroup,
                    "--query", "nodegroup.scalingConfig.desiredSize", "--output", "text")
-    if desired != "0" or read("kubectl", "get", "nodes", "-l",
-                              f"eks.amazonaws.com/nodegroup={nodegroup}", "-o", "name"):
+    if not re.fullmatch("[0-9]+", desired):
+        raise RuntimeError("Could not determine the EKS node group desired size")
+    nodes = read("kubectl", "--request-timeout=15s", "get", "nodes", "-l",
+                 f"eks.amazonaws.com/nodegroup={nodegroup}", "-o", "name")
+    return int(desired), len(nodes.splitlines())
+
+
+def wait_for_idle(region, cluster, nodegroup, timeout=1200):
+    # A delayed API response counts against the wait. Log counts only, so
+    # interrupted jobs still leave a useful snapshot without node names.
+    deadline = time.monotonic() + timeout
+    while True:
+        desired, registered = worker_counts(region, cluster, nodegroup)
+        print(f"EKS workers desired={desired} registered={registered}", flush=True)
+        if (desired, registered) == (0, 0):
+            print("Worker nodes deregistered")
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("Timed out waiting for EKS worker scale-down")
+        time.sleep(min(15, remaining))
+
+
+def require_idle(region, cluster, nodegroup):
+    if worker_counts(region, cluster, nodegroup) != (0, 0):
         raise RuntimeError(f"Expected an idle EKS node group before setup: {nodegroup}")
 
 
@@ -97,4 +120,8 @@ def check(account, region, cluster, nodegroup=None):
 
 
 if __name__ == "__main__":
-    check(*sys.argv[1:])
+    if sys.argv[1:2] == ["--wait-idle"]:
+        region, cluster, nodegroup = sys.argv[2:]
+        wait_for_idle(region, cluster, nodegroup)
+    else:
+        check(*sys.argv[1:])

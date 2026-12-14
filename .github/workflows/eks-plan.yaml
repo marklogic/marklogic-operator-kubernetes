@@ -1,0 +1,42 @@
+name: EKS pipeline plan
+
+on:
+  pull_request:
+    paths:
+      - Jenkinsfile
+      - Makefile
+      - test/eks-config/**
+      - .github/workflows/eks-plan.yaml
+  push:
+    branches: [main, develop, 'release/**']
+    paths:
+      - Jenkinsfile
+      - Makefile
+      - test/eks-config/**
+      - .github/workflows/eks-plan.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run Jenkins plan with stubbed pipeline steps
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          for module in groovy groovy-json; do
+            curl -fsS --retry 3 -O "https://repo.maven.apache.org/maven2/org/codehaus/groovy/$module/3.0.22/$module-3.0.22.jar"
+          done
+          sha256sum -c - <<'SUMS'
+          c92c92c4b9b183f9981ba7399f36592e5e3ad6f4cdac7101b5a22cc17998d13f  groovy-3.0.22.jar
+          5dceb17bd9085c76563b56eb7bdec414e83f388dcb79965e942580abf2780329  groovy-json-3.0.22.jar
+          SUMS
+          cd "$GITHUB_WORKSPACE"
+          java -cp "$RUNNER_TEMP/groovy-3.0.22.jar:$RUNNER_TEMP/groovy-json-3.0.22.jar" groovy.ui.GroovyMain test/eks-config/plan_test.groovy

@@ -6,11 +6,12 @@ def locked = false
 def failAt = ''
 def failures = 0
 def pythonChecked = false
+def messages = []
 def steps = new Binding([
     params: [EKS_MARKLOGIC_IMAGE_TAG:'latest-12', VERIFY_ISTIO_AMBIENT:true],
     env: [BUILD_NUMBER:'42'],
     error: { throw new IllegalArgumentException(it) },
-    echo: { msg -> },
+    echo: { msg -> messages << msg.toString() },
     pwd: { opts -> '/tmp/agent' },
     lock: { opts, body ->
         assert pythonChecked
@@ -51,7 +52,16 @@ def steps = new Binding([
             assert cmd.contains('E2E_TOP_LEVEL_PARALLELISM=4')
             assert cmd.contains('amazonaws.com/jenkins-kube-ninjas/marklogic-server-ubi-rootless:latest-12')
         }
-        if (target == failAt) { throw new IllegalStateException(target) }
+        if (target == 'e2e-setup-eks' && failAt == 'interrupted') {
+            throw new InterruptedException('setup interrupted')
+        }
+        if (target == 'e2e-cleanup-eks' && failAt == 'cleanup-interrupted') {
+            throw new InterruptedException('cleanup interrupted')
+        }
+        if (target == failAt || (target == 'e2e-cleanup-eks' && failAt in ['double', 'interrupted']) ||
+                (target == 'e2e-setup-eks' && failAt in ['double', 'cleanup-interrupted'])) {
+            throw new IllegalStateException(target)
+        }
         if (failAt == 'dirty' && target == 'e2e-verify-eks-clean' && calls.count(target) == 2) {
             throw new IllegalStateException('dirty')
         }
@@ -93,9 +103,25 @@ assert job.eksTestPlan('upgrade','both',true,false) == ['upgrade-cluster','upgra
 }
 def run = { failure ->
     calls.clear()
+    messages.clear()
     failAt = failure
     job.runEKSPlan(['upgrade-cluster','upgrade-namespace'], '4')
 }
+['double', 'interrupted'].each { failure ->
+    try { run(failure); assert false } catch (Exception ex) {
+        if (failure == 'interrupted') {
+            assert ex instanceof InterruptedException && ex.message == 'setup interrupted'
+        } else {
+            assert ex instanceof IllegalStateException && ex.message == 'e2e-setup-eks'
+        }
+    }
+    assert calls == ['e2e-preflight-eks', 'e2e-setup-eks', 'e2e-cleanup-eks']
+    assert !locked && messages.count { it.contains('EKS cleanup also failed: e2e-cleanup-eks') } == 1
+}
+try { run('cleanup-interrupted'); assert false } catch (InterruptedException ex) {
+    assert ex.message == 'cleanup interrupted'
+}
+assert !locked && messages.any { it.contains('e2e-setup-eks') }
 run('')
 assert calls == ['e2e-preflight-eks','e2e-setup-eks','e2e-verify-eks-clean','e2e-test-eks-upgrade-cluster',
                  'e2e-verify-eks-clean','e2e-test-eks-upgrade-namespace','e2e-verify-eks-clean','e2e-cleanup-eks']

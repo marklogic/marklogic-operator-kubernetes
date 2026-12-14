@@ -405,6 +405,7 @@ void runEKSPlan(List suites, String parallelism) {
                     withEksCredentials { sh 'make e2e-preflight-eks' }
                 }
             }
+            String failureBeforeCleanup = null
             try {
                 timeout(time: minutes, unit: 'MINUTES') {
                     stage('EKS setup') {
@@ -423,12 +424,25 @@ void runEKSPlan(List suites, String parallelism) {
                         }
                     }
                 }
+            } catch (Throwable failure) {
+                failureBeforeCleanup = failure.toString()
+                throw failure
             } finally {
                 // Never let a queued build acquire the lock before scale-down has finished.
-                stage('EKS cleanup') {
-                    timeout(time: 30, unit: 'MINUTES') {
-                        withEksCredentials { sh 'make e2e-cleanup-eks' }
+                try {
+                    stage('EKS cleanup') {
+                        // Include the ACTIVE waiter, scaling request and the 20-minute idle check.
+                        timeout(time: 45, unit: 'MINUTES') {
+                            withEksCredentials { sh 'make e2e-cleanup-eks' }
+                        }
                     }
+                } catch (Throwable cleanupFailure) {
+                    if (failureBeforeCleanup == null) { throw cleanupFailure }
+                    if (cleanupFailure instanceof InterruptedException) {
+                        echo "EKS failed before cleanup was interrupted: ${failureBeforeCleanup}"
+                        throw cleanupFailure
+                    }
+                    echo "EKS cleanup also failed: ${cleanupFailure.message}. Check worker and volume cleanup."
                 }
             }
         }
@@ -443,7 +457,7 @@ void runHelmNamespaceScopedE2eTests(String installMode = 'fresh', String profile
     if (installMode == 'upgrade') {
         ensureGotestsum()
         sh """
-            make e2e-test-upgrade-helm-namespace IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-upgrade-helm-${profile}.xml", 'upgrade-namespace')}
+            make e2e-test-upgrade-helm-namespace IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${operatorRepo}:${VERSION}-candidate MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-upgrade-helm-${profile}.xml", 'upgrade-namespace')}
         """
         return
     }
@@ -533,6 +547,9 @@ pipeline {
 
     environment {
         PATH = "/space/go/bin:${env.PATH}"
+        // Both CI platforms provision an expandable default StorageClass.
+        E2E_REQUIRE_VOLUME_RESIZE = 'true'
+        E2E_REQUIRE_UPGRADE_TARGET_IMAGE = 'true'
         GOTOOLCHAIN = "go1.26.12+auto"
         MINIKUBE_HOME = "/space/minikube/"
         KUBECONFIG = "/space/.kube-config"

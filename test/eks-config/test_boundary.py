@@ -52,6 +52,21 @@ class BoundaryTest(unittest.TestCase):
             guard.check("123456789012", "us-west-1", "test")
             read.assert_not_called()
 
+    def test_cleanup_confirms_both_counts_without_logging_names(self):
+        results = ["2", "", "0", "node/private-a\nnode/private-b", "0", ""]
+        with patch.object(guard, "read", side_effect=results), patch.object(guard.time, "sleep") as sleep, \
+                patch("builtins.print") as output:
+            guard.wait_for_idle("us-west-1", "test", "ml-worker")
+            self.assertEqual(sleep.call_count, 2)
+            self.assertIn("desired=0 registered=2", str(output.call_args_list))
+            self.assertNotIn("private", str(output.call_args_list))
+
+    def test_cleanup_rejects_timeout_unknown_size_and_query_failure(self):
+        for values in (["1", ""], ["0", "node/a"], ["None"], ["0", subprocess.CalledProcessError(1, "kubectl")]):
+            with patch.object(guard, "read", side_effect=values), self.subTest(values=values), \
+                    self.assertRaises((RuntimeError, subprocess.CalledProcessError)):
+                guard.wait_for_idle("us-west-1", "test", "ml-worker", timeout=0)
+
     def inspect(self, data):
         def fake(*args):
             if args[:3] == ("kubectl", "config", "current-context"):
