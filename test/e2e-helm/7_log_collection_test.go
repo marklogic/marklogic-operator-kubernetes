@@ -11,7 +11,6 @@ import (
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
@@ -32,6 +31,11 @@ const (
 func createLogCluster(ctx context.Context, t *testing.T, c *envconf.Config, cr *marklogicv1.MarklogicCluster) {
 	t.Helper()
 	cleanupWatchedWorkload(ctx, t, c, logNS)
+	createLogClusterAfterCleanup(ctx, t, c, cr)
+}
+
+func createLogClusterAfterCleanup(ctx context.Context, t *testing.T, c *envconf.Config, cr *marklogicv1.MarklogicCluster) {
+	t.Helper()
 	client := c.Client()
 	if err := client.Resources(logNS).Create(ctx, cr); err != nil {
 		t.Fatalf("Failed to create MarklogicCluster %s/%s: %v", logNS, cr.Name, err)
@@ -52,6 +56,7 @@ func createLogCluster(ctx context.Context, t *testing.T, c *envconf.Config, cr *
 func TestLogCollectionDisabled(t *testing.T) {
 	trackTest(t)
 	feature := features.New("Log Collection Disabled").WithLabel("type", "log-collection-disabled")
+	var before utils.DisabledLogCollection
 
 	cr := &marklogicv1.MarklogicCluster{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "marklogic.progress.com/v1", Kind: "MarklogicCluster"},
@@ -67,7 +72,13 @@ func TestLogCollectionDisabled(t *testing.T) {
 	}
 
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		createLogCluster(ctx, t, c, cr)
+		cleanupWatchedWorkload(ctx, t, c, logNS)
+		var err error
+		before, err = utils.CaptureDisabledLogCollection(ctx, c.Client().Resources().GetControllerRuntimeClient(), logNS, logConfigMapName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		createLogClusterAfterCleanup(ctx, t, c, cr)
 		return ctx
 	})
 
@@ -81,22 +92,17 @@ func TestLogCollectionDisabled(t *testing.T) {
 		if err := client.Resources().Get(ctx, "lognode-0", logNS, &pod); err != nil {
 			t.Fatalf("Failed to get pod: %v", err)
 		}
-		if len(pod.Spec.Containers) != 1 {
-			t.Fatalf("Expected 1 container when log collection disabled, found %d", len(pod.Spec.Containers))
+		if err := before.CheckPod(&pod); err != nil {
+			t.Fatal(err)
 		}
-		if pod.Spec.Containers[0].Name != "marklogic-server" {
-			t.Fatalf("Expected only marklogic-server container, got %s", pod.Spec.Containers[0].Name)
-		}
-		t.Log("Verified: fluent-bit container is NOT present when LogCollection is disabled")
 		return ctx
 	})
 
 	feature.Assess("Fluent-bit ConfigMap not created", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		var cm corev1.ConfigMap
-		if err := c.Client().Resources().Get(ctx, logConfigMapName, logNS, &cm); !apierrors.IsNotFound(err) {
-			t.Fatalf("Expected NotFound for disabled ConfigMap %s, got %v", logConfigMapName, err)
+		if err := before.CheckConfigMaps(ctx, c.Client().Resources().GetControllerRuntimeClient()); err != nil {
+			t.Fatal(err)
 		}
-		t.Log("Verified: fluent-bit ConfigMap is NOT created when LogCollection is disabled")
+		t.Log("Verified the group ConfigMap is absent and the legacy fluent-bit ConfigMap is unchanged or still absent")
 		return ctx
 	})
 

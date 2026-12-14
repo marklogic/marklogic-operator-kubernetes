@@ -10,7 +10,6 @@ import (
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -44,6 +43,7 @@ func TestLogCollectionDisabled(t *testing.T) {
 	adminUser := "admin"
 	adminPass := "Admin@8001"
 	testNamespace := logCollectionDisabledNamespace
+	var before utils.DisabledLogCollection
 
 	mlclusterDisabled := &marklogicv1.MarklogicCluster{
 		TypeMeta: metav1.TypeMeta{
@@ -91,6 +91,11 @@ func TestLogCollectionDisabled(t *testing.T) {
 			t.Fatalf("Failed to create namespace: %s", err)
 		}
 
+		var err error
+		before, err = utils.CaptureDisabledLogCollection(ctx, client.Resources().GetControllerRuntimeClient(), testNamespace, logConfigMapName)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := client.Resources(testNamespace).Create(ctx, mlclusterDisabled); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
 		}
@@ -121,26 +126,17 @@ func TestLogCollectionDisabled(t *testing.T) {
 			t.Fatalf("Failed to get pod: %v", err)
 		}
 
-		// Verify only 1 container exists (marklogic-server only)
-		if len(pod.Spec.Containers) != 1 {
-			t.Fatalf("Expected 1 container when log collection disabled, found %d", len(pod.Spec.Containers))
+		if err := before.CheckPod(&pod); err != nil {
+			t.Fatal(err)
 		}
-
-		if pod.Spec.Containers[0].Name != "marklogic-server" {
-			t.Fatalf("Expected only marklogic-server container, got %s", pod.Spec.Containers[0].Name)
-		}
-
-		t.Log("Verified fluent-bit container is NOT created when LogCollection is disabled")
 		return ctx
 	})
 
-	// Verify ConfigMap is NOT created
 	feature.Assess("Fluent-bit ConfigMap not created", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		var cm corev1.ConfigMap
-		if err := c.Client().Resources().Get(ctx, logConfigMapName, testNamespace, &cm); !apierrors.IsNotFound(err) {
-			t.Fatalf("Expected NotFound for disabled ConfigMap %s, got %v", logConfigMapName, err)
+		if err := before.CheckConfigMaps(ctx, c.Client().Resources().GetControllerRuntimeClient()); err != nil {
+			t.Fatal(err)
 		}
-		t.Log("Verified fluent-bit ConfigMap is NOT created when LogCollection is disabled")
+		t.Log("Verified the group ConfigMap is absent and the legacy fluent-bit ConfigMap is unchanged or still absent")
 		return ctx
 	})
 
