@@ -544,6 +544,20 @@ func (oc *OperatorContext) reconcileDynamicDeletionLifecycle(groupClient mlmanag
 	return result.Done()
 }
 
+// A status ID can be an exclusion from a previous Pod. Only an unambiguous
+// current group listing can identify the host to remove. The empty result
+// means the member is absent, not that a matching row lacked its ID.
+func liveDynamicRemovalID(group *marklogicv1.MarklogicGroup, podName string, members []mlmanage.GroupHost) (string, error) {
+	member, found, err := verifiedGroupHostForPod(podName, dynamicPodFQDN(group, podName), members)
+	if err != nil || !found {
+		return "", err
+	}
+	if !strings.EqualFold(podName, fmt.Sprintf("%s-%d", group.Spec.Name, podOrdinal(podName))) || strings.TrimSpace(member.HostID) == "" {
+		return "", fmt.Errorf("cannot verify the current host ID for %s", podName)
+	}
+	return strings.TrimSpace(member.HostID), nil
+}
+
 func (oc *OperatorContext) reconcileDynamicScaleDown(groupClient mlmanage.Client, clusterName, groupName string, desiredReplicas int32, deleting bool, pods []corev1.Pod, members []mlmanage.GroupHost, hostStatuses []marklogicv1.DynamicHostStatus, localReadyReplicas, readyReplicas int32) result.ReconcileResult {
 	storageRequiresRemove := deleting || !isDynamicPVCBacked(oc.MarklogicGroup)
 	candidates := hostsAboveDesiredOrdinal(hostStatuses, desiredReplicas)
@@ -569,14 +583,20 @@ func (oc *OperatorContext) reconcileDynamicScaleDown(groupClient mlmanage.Client
 
 	for _, candidate := range candidates {
 		pod := findDynamicPodByName(pods, candidate.PodName)
-		member, memberFound := findGroupHostForPod(candidate.PodName, candidate.Hostname, members)
-		hostID := candidate.HostID
-		if hostID == "" && memberFound {
-			hostID = member.HostID
-		}
-
 		if storageRequiresRemove {
-			if memberFound {
+			hostID, err := liveDynamicRemovalID(oc.MarklogicGroup, candidate.PodName, members)
+			if err != nil {
+				if statusErr := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonRemoveFailed, err.Error(), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); statusErr != nil {
+					return result.Error(statusErr)
+				}
+				return result.RequeueSoon(dynamicJoinRequeueSeconds)
+			}
+			if hostID == "" && pod == nil {
+				// Recovery retains absent ordinals. They have no cleanup work
+				// and must not starve a lower ordinal during group deletion.
+				continue
+			}
+			if hostID != "" {
 				hostStatuses = setDynamicHostStatus(hostStatuses, candidate.PodName, candidate.Hostname, dynamicHostStateRemoving, "removing dynamic host from MarkLogic", hostID, incrementDynamicHostAttempts(hostStatuses, candidate.PodName))
 				if err := oc.setDynamicStatusDetailed(dynamicPhaseReconciling, "", fmt.Sprintf("removing dynamic host %s", candidate.PodName), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
 					return result.Error(err)
@@ -614,6 +634,10 @@ func (oc *OperatorContext) reconcileDynamicScaleDown(groupClient mlmanage.Client
 			return result.RequeueSoon(dynamicJoinRequeueSeconds)
 		}
 
+		hostID := candidate.HostID
+		if member, found := findGroupHostForPod(candidate.PodName, candidate.Hostname, members); hostID == "" && found {
+			hostID = member.HostID
+		}
 		hostStatuses = setDynamicHostStatus(hostStatuses, candidate.PodName, candidate.Hostname, dynamicHostStateRetained, "retaining host membership for pvc-backed scale-down", hostID, 0)
 		if pod != nil {
 			if err := oc.releaseDynamicPodFinalizer(pod); err != nil {
@@ -874,7 +898,7 @@ func (oc *OperatorContext) dynamicRestartRecoveryCandidates(pods []corev1.Pod, m
 			continue
 		}
 		hostFQDN := dynamicPodFQDN(oc.MarklogicGroup, pod.Name)
-		if _, found := findGroupHostForPod(pod.Name, hostFQDN, members); found {
+		if _, found, err := verifiedGroupHostForPod(pod.Name, hostFQDN, members); found || err != nil {
 			continue
 		}
 		hostStatus, hasStatus := hostStatusByPod[pod.Name]
@@ -965,7 +989,10 @@ func (oc *OperatorContext) reconcileDynamicRestartRecovery(groupClient mlmanage.
 	if err != nil && !isDynamicPVCBacked(oc.MarklogicGroup) && isDynamicHostInitError(err) && !isPermanentAuthError(err) {
 		// A failed init may still have taken effect, so membership decides what happens next.
 		observed, listErr := groupClient.ListGroupHosts(oc.Ctx, groupName)
-		member, joined := findGroupHostForPod(pod.Name, hostFQDN, observed)
+		member, joined, verifyErr := verifiedGroupHostForPod(pod.Name, hostFQDN, observed)
+		if listErr == nil {
+			listErr = verifyErr
+		}
 		switch {
 		case listErr != nil && !isDynamicHostInitRejection(err) && currentAttempts < dynamicJoinRetryBudget:
 			// Membership is unknown too; re-read it later instead of sending init again.
@@ -995,7 +1022,10 @@ func (oc *OperatorContext) reconcileDynamicRestartRecovery(groupClient mlmanage.
 		return oc.handleDynamicRestartJoinFailure(hostStatuses, pod.Name, hostFQDN, hostID, desiredReplicas, localReadyReplicas, readyReplicas, err)
 	}
 
-	member, found := findGroupHostForPod(pod.Name, hostFQDN, members)
+	member, found, err := verifiedGroupHostForPod(pod.Name, hostFQDN, members)
+	if err != nil {
+		return oc.handleDynamicRestartJoinFailure(hostStatuses, pod.Name, hostFQDN, hostID, desiredReplicas, localReadyReplicas, readyReplicas, err)
+	}
 	if !found {
 		if joinedHost.Name != "" {
 			member = joinedHost
@@ -1897,7 +1927,10 @@ func (oc *OperatorContext) reconcileDynamicJoinCandidate(groupClient mlmanage.Cl
 		return oc.handleDynamicJoinFailure(hostStatuses, pod.Name, hostFQDN, desiredReplicas, localReadyReplicas, readyReplicas, err)
 	}
 
-	member, found := findGroupHostForPod(pod.Name, hostFQDN, members)
+	member, found, err := verifiedGroupHostForPod(pod.Name, hostFQDN, members)
+	if err != nil {
+		return oc.handleDynamicJoinFailure(hostStatuses, pod.Name, hostFQDN, desiredReplicas, localReadyReplicas, readyReplicas, err)
+	}
 	if !found {
 		if joinedHost.Name != "" {
 			member = joinedHost
@@ -2179,7 +2212,7 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 	for _, pod := range pods {
 		fqdn := dynamicPodFQDN(oc.MarklogicGroup, pod.Name)
 		previousStatus, hasPrevious := statusByPod[pod.Name]
-		member, memberFound := findGroupHostForPod(pod.Name, fqdn, members)
+		member, memberFound, verifyErr := verifiedGroupHostForPod(pod.Name, fqdn, members)
 		staleEmptyDirMember := emptyDir && hasPrevious && memberFound && isStaleEmptyDirMember(pod, previousStatus, member)
 		locallyReady := isPodLocallyReady(&pod)
 		if locallyReady {
@@ -2191,6 +2224,20 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			PodUID:   string(pod.UID),
 			Hostname: fqdn,
 			State:    dynamicHostStatePending,
+		}
+		if verifyErr != nil {
+			// An inconsistent listing is neither a member nor proof of
+			// absence. Preserve pending dispatches and legacy timestamps.
+			if hasPrevious {
+				hostStatus = *previousStatus.DeepCopy()
+			}
+			if !hasPrevious || (hostStatus.PodUID != "" && isDynamicHostMembershipState(hostStatus.State)) {
+				hostStatus.State = dynamicHostStatePending
+				hostStatus.Message = verifyErr.Error()
+			}
+			statuses = append(statuses, hostStatus)
+			statusSeen[pod.Name] = true
+			continue
 		}
 		if hasPrevious {
 			hostStatus.Attempts = previousStatus.Attempts
@@ -2359,11 +2406,19 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 	}
 
 	for _, member := range members {
-		podName := hostnameToPodName(member.Name)
+		podName := strings.ToLower(hostnameToPodName(member.Name))
 		if podName == "" || statusSeen[podName] {
 			continue
 		}
 		previousStatus, hasPrevious := statusByPod[podName]
+		if _, _, err := verifiedGroupHostForPod(podName, dynamicPodFQDN(oc.MarklogicGroup, podName), members); err != nil {
+			if !hasPrevious {
+				previousStatus = marklogicv1.DynamicHostStatus{PodName: podName, State: dynamicHostStatePending, Message: err.Error()}
+			}
+			statuses = append(statuses, previousStatus)
+			statusSeen[podName] = true
+			continue
+		}
 		id := strings.TrimSpace(member.HostID)
 		if hasPrevious && emptyDir && identityHistoryFull(previousStatus) {
 			statuses = append(statuses, previousStatus)
@@ -3054,17 +3109,34 @@ func hostnameToPodName(hostname string) string {
 	return hostname
 }
 
+// Lookups that only need a positive match reject a conflicting listing.
+// Callers deciding whether a host is absent must also check the error.
 func findGroupHostForPod(podName, hostFQDN string, members []mlmanage.GroupHost) (mlmanage.GroupHost, bool) {
+	member, found, _ := verifiedGroupHostForPod(podName, hostFQDN, members)
+	return member, found
+}
+
+func verifiedGroupHostForPod(podName, hostFQDN string, members []mlmanage.GroupHost) (mlmanage.GroupHost, bool, error) {
+	var match mlmanage.GroupHost
+	found := false
 	for _, member := range members {
-		memberName := strings.ToLower(strings.TrimSpace(member.Name))
-		if memberName == "" {
+		name := strings.TrimSuffix(strings.TrimSpace(member.Name), ".")
+		if name == "" || !strings.EqualFold(hostnameToPodName(name), podName) {
 			continue
 		}
-		if memberName == strings.ToLower(hostFQDN) || memberName == strings.ToLower(podName) || strings.HasPrefix(memberName, strings.ToLower(podName)+".") {
-			return member, true
+		if found || (!strings.EqualFold(name, podName) && !strings.EqualFold(name, strings.TrimSuffix(hostFQDN, "."))) {
+			return mlmanage.GroupHost{}, false, fmt.Errorf("cannot verify unique group membership for %s", podName)
+		}
+		match, found = member, true
+	}
+	if id := strings.TrimSpace(match.HostID); id != "" {
+		for _, member := range members {
+			if strings.TrimSpace(member.HostID) == id && !strings.EqualFold(hostnameToPodName(member.Name), podName) {
+				return mlmanage.GroupHost{}, false, fmt.Errorf("another group member shares the host ID of %s", podName)
+			}
 		}
 	}
-	return mlmanage.GroupHost{}, false
+	return match, found, nil
 }
 
 func isPodLocallyReady(pod *corev1.Pod) bool {

@@ -55,6 +55,17 @@ func (p *drainPass) freshActionWithMode(terminating bool) (bool, *drainFailure) 
 		return false, &drainFailure{component: drainComponentKubernetes, reason: reason, message: message}
 	}
 	target := p.next.Target
+	if p.mustRemoveMembership() {
+		// HostPresent checks the selected target. A second row with the
+		// same name or ID must also prevent authorizing a removal.
+		id, err := liveDynamicRemovalID(p.oc.MarklogicGroup, target.PodName, p.members)
+		if err != nil {
+			return fail(drainReasonIdentityChanged, err.Error())
+		}
+		if id != "" && id != target.HostID {
+			return fail(drainReasonIdentityChanged, "listed member differs from the recorded drain target")
+		}
+	}
 	retirement, err := p.retirementAPI()
 	if err != nil {
 		return fail(drainReasonAuthenticationFailed, "reading retirement credentials: "+sanitizeDrainError(err))
