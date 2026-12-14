@@ -1352,12 +1352,10 @@ func (oc *OperatorContext) writeDynamicStatus(phase, reason, message string, boo
 	drainChanged := !reflect.DeepEqual(currentDrain, drain)
 	dynamicUnchanged := current != nil && current.Phase == next.Phase && current.Reason == next.Reason && current.Message == next.Message && dynamicTimestampEqual(current.LastTransitionTime, next.LastTransitionTime) && current.BootstrapReady == next.BootstrapReady && current.Configured == next.Configured && current.DynamicHostsEnabled == next.DynamicHostsEnabled && current.DesiredReplicas == next.DesiredReplicas && current.LocalReadyReplicas == next.LocalReadyReplicas && current.ReadyReplicas == next.ReadyReplicas && reflect.DeepEqual(current.Hosts, next.Hosts) && !drainChanged
 
-	patch := client.MergeFrom(oc.MarklogicGroup.DeepCopy())
-	// A cached observation must not overwrite another reconcile's
-	// in-flight init or clear its retry deadline.
-	if drainChanged || len(hosts) != 0 || (current != nil && len(current.Hosts) != 0) {
-		patch = client.MergeFromWithOptions(oc.MarklogicGroup.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	}
+	// Even an empty membership write must match our observation. Its
+	// response supplies the Group version used to release the finalizer.
+	observed := oc.MarklogicGroup.DeepCopy()
+	patch := client.MergeFromWithOptions(observed, client.MergeFromWithOptimisticLock{})
 	conditionChanged := oc.upsertDynamicHostsReadyCondition(next, now)
 	if oc.upsertDynamicDrainConditions(drain, now) {
 		conditionChanged = true
@@ -1374,6 +1372,10 @@ func (oc *OperatorContext) writeDynamicStatus(phase, reason, message string, boo
 			return fmt.Errorf("Kubernetes rejected the dynamic host identity checkpoint (%s). Verify the installed MarklogicGroup CRD matches the operator", apierrors.ReasonForError(err))
 		}
 		return err
+	}
+	if oc.MarklogicGroup.UID != observed.UID {
+		*oc.MarklogicGroup = *observed
+		return fmt.Errorf("MarklogicGroup identity changed during dynamic status update")
 	}
 	if drainChanged {
 		currentGroup := &marklogicv1.MarklogicGroup{}
@@ -2758,35 +2760,38 @@ func (oc *OperatorContext) ensureDynamicGroupFinalizer() (bool, error) {
 	if controllerutil.ContainsFinalizer(oc.MarklogicGroup, dynamicGroupCleanupFinalizer) {
 		return false, nil
 	}
-	patch := client.MergeFrom(oc.MarklogicGroup.DeepCopy())
-	controllerutil.AddFinalizer(oc.MarklogicGroup, dynamicGroupCleanupFinalizer)
-	if err := oc.Client.Patch(oc.Ctx, oc.MarklogicGroup, patch); err != nil {
-		return false, err
-	}
-	return true, nil
+	group := oc.MarklogicGroup.DeepCopy()
+	controllerutil.AddFinalizer(group, dynamicGroupCleanupFinalizer)
+	return oc.patchDynamicGroupFinalizer(group)
 }
 
 func (oc *OperatorContext) removeDynamicGroupFinalizer() (bool, error) {
 	if !controllerutil.ContainsFinalizer(oc.MarklogicGroup, dynamicGroupCleanupFinalizer) {
 		return false, nil
 	}
-	patch := client.MergeFrom(oc.MarklogicGroup.DeepCopy())
-	controllerutil.RemoveFinalizer(oc.MarklogicGroup, dynamicGroupCleanupFinalizer)
-	if err := oc.Client.Patch(oc.Ctx, oc.MarklogicGroup, patch); err != nil {
+	group := oc.MarklogicGroup.DeepCopy()
+	controllerutil.RemoveFinalizer(group, dynamicGroupCleanupFinalizer)
+	return oc.patchDynamicGroupFinalizer(group)
+}
+
+func (oc *OperatorContext) patchDynamicGroupFinalizer(group *marklogicv1.MarklogicGroup) (bool, error) {
+	patch := client.MergeFromWithOptions(oc.MarklogicGroup, client.MergeFromWithOptimisticLock{})
+	if err := oc.Client.Patch(oc.Ctx, group, patch); err != nil {
 		return false, err
 	}
+	*oc.MarklogicGroup = *group
 	return true, nil
 }
 
 func (oc *OperatorContext) ensureDynamicPodFinalizers(pods []corev1.Pod) error {
 	for i := range pods {
-		pod := pods[i].DeepCopy()
+		pod := &pods[i]
 		if pod.DeletionTimestamp != nil || controllerutil.ContainsFinalizer(pod, dynamicHostCleanupFinalizer) {
 			continue
 		}
-		patch := client.MergeFrom(pod.DeepCopy())
-		controllerutil.AddFinalizer(pod, dynamicHostCleanupFinalizer)
-		if err := oc.Client.Patch(oc.Ctx, pod, patch); err != nil && !apierrors.IsNotFound(err) {
+		updated := pod.DeepCopy()
+		controllerutil.AddFinalizer(updated, dynamicHostCleanupFinalizer)
+		if err := oc.patchDynamicPodFinalizer(pod, updated); err != nil {
 			return err
 		}
 	}
@@ -2820,12 +2825,21 @@ func (oc *OperatorContext) releaseDynamicPodFinalizer(pod *corev1.Pod) error {
 	if pod == nil || !controllerutil.ContainsFinalizer(pod, dynamicHostCleanupFinalizer) {
 		return nil
 	}
-	mutablePod := pod.DeepCopy()
-	patch := client.MergeFrom(mutablePod.DeepCopy())
-	controllerutil.RemoveFinalizer(mutablePod, dynamicHostCleanupFinalizer)
-	if err := oc.Client.Patch(oc.Ctx, mutablePod, patch); err != nil && !apierrors.IsNotFound(err) {
+	updated := pod.DeepCopy()
+	controllerutil.RemoveFinalizer(updated, dynamicHostCleanupFinalizer)
+	return oc.patchDynamicPodFinalizer(pod, updated)
+}
+
+func (oc *OperatorContext) patchDynamicPodFinalizer(pod, updated *corev1.Pod) error {
+	patch := client.MergeFromWithOptions(pod, client.MergeFromWithOptimisticLock{})
+	if err := oc.Client.Patch(oc.Ctx, updated, patch); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
 		return err
 	}
+	// The same reconcile may now release the finalizer during scale-down.
+	*pod = *updated
 	return nil
 }
 
