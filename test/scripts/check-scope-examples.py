@@ -20,7 +20,7 @@ def check_manager_rbac(output, watched, release_ns):
             expected.extend([("Role", namespace), ("RoleBinding", namespace)])
     actual = re.findall(
         r"^kind: ((?:Cluster)?Role(?:Binding)?)\nmetadata:\n"
-        r"  name: marklogic-operator-manager-role(?:binding)?\n(?:  namespace: (\S+)\n)?",
+        r'  name: marklogic-operator-manager-role(?:binding)?\n(?:  namespace: "([^"]+)"\n)?',
         output, re.M,
     )
     if sorted(actual) != sorted(expected):
