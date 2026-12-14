@@ -11,6 +11,7 @@ Kubernetes Operator on AWS EKS.
 | `cluster-config.yaml` | eksctl ClusterConfig — declarative cluster definition |
 | `setup-eks.sh` | Idempotent one-time bootstrap script |
 | `check_boundary.py` | Read-only checks between installations |
+| `inventory/` | Read-only counts of objects left behind when test namespaces disappear |
 | `check_report.py` | Run gotestsum and check Go events against JUnit for all Jenkins Go suites |
 | `plan_test.groovy`, `test_boundary.py`, `test_deploy.py`, `test_image.py`, `test_report.py` | Offline regression tests |
 
@@ -58,7 +59,10 @@ The following tools must be available on the Jenkins agent (`cld-kubernetes`):
 - `python3` 3.6 or later (standard library only, for preflight, cleanup checks and JUnit validation)
 - `docker`
 - `jq`
-- `go` (for building the operator)
+- `go` (for building the operator and the EKS inventory check)
+
+The Kubernetes identity used for preflight needs cluster-wide `list` permission
+on Pods, PersistentVolumeClaims, PersistentVolumes, ConfigMaps and ServiceAccounts.
 
 The Jenkins credential **`KUBE_NINJAS_OPS_AWS_JENKINS`** must have these IAM permissions:
 
@@ -299,6 +303,11 @@ cannot atomically check the namespace UID.
   cluster, optional Istio, cluster VAC, namespace, namespace VAC. The extra
   suffixes are `vac` and `namespace-vac`. The test storage profiles remain
   available on the dedicated cluster between runs.
+  The two cluster VAC cases share one newly created `ml-vac` namespace.
+  The parent test releases it by UID after both cases. A failed fixture
+  cleanup or `E2E_VAC_KEEP_RESOURCES=true` preserves the namespace and
+  blocks the next installation. Review the remaining workloads and volumes
+  before retrying. Helm manages the watched `ml-ns-vac` namespace separately.
 - Focused selectors such as `dynamic-drain` remain Minikube-only.
   The full cluster suite includes dynamic drain and HPA scenarios.
 - `E2E_TOP_LEVEL_PARALLELISM` defaults to 4 on EKS. It controls tests
@@ -306,8 +315,8 @@ cannot atomically check the namespace UID.
 
 ### Concurrent access and cleanup
 
-Jenkins runs the offline Python tests on the agent before acquiring the cluster
-lock or binding AWS credentials. It then holds `jenkinsKubeNinjasEksCluster`
+Jenkins runs the offline Python tests and builds `bin/eks-test-inventory` once
+before acquiring the cluster lock or binding AWS credentials. It then holds `jenkinsKubeNinjasEksCluster`
 from preflight through scale-down.
 Before setup, `make e2e-preflight-eks` sets up the local kubeconfig, verifies
 the cluster is clean and requires zero desired and registered workers in
@@ -319,6 +328,28 @@ build. A build-specific kubeconfig keeps the Kubernetes clients on the same
 context. The read-only `make e2e-verify-eks-clean` check runs before testing
 and after each suite. It checks the EKS context ARN, operator deployments,
 test namespaces, Helm releases, cluster RBAC and MarkLogic custom resources.
+
+After these checks clear, both targets look for leftover objects even when
+the namespace itself is gone. The probe requests metadata only for Pods,
+PersistentVolumeClaims, ConfigMaps and ServiceAccounts. It also checks each
+PersistentVolume's `spec.claimRef.namespace` against the same test namespace
+rules. A volume without a claim reference does not identify a test namespace.
+The probe follows pagination and reports only counts. Failed, terminating
+and retained objects still count. An incomplete list or failed request stops
+the handoff. Each inventory has a 40-second deadline within the 45-second
+subprocess timeout. If counts persist, verify ownership and data retention with the
+environment owner before retrying. The check never deletes objects or changes
+finalizers. Zero counts do not confirm deletion of underlying AWS volumes.
+
+On EKS, the cluster tests for EDNode, TLS, HAProxy, log collection, Istio,
+volume resize, dynamic hosts and unsupported VAC register namespace cleanup
+only after a successful create. The secure metrics test applies the same rule
+to its ServiceAccount and ClusterRoleBinding. A leftover
+`metrics-reader-e2e-binding` also blocks handoff. UID preconditions protect
+replacement objects. A failed cleanup is reported alongside any test failure.
+These tests leave finalizers intact and rely on the suite checks to confirm
+teardown before the next installation.
+
 Both preflight and upgrade cleanup explicitly request every release status
 across namespaces, including pending installs, upgrades and rollbacks.
 Jenkins logs the Helm version during preflight. A failed list operation stops the check.
@@ -370,7 +401,8 @@ From the repository root with Python 3 and Groovy 3 on a compatible JDK:
 ```bash
 python3 -B -m unittest discover -s test/eks-config -p 'test_*.py'
 groovy test/eks-config/plan_test.groovy
-go test ./test/utils -run '^Test(CheckManagerImage|Helm.*|ResizePreflight)$'
+go test ./test/eks-config/inventory
+go test ./test/utils -run '^Test(CheckManagerImage|Helm.*|ResizePreflight|EKS.*|VAC.*|CreateTestFixture.*)$'
 make test-upgrade-runner
 ```
 

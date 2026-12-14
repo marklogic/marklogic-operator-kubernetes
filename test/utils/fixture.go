@@ -15,6 +15,12 @@ import (
 // Create parent objects first so cleanup runs in dependency order.
 func CreateTestFixture(ctx context.Context, t *testing.T, c client.Client, obj client.Object) error {
 	t.Helper()
+	return createTestFixture(ctx, t, c, obj, nil)
+}
+
+// A parent fixture may have to stay if a child could not safely release storage.
+func createTestFixture(ctx context.Context, t *testing.T, c client.Client, obj client.Object, retain func() bool) error {
+	t.Helper()
 	if err := c.Create(ctx, obj); err != nil {
 		return fmt.Errorf("create %T %s: %w", obj, client.ObjectKeyFromObject(obj), err)
 	}
@@ -25,6 +31,9 @@ func CreateTestFixture(ctx context.Context, t *testing.T, c client.Client, obj c
 	// A later Get or Update can overwrite the caller's copy, including its UID.
 	created := obj.DeepCopyObject().(client.Object)
 	t.Cleanup(func() {
+		if retain != nil && retain() {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := deleteFixture(ctx, c, created); err != nil {

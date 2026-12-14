@@ -233,8 +233,11 @@ interrupt shared CSI.
 Each case deletes its own CRs, waits for workloads to stop, then deletes only
 recorded/uniquely marked PVCs with UID preconditions.
 `Retain` reclaim policies still leave billable PVs/EBS volumes requiring manual
-inventory and cleanup. `E2E_VAC_KEEP_RESOURCES=true` skips per-case cleanup,
-but does **not** disable the enclosing harness teardown. Failures dump status,
+inventory and cleanup. `E2E_VAC_KEEP_RESOURCES=true` skips per-case cleanup.
+On EKS, the cluster VAC test preserves its shared `ml-vac` namespace if this
+flag is set or fixture cleanup fails. The next suite then waits for cleanup
+and fails if resources remain. Helm still manages `ml-ns-vac` as part of its
+own teardown. Failures dump status,
 Pods and Events without auth fields. Opt-out, restart-during-modification,
 resize/VAC overlap, provider rejection, API-absent/beta-only and permission-fault
 lanes remain separate qualification work, not passes inferred from this suite.

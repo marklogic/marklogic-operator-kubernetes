@@ -17,5 +17,10 @@ func TestVolumeAttributesClassClusterScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if isEKS() {
+		if err := options.CreateEKSClusterNamespace(t, testEnv.EnvConf().Client().Resources().GetControllerRuntimeClient()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	testEnv.Test(t, utils.VACCoreFeatures(options)...)
 }
