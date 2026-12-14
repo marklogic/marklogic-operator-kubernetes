@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -28,15 +29,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Println("Verified named server certificate for", os.Args[1])
+	fmt.Println("Verified named server certificate, DNS SAN and CA bundle for", os.Args[1])
 }
 
 func verify(host string, ca, chain []byte) error {
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(ca) {
-		return fmt.Errorf("no valid CA in cacert.pem")
-	}
-	block, rest := pem.Decode(chain)
+	block, _ := pem.Decode(chain)
 	if block == nil || block.Type != "CERTIFICATE" {
 		return fmt.Errorf("expected server certificate first in tls.crt")
 	}
@@ -48,10 +45,39 @@ func verify(host string, ca, chain []byte) error {
 	if host == "" || host != leaf.Subject.CommonName {
 		return fmt.Errorf("certificate CN %q does not match Pod FQDN %q", leaf.Subject.CommonName, host)
 	}
-	intermediates := x509.NewCertPool()
-	intermediates.AppendCertsFromPEM(rest)
+	// copy-certs.sh compares the RSA modulus and runs openssl verify
+	// -CAfile without -partial_chain or -untrusted. Only cacert.pem can
+	// supply the intermediates, and the chain must reach a root.
+	if leaf.PublicKeyAlgorithm != x509.RSA {
+		return fmt.Errorf("copy-certs requires an RSA named server certificate, found %s", leaf.PublicKeyAlgorithm)
+	}
+	roots, intermediates := x509.NewCertPool(), x509.NewCertPool()
+	hasRoot := false
+	for len(ca) > 0 {
+		block, rest := pem.Decode(ca)
+		if block == nil {
+			break
+		}
+		ca = rest
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return fmt.Errorf("invalid certificate in cacert.pem: %w", err)
+		}
+		if bytes.Equal(cert.RawSubject, cert.RawIssuer) && cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil {
+			roots.AddCert(cert)
+			hasRoot = true
+		} else {
+			intermediates.AddCert(cert)
+		}
+	}
+	if !hasRoot {
+		return fmt.Errorf("include the self-signed root CA in cacert.pem")
+	}
 	if _, err = leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: intermediates, DNSName: host}); err != nil {
-		return fmt.Errorf("check CA chain and DNS SAN for %s: %w", host, err)
+		return fmt.Errorf("check the root and all issuing intermediates in cacert.pem and DNS SAN for %s: %w", host, err)
 	}
 	return nil
 }

@@ -3,8 +3,10 @@
 package main
 
 import (
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -15,7 +17,7 @@ import (
 
 func TestNamedCertificatePreflight(t *testing.T) {
 	const host = "dnode-0.dnode.ns.svc.cluster.local"
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,14 +26,22 @@ func TestNamedCertificatePreflight(t *testing.T) {
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 		BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign,
 	}
-	issue := func(cert *x509.Certificate) []byte {
-		der, err := x509.CreateCertificate(rand.Reader, cert, &template, pub, key)
+	issue := func(cert, issuer *x509.Certificate, pub any, signer *rsa.PrivateKey) []byte {
+		t.Helper()
+		der, err := x509.CreateCertificate(rand.Reader, cert, issuer, pub, signer)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	}
-	ca := issue(&template)
+	ca := issue(&template, &template, &key.PublicKey, key)
+	leafKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := func(cn string, sans []string) *x509.Certificate {
+		return &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: cn}, DNSNames: sans, NotBefore: template.NotBefore, NotAfter: template.NotAfter}
+	}
 	for _, tc := range []struct {
 		name, cn string
 		sans     []string
@@ -43,8 +53,45 @@ func TestNamedCertificatePreflight(t *testing.T) {
 		{"wrong selector", "localhost", []string{host}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			leaf := issue(&x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: tc.cn}, DNSNames: tc.sans, NotBefore: template.NotBefore, NotAfter: template.NotAfter})
-			if err := verify(host, ca, leaf); (err == nil) != tc.pass {
+			cert := issue(leaf(tc.cn, tc.sans), &template, &leafKey.PublicKey, key)
+			if err := verify(host, ca, cert); (err == nil) != tc.pass {
+				t.Fatalf("unexpected preflight result: %v", err)
+			}
+		})
+	}
+	issuerKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer := template
+	issuer.Subject = pkix.Name{CommonName: "intermediate"}
+	issuer.SerialNumber = big.NewInt(3)
+	middle := issue(&issuer, &template, &issuerKey.PublicKey, key)
+	named := leaf(host, []string{host})
+	signed := issue(named, &issuer, &leafKey.PublicKey, issuerKey)
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := append(append([]byte{}, signed...), middle...)
+	bundle := append(append([]byte{}, middle...), ca...)
+	for _, tc := range []struct {
+		name      string
+		ca, chain []byte
+		pass      bool
+	}{
+		{"root only and full chain", ca, full, false},
+		{"root only and leaf", ca, signed, false},
+		{"intermediate only and full chain", middle, full, false},
+		{"intermediate only and leaf", middle, signed, false},
+		{"CA bundle and full chain", bundle, full, true},
+		{"CA bundle and leaf", bundle, signed, true},
+		{"non RSA named certificate", ca, issue(named, &template, &ecKey.PublicKey, key), false},
+		{"empty CA", nil, full, false},
+		{"invalid CA", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("invalid")}), full, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := verify(host, tc.ca, tc.chain); (err == nil) != tc.pass {
 				t.Fatalf("unexpected preflight result: %v", err)
 			}
 		})

@@ -85,8 +85,11 @@ preserved. Review the following before upgrading, because some existing pods are
   and each dynamic Admin endpoint (8001) before joining, including future HPA ordinals.
   The operator verifies the Pod FQDN even when connecting by Pod IP. A CA Secret alone
   works only if the endpoint already presents a trusted certificate for that name.
-  For named certificates the Pod also selects the file by exact CN. From this source
-  tree, run the offline check for each named certificate using public PEM files only.
+  For named certificates the Pod selects the file by exact CN. The `copy-certs`
+  init container requires an RSA server certificate and matching private key.
+  Put the root CA and any issuing intermediate CAs in `cacert.pem`. The init
+  container reads only the first certificate from `tls.crt` for chain validation.
+  From this source tree, check each named certificate using public PEM files only.
 
   ```sh
   go run ./hack/check-management-cert dnode-0.dnode.prod.svc.cluster.local cacert.pem tls.crt
@@ -94,9 +97,10 @@ preserved. Review the following before upgrading, because some existing pods are
 
   Use your actual group, namespace and cluster domain. Reissue mismatched certificates,
   install the required chain and verify what the live ports serve before upgrading.
-  A file check cannot confirm which certificate a running server presents. The existing
-  self-signed mode without a configured CA still encrypts traffic without verifying the
-  server identity. Keep the CA configured for authenticated TLS.
+  This check cannot validate the private key or confirm which certificate a running
+  server presents. The existing self-signed mode without a configured CA still
+  encrypts traffic without verifying the server identity. Keep the CA configured
+  for authenticated TLS.
 * **Check the saved operator scope.** Chart 1.4.0 rejects a nonempty
   `scope.watchNamespaces` with `scope.type=cluster`. Before reusing 1.3.x values,
   set `watchNamespaces: ""` under `scope` and review `metrics.secure` (default `true` for
