@@ -19,6 +19,7 @@ package utils
 import (
 	"bytes"
 	"context"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -446,6 +447,19 @@ func GetPodLogs(namespace, podName, containerName string) (string, error) {
 	return out.String(), nil
 }
 
+var ErrHelmRepoUnavailable = stderrors.New("Helm repository unavailable")
+
+// Helm can echo repository URLs and credentials. Keep only the known network
+// failures that the logging suite treats as an unavailable external fixture.
+func helmRepoError(attempt int, err error, output []byte) error {
+	for _, reason := range []string{"cannot be reached", "no such host", "socket is not connected", "i/o timeout"} {
+		if bytes.Contains(output, []byte(reason)) {
+			return fmt.Errorf("%w (%s, attempt %d/3): %w", ErrHelmRepoUnavailable, reason, attempt, err)
+		}
+	}
+	return fmt.Errorf("failed to add Helm repo (attempt %d/3): %w", attempt, err)
+}
+
 func AddHelmRepo(chartName, url string) error {
 	// --force-update makes the command idempotent, and retrying helps with
 	// intermittent network hiccups in CI/local environments.
@@ -454,11 +468,10 @@ func AddHelmRepo(chartName, url string) error {
 		cmd := exec.Command("helm", "repo", "add", "--force-update", chartName, url)
 		output, err := cmd.CombinedOutput()
 		if err == nil {
-			fmt.Printf("%s helm repo added/updated successfully\n", chartName)
 			return nil
 		}
 
-		lastErr = fmt.Errorf("failed to add Helm repo (attempt %d/3): %w, output: %s", attempt, err, strings.TrimSpace(string(output)))
+		lastErr = helmRepoError(attempt, err, output)
 		if attempt < 3 {
 			time.Sleep(time.Duration(attempt*2) * time.Second)
 		}
@@ -469,7 +482,7 @@ func AddHelmRepo(chartName, url string) error {
 
 func InstallHelmChart(releaseName string, chartName string, namespace string, version string, valuesFile ...string) error {
 	cmd := exec.Command("helm", "install", releaseName, chartName, "--namespace", namespace, "--create-namespace", "--version", version)
-	if valuesFile != nil {
+	if len(valuesFile) > 0 {
 		valuesFilePath := filepath.Join("test", "e2e", "data", valuesFile[0])
 
 		if _, err := os.Stat(valuesFilePath); os.IsNotExist(err) {
@@ -478,15 +491,11 @@ func InstallHelmChart(releaseName string, chartName string, namespace string, ve
 		cmd.Args = append(cmd.Args, "-f", valuesFilePath)
 	}
 
-	fmt.Print(cmd.String())
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-	if err != nil {
+	// The caller logs progress through testing.T. Keep chart notes and raw
+	// commands out of both the test event stream and failure messages.
+	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to install Helm chart: %w", err)
 	}
-	fmt.Printf("%s Helm chart installed successfully", chartName)
 	return nil
 }
 

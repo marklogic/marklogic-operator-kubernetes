@@ -5,6 +5,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"strings"
@@ -149,12 +150,11 @@ func TestMarklogicCluster(t *testing.T) {
 
 	// Setup Loki and Grafana to verify Logging for Operator
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		t.Log("Setting up Loki and Grafana")
+		t.Log("Adding the Grafana Helm repository for Loki and Grafana")
 		client := c.Client()
 		err := utils.AddHelmRepo("grafana", "https://grafana.github.io/helm-charts")
 		if err != nil {
-			errStr := err.Error()
-			if strings.Contains(errStr, "cannot be reached") || strings.Contains(errStr, "no such host") || strings.Contains(errStr, "socket is not connected") || strings.Contains(errStr, "i/o timeout") {
+			if errors.Is(err, utils.ErrHelmRepoUnavailable) {
 				utils.SkipCheckf(t, "Skipping Loki/Grafana-dependent checks due external Helm repository connectivity issue: %v", err)
 			}
 			t.Fatalf("Failed to add helm repo: %v", err)
@@ -185,6 +185,7 @@ func TestMarklogicCluster(t *testing.T) {
 			t.Fatal("Loki namespace did not terminate within 120 seconds")
 		}
 
+		t.Log("Installing the Loki Helm chart")
 		err = utils.InstallHelmChart("loki", "grafana/loki", "loki", "6.6.5", "loki.yaml")
 		if err != nil {
 			t.Fatalf("Failed to install loki helm chart: %v", err)
@@ -277,6 +278,7 @@ func TestMarklogicCluster(t *testing.T) {
 		}
 		t.Log("All Loki pods are ready")
 
+		t.Log("Installing the Grafana Helm chart")
 		err = utils.InstallHelmChart("grafana", "grafana/grafana", "grafana", "8.3.2")
 		if err != nil {
 			t.Fatalf("Failed to install grafana helm chart: %v", err)

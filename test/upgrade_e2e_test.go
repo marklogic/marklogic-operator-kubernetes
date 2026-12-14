@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -886,7 +885,7 @@ func (r *upgradeRunner) runClusterE2ESuite() {
 	}
 
 	r.testingT.Log("Running cluster-scoped e2e suite against upgraded operator")
-	r.runStreamingCommand(env, "go", suiteTestArgs(r.clusterSuiteTimeout, "./test/e2e")...)
+	r.runReusedSuite(env, "cluster", r.clusterSuiteTimeout, "./test/e2e")
 }
 
 func (r *upgradeRunner) runNamespaceE2ESuite(watchedNamespacesCSV string) {
@@ -902,18 +901,34 @@ func (r *upgradeRunner) runNamespaceE2ESuite(watchedNamespacesCSV string) {
 	}
 
 	r.testingT.Log("Running namespace-scoped e2e suite against upgraded operator")
-	r.runStreamingCommand(env, "go", suiteTestArgs(r.namespaceSuiteTimeout, "./test/e2e-helm")...)
+	r.runReusedSuite(env, "namespace", r.namespaceSuiteTimeout, "./test/e2e-helm")
 }
 
-// suiteTestArgs builds the reused suite's go test arguments. The Makefile caps parallel top-level
-// tests with -parallel $(E2E_TOP_LEVEL_PARALLELISM) only for this outer run, so it is forwarded here;
-// otherwise the suite defaults to GOMAXPROCS concurrent MarkLogic clusters.
-func suiteTestArgs(timeout, pkg string) []string {
-	args := []string{"test", "-count=1", "-timeout", timeout, "-v"}
+func (r *upgradeRunner) runReusedSuite(env map[string]string, scope, timeout, pkg string) {
+	r.testingT.Helper()
+	name := "go"
+	args := []string{"-count=1", "-timeout", timeout}
+	if report, ok := os.LookupEnv("E2E_UPGRADE_SUITE_REPORT"); ok {
+		if strings.TrimSpace(report) == "" {
+			r.testingT.Fatal("E2E_UPGRADE_SUITE_REPORT must be a non-empty path")
+		}
+		// The report runner enables go test -json. An extra -v would disable
+		// test2json's framing of test events in the reused suite.
+		name = "python3"
+		args = append([]string{"-B", "test/eks-config/check_report.py", "run",
+			"--suite", scope, "--junitfile", report, "--"}, args...)
+	} else {
+		args = append([]string{"test"}, args...)
+		args = append(args, "-v")
+	}
+	// The outer go test's parallelism cap does not propagate to a child.
 	if parallelism := strings.TrimSpace(os.Getenv("E2E_TOP_LEVEL_PARALLELISM")); parallelism != "" {
 		args = append(args, "-parallel", parallelism)
 	}
-	return append(args, pkg)
+	args = append(args, pkg)
+	if _, err := r.execute(env, true, name, args...); err != nil {
+		r.testingT.Fatalf("command failed: %s %s: %v", name, strings.Join(args, " "), err)
+	}
 }
 
 func (r *upgradeRunner) buildTargetUpgradeArgs(release, operatorNamespace, scope, watchedNamespaces string) []string {
@@ -1111,14 +1126,6 @@ func (r *upgradeRunner) runCommandAllowFailure(name string, args ...string) stri
 	return out
 }
 
-func (r *upgradeRunner) runStreamingCommand(extraEnv map[string]string, name string, args ...string) {
-	r.testingT.Helper()
-	out, err := r.execute(extraEnv, true, name, args...)
-	if err != nil {
-		r.testingT.Fatalf("command failed: %s %s\n%s", name, strings.Join(args, " "), strings.TrimSpace(out))
-	}
-}
-
 func (r *upgradeRunner) execute(extraEnv map[string]string, stream bool, name string, args ...string) (string, error) {
 	r.testingT.Helper()
 	r.testingT.Logf("running: %s %s", name, strings.Join(args, " "))
@@ -1142,12 +1149,11 @@ func (r *upgradeRunner) execute(extraEnv map[string]string, stream bool, name st
 		return string(out), nil
 	}
 
-	var buffer bytes.Buffer
-	multiWriter := io.MultiWriter(os.Stdout, &buffer)
-	cmd.Stdout = multiWriter
-	cmd.Stderr = multiWriter
-	err := cmd.Run()
-	return buffer.String(), err
+	// Keep both streams inside the parent test. Output indents every line
+	// and flushes partial lines before the next log or test result.
+	cmd.Stdout = r.testingT.Output()
+	cmd.Stderr = cmd.Stdout
+	return "", cmd.Run()
 }
 
 func findRepoRoot() (string, error) {

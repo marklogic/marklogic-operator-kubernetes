@@ -47,7 +47,7 @@ def steps = new Binding([
         if (target.startsWith('e2e-test-')) {
             def suite = target == 'e2e-test-eks' ? 'cluster' : target - 'e2e-test-eks-'
             assert cmd.contains("--junitfile test/test_results/e2e-eks-${suite}.xml")
-            assert cmd.contains("check_report.py ${suite} test/test_results/e2e-eks-${suite}.xml")
+            assert cmd.contains("check_report.py run --suite ${suite} --junitfile test/test_results/e2e-eks-${suite}.xml --")
             assert cmd.contains('E2E_TOP_LEVEL_PARALLELISM=4')
             assert cmd.contains('amazonaws.com/jenkins-kube-ninjas/marklogic-server-ubi-rootless:latest-12')
         }
@@ -58,6 +58,12 @@ def steps = new Binding([
     }
 ])
 def job = new GroovyShell(steps).parse(source)
+assert job.goTestOverride('unit.xml') == "GO_TEST='python3 -B test/eks-config/check_report.py run --junitfile unit.xml --'"
+new File('Makefile').eachLine { line ->
+    if (line.contains('$(GO_TEST)')) {
+        assert !(line =~ /\$\(GO_TEST\)( -tags upgradee2e)? -v\b/)
+    }
+}
 def plans = [
     ['fresh','cluster',['cluster']],
     ['fresh','namespace-only',['namespace']],

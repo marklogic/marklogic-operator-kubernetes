@@ -248,8 +248,9 @@ void ensureGotestsum() {
     '''
 }
 
-String goTestOverride(String junitFile) {
-    return "GO_TEST='gotestsum --format standard-verbose --junitfile ${junitFile} --'"
+String goTestOverride(String junitFile, String suite = '') {
+    def scope = suite ? "--suite ${suite} " : ''
+    return "GO_TEST='python3 -B test/eks-config/check_report.py run ${scope}--junitfile ${junitFile} --'"
 }
 
 void runTests() {
@@ -280,7 +281,7 @@ void runE2eTests(String scope = 'cluster', String installMode = 'fresh', String 
         ensureGotestsum()
         def candidateOperatorImage = "${operatorRepo}:${VERSION}-candidate"
         sh """
-            make e2e-test-upgrade-cluster IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${candidateOperatorImage} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-upgrade-cluster-${profile}.xml")}
+            make e2e-test-upgrade-cluster IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${candidateOperatorImage} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-upgrade-cluster-${profile}.xml", 'upgrade-cluster')}
         """
         return
     }
@@ -290,7 +291,7 @@ void runE2eTests(String scope = 'cluster', String installMode = 'fresh', String 
     }
     ensureGotestsum()
     sh """
-        make e2e-test-${scope} IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-${scope}-${profile}.xml")}
+        make e2e-test-${scope} IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-${scope}-${profile}.xml", scope)}
     """
 }
 
@@ -305,7 +306,7 @@ void runMinikubeCleanup(String profile = 'minikube', boolean reuse = false) {
 void runIstioE2eTests(String profile = 'minikube') {
     ensureGotestsum()
     sh """
-        make e2e-test-istio IMG=${operatorRepo}:${VERSION} E2E_ISTIO_AMBIENT=true MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-istio-${profile}.xml")}
+        make e2e-test-istio IMG=${operatorRepo}:${VERSION} E2E_ISTIO_AMBIENT=true MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-istio-${profile}.xml", 'istio')}
     """
 }
 
@@ -368,8 +369,7 @@ void runEKSSuite(String suite, String parallelism) {
               E2E_TEST_PARALLELISM=${parallelism} E2E_TOP_LEVEL_PARALLELISM=${parallelism} \
               E2E_TEST_TIMEOUT=120m E2E_UPGRADE_CLUSTER_TEST_TIMEOUT=150m \
               E2E_UPGRADE_HELM_NAMESPACE_TEST_TIMEOUT=90m \
-              ${goTestOverride(report)}
-            python3 test/eks-config/check_report.py ${suite} ${report}
+              ${goTestOverride(report, suite)}
         """
     }
 }
@@ -438,14 +438,14 @@ void runHelmNamespaceScopedE2eTests(String installMode = 'fresh', String profile
     if (installMode == 'upgrade') {
         ensureGotestsum()
         sh """
-            make e2e-test-upgrade-helm-namespace IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-upgrade-helm-${profile}.xml")}
+            make e2e-test-upgrade-helm-namespace IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-upgrade-helm-${profile}.xml", 'upgrade-namespace')}
         """
         return
     }
 
     ensureGotestsum()
     sh """
-        make e2e-test-helm-namespace IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-helm-${profile}.xml")}
+        make e2e-test-helm-namespace IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-helm-${profile}.xml", 'namespace')}
     """
 }
 
@@ -623,11 +623,11 @@ pipeline {
                     def namespaceMinikubeProfile = 'e2e-namespace'
                     def runIstio = params.E2E_INSTALL_MODE == 'fresh' && runClusterScoped && clusterScope == 'cluster' && params.VERIFY_ISTIO_AMBIENT
                     def clusterSetupIstio = runIstio ? 'true' : 'false'
-                    def clusterGoTestOverride = goTestOverride("test/test_results/e2e-${clusterScope}-${clusterMinikubeProfile}.xml")
-                    def clusterUpgradeGoTestOverride = goTestOverride("test/test_results/e2e-upgrade-cluster-${clusterMinikubeProfile}.xml")
-                    def namespaceGoTestOverride = goTestOverride("test/test_results/e2e-helm-${namespaceMinikubeProfile}.xml")
-                    def namespaceUpgradeGoTestOverride = goTestOverride("test/test_results/e2e-upgrade-helm-${namespaceMinikubeProfile}.xml")
-                    def istioGoTestOverride = goTestOverride("test/test_results/e2e-istio-${clusterMinikubeProfile}.xml")
+                    def clusterGoTestOverride = goTestOverride("test/test_results/e2e-${clusterScope}-${clusterMinikubeProfile}.xml", clusterScope)
+                    def clusterUpgradeGoTestOverride = goTestOverride("test/test_results/e2e-upgrade-cluster-${clusterMinikubeProfile}.xml", 'upgrade-cluster')
+                    def namespaceGoTestOverride = goTestOverride("test/test_results/e2e-helm-${namespaceMinikubeProfile}.xml", 'namespace')
+                    def namespaceUpgradeGoTestOverride = goTestOverride("test/test_results/e2e-upgrade-helm-${namespaceMinikubeProfile}.xml", 'upgrade-namespace')
+                    def istioGoTestOverride = goTestOverride("test/test_results/e2e-istio-${clusterMinikubeProfile}.xml", 'istio')
                     def candidateOperatorImage = "${operatorRepo}:${VERSION}-candidate"
                     def operatorImage = params.E2E_INSTALL_MODE == 'upgrade' ? candidateOperatorImage : "${operatorRepo}:${VERSION}"
                     // The full suite includes long-running HPA and drain scenarios at Minikube's default parallelism of one.

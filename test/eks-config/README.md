@@ -11,7 +11,7 @@ Kubernetes Operator on AWS EKS.
 | `cluster-config.yaml` | eksctl ClusterConfig — declarative cluster definition |
 | `setup-eks.sh` | Idempotent one-time bootstrap script |
 | `check_boundary.py` | Read-only checks between installations |
-| `check_report.py` | Verify the selected suite ran |
+| `check_report.py` | Run gotestsum and check Go events against JUnit for all Jenkins Go suites |
 | `plan_test.groovy`, `test_boundary.py`, `test_report.py` | Offline regression tests |
 
 ---
@@ -203,10 +203,21 @@ storage provisioning, ECR access and cost authorization before running.
 | upgrade | namespace-only | Helm upgrade to namespace scope | upgrade-namespace |
 | upgrade | both | Cluster upgrade, namespace upgrade | upgrade-cluster, upgrade-namespace |
 
-Each suffix produces `test/test_results/e2e-eks-<suffix>.xml`. After a successful
-test command Jenkins requires a passing scope-specific test in that report.
-Empty, unrelated or skipped-only results fail the stage. The default
-upgrade source is the published 1.3.1 Helm chart. Each upgrade starts from a
+Each suffix produces `test/test_results/e2e-eks-<suffix>.xml`. Upgrade runs also
+produce `e2e-eks-<suffix>-workloads.xml` for the E2E suite running against the
+upgraded operator. Jenkins archives both files. It checks the upgrade and the
+reused workload suite independently.
+
+The Jenkins runner compares each Go test start and result with the package,
+name and outcome in JUnit. It rejects missing events, failures, errors and
+skipped-only reports even when gotestsum exits successfully. Each required E2E
+test must pass and run at least one passing feature assessment. Other tests can
+still skip when their prerequisites are unavailable. The raw JSON event stream
+contains test output and is kept in a temporary directory during validation.
+When using gotestsum, leave `-v` out of its Go arguments to preserve test2json
+event boundaries. Plain `make` test targets keep verbose output by default.
+
+The default upgrade source is the published 1.3.1 Helm chart. Each upgrade starts from a
 separate baseline, validates the existing persistent workload and runs the
 matching E2E suite against the upgraded operator. The source chart and its
 operator image must be reachable. The namespace selection describes the target
@@ -271,8 +282,8 @@ From the repository root with Python 3 and Groovy 3 on a compatible JDK:
 ```bash
 python3 -B -m unittest discover -s test/eks-config -p 'test_*.py'
 groovy test/eks-config/plan_test.groovy
-go test ./test/utils -run '^TestCheckManagerImage$'
-go test -tags upgradee2e ./test -run '^Test(EKSUpgradeImage|CleanupFailsClosed)$'
+go test ./test/utils -run '^Test(CheckManagerImage|Helm.*)$'
+go test -tags upgradee2e ./test -run '^Test(EKSUpgradeImage|CleanupFailsClosed|ReusedSuiteOutput)$'
 ```
 
 The Groovy harness stubs Jenkins steps. If Helm is installed, the Python tests
