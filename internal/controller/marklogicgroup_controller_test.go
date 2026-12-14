@@ -410,14 +410,12 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			staticNsName := types.NamespacedName{Name: staticName, Namespace: staticNamespace}
 
 			factoryCallCount := 0
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				if strings.Contains(opts.Host, staticName) {
 					factoryCallCount++
 				}
 				return &fakeDynamicManagementClient{}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, staticNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: staticNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -449,11 +447,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			dynamicNsName := types.NamespacedName{Name: dynamicName, Namespace: dynamicNamespace}
 
 			behavior := &fakeDynamicManagementBehavior{listHostsErr: errors.New("connection refused")}
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -473,7 +469,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					ClusterDomain: "cluster.local",
 					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicEval", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
-					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
+					BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"),
 					SecretName:    adminSecretName,
 				},
 			}
@@ -497,11 +493,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			dynamicNsName := types.NamespacedName{Name: dynamicName, Namespace: dynamicNamespace}
 
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "11.0-1"}}}
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -521,7 +515,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					ClusterDomain: "cluster.local",
 					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicEval", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
-					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
+					BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"),
 					SecretName:    adminSecretName,
 				},
 			}
@@ -547,11 +541,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			tokenHostCalls := []string{}
 			callsMu := &sync.Mutex{}
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}}, groupInfo: mlmanage.GroupInfo{Exists: false}, autoRegisterOnJoin: true, hostIDsByHost: map[string]string{host0: "host-id-0"}}
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: callsMu, tokenHostCalls: &tokenHostCalls}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -573,7 +565,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicInvalidTokenDuration", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
 					Dynamic:       &marklogicv1.DynamicGroupConfig{TokenDuration: "not-a-duration"},
-					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
+					BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"),
 					SecretName:    adminSecretName,
 				},
 			}
@@ -603,11 +595,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				hosts:     []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}},
 				groupInfo: mlmanage.GroupInfo{Exists: false},
 			}
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, calls: &calls, callsMu: callsMu}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -627,7 +617,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					ClusterDomain: "cluster.local",
 					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicEval", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
-					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
+					BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"),
 					SecretName:    adminSecretName,
 				},
 			}
@@ -669,11 +659,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				hosts:     []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}},
 				groupInfo: mlmanage.GroupInfo{Exists: false},
 			}
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: &sync.Mutex{}}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -774,11 +762,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				},
 			}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, calls: &calls, callsMu: callsMu, tokenHostCalls: &tokenHostCalls}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -798,7 +784,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					ClusterDomain: "cluster.local",
 					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicJoinSeq", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
-					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
+					BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"),
 					SecretName:    adminSecretName,
 				},
 			}
@@ -860,11 +846,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				requestTokenErr:               errors.New("connection refused"),
 			}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: callsMu, tokenHostCalls: &tokenHostCalls}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -885,7 +869,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					ClusterDomain: "cluster.local",
 					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicTokenRetry", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
-					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
+					BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"),
 					SecretName:    adminSecretName,
 				},
 			}
@@ -922,11 +906,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				requestTokenErrByHost: map[string]error{host0: errors.New("status 401 unauthorized")},
 			}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: &sync.Mutex{}}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -947,7 +929,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					ClusterDomain: "cluster.local",
 					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicTokenAuthFail", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
-					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
+					BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"),
 					SecretName:    adminSecretName,
 				},
 			}
@@ -988,11 +970,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				joinErrByHost:      map[string]error{host1: errors.New("connection refused")},
 			}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: &sync.Mutex{}}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -1012,7 +992,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					ClusterDomain: "cluster.local",
 					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicPartialJoin", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
-					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
+					BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"),
 					SecretName:    adminSecretName,
 				},
 			}
@@ -1051,11 +1031,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				hostIDsByHost:      map[string]string{dynamicHostFQDN(dynamicName, dynamicNamespace, dynamicName+"-0"): "host-id-0"},
 			}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: &sync.Mutex{}}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			dynamicNS := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &dynamicNS)).Should(Succeed())
@@ -1073,7 +1051,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 					ClusterDomain: "cluster.local",
 					GroupConfig:   &marklogicv1.GroupConfig{Name: "DynamicFinalizers", EnableXdqpSsl: ptr.To(true)},
 					IsDynamic:     true,
-					BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local",
+					BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"),
 					SecretName:    adminSecretName,
 				},
 			}
@@ -1144,11 +1122,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			tokenHostCalls := []string{}
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}}, groupInfo: mlmanage.GroupInfo{Exists: false}, autoRegisterOnJoin: true, hostIDsByHost: map[string]string{host0: "host-id-0"}}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: &callsMu, tokenHostCalls: &tokenHostCalls}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			originalStartupTimeout := k8sutil.DynamicPodStartupTimeout
 			k8sutil.DynamicPodStartupTimeout = 1 * time.Second
@@ -1163,7 +1139,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			dynamicGroup := &marklogicv1.MarklogicGroup{
 				TypeMeta:   metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"},
 				ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace},
-				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicPodStartupTimeout", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName},
+				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicPodStartupTimeout", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"), SecretName: adminSecretName},
 			}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createUnreadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
@@ -1244,11 +1220,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				hostIDsByHost:      map[string]string{host0: "host-id-0", host1: "host-id-1"},
 			}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: callsMu, removeHostCalls: &removeHostCalls}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -1259,7 +1233,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			dynamicGroup := &marklogicv1.MarklogicGroup{
 				TypeMeta:   metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"},
 				ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace},
-				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &twoReplicas, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicScaleDownEmptyDir", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, Dynamic: &marklogicv1.DynamicGroupConfig{Autoscaling: &marklogicv1.DynamicAutoscalingConfig{Enabled: true}}, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName},
+				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &twoReplicas, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicScaleDownEmptyDir", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, Dynamic: &marklogicv1.DynamicGroupConfig{Autoscaling: &marklogicv1.DynamicAutoscalingConfig{Enabled: true}}, BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"), SecretName: adminSecretName},
 			}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
@@ -1377,11 +1351,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			callsMu := &sync.Mutex{}
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}}, groupInfo: mlmanage.GroupInfo{Exists: false}, autoRegisterOnJoin: true, hostIDsByHost: map[string]string{host0: "host-id-0", host1: "host-id-1"}}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: callsMu, removeHostCalls: &removeHostCalls}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -1392,7 +1364,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			dynamicGroup := &marklogicv1.MarklogicGroup{
 				TypeMeta:   metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"},
 				ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace},
-				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &twoReplicas, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicScaleDownPVC", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}},
+				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &twoReplicas, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicScaleDownPVC", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"), SecretName: adminSecretName, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}},
 			}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
@@ -1450,11 +1422,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			callsMu := &sync.Mutex{}
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}}, groupInfo: mlmanage.GroupInfo{Exists: false}, autoRegisterOnJoin: true, hostIDsByHost: map[string]string{emptyDirHost: "host-id-emptydir", pvcHost: "host-id-pvc"}}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: callsMu, removeHostCalls: &removeHostCalls}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, emptyDirNamespace, pvcNamespace)()
 
 			for _, nsName := range []string{emptyDirNamespace, pvcNamespace} {
 				ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}
@@ -1465,8 +1435,8 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: pvcSecret, Namespace: pvcNamespace}, Data: map[string][]byte{"username": []byte("admin"), "password": []byte("admin-password")}})).Should(Succeed())
 
 			oneReplica := int32(1)
-			emptyDirGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: emptyDirName, Namespace: emptyDirNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: emptyDirName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicZeroEmptyDir", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: emptyDirSecret}}
-			pvcGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: pvcNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: pvcName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicZeroPVC", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: pvcSecret, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}}}
+			emptyDirGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: emptyDirName, Namespace: emptyDirNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: emptyDirName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicZeroEmptyDir", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: dynamicHostFQDN("bootstrap", emptyDirNamespace, "bootstrap-0"), SecretName: emptyDirSecret}}
+			pvcGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: pvcNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: pvcName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicZeroPVC", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: dynamicHostFQDN("bootstrap", pvcNamespace, "bootstrap-0"), SecretName: pvcSecret, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}}}
 			Expect(k8sClient.Create(ctx, emptyDirGroup)).Should(Succeed())
 			Expect(k8sClient.Create(ctx, pvcGroup)).Should(Succeed())
 
@@ -1538,11 +1508,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			callsMu := &sync.Mutex{}
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}}, groupInfo: mlmanage.GroupInfo{Exists: false}, autoRegisterOnJoin: true, hostIDsByHost: map[string]string{host0: "host-id-0"}}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: callsMu, removeHostCalls: &removeHostCalls}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -1553,7 +1521,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			dynamicGroup := &marklogicv1.MarklogicGroup{
 				TypeMeta:   metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"},
 				ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace},
-				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicDeleteCleanup", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}},
+				Spec:       marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicDeleteCleanup", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"), SecretName: adminSecretName, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}},
 			}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
@@ -1619,11 +1587,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			host0 := dynamicHostFQDN(dynamicName, dynamicNamespace, dynamicName+"-0")
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}}, groupInfo: mlmanage.GroupInfo{Exists: false}, autoRegisterOnJoin: true, hostIDsByHost: map[string]string{host0: "host-id-0"}}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: &sync.Mutex{}}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -1631,7 +1597,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicBootstrapUnavailable", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicBootstrapUnavailable", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"), SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 
@@ -1683,11 +1649,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			callsMu := &sync.Mutex{}
 			removeHostCalls := []string{}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: callsMu, removeHostCalls: &removeHostCalls}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -1695,7 +1659,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicRemoveRetry", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: "DynamicRemoveRetry", EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"), SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 
@@ -1769,11 +1733,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			groupName := "DynamicRestartEmptyDirRejoin"
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}}, groupInfo: mlmanage.GroupInfo{Exists: false}, autoRegisterOnJoin: true, hostIDsByHost: map[string]string{host0: "host-id-old"}}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: &sync.Mutex{}}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -1781,7 +1743,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"), SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 
@@ -1853,11 +1815,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			callsMu := &sync.Mutex{}
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}}, groupInfo: mlmanage.GroupInfo{Exists: false}, autoRegisterOnJoin: true, hostIDsByHost: map[string]string{host0: "host-id-initial"}}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: callsMu, tokenHostCalls: &tokenHostCalls}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -1865,7 +1825,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"), SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 
@@ -1946,11 +1906,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			callsMu := &sync.Mutex{}
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}}, groupInfo: mlmanage.GroupInfo{Exists: false}, autoRegisterOnJoin: true, hostIDsByHost: map[string]string{host0: oldHostID}}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: callsMu, calls: &calls, tokenHostCalls: &tokenHostCalls, removeHostCalls: &removeHostCalls}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -1958,7 +1916,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"), SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 
@@ -2113,11 +2071,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			}
 			defer func() { k8sutil.DynamicPVCRestartCleanup = originalCleanup }()
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: callsMu, tokenHostCalls: &tokenHostCalls}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -2125,7 +2081,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"), SecretName: adminSecretName, Persistence: &marklogicv1.Persistence{Enabled: true, Size: "10Gi"}}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 
@@ -2239,11 +2195,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			tokenHostCalls := []string{}
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}}, groupInfo: mlmanage.GroupInfo{Exists: false}, autoRegisterOnJoin: true, hostIDsByHost: map[string]string{host0: "host-id-0", host1: "host-id-1"}}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: &callsMu, tokenHostCalls: &tokenHostCalls}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -2251,7 +2205,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			twoReplicas := int32(2)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &twoReplicas, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &twoReplicas, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"), SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-1")
@@ -2322,11 +2276,9 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			groupName := "DynamicRestartBootstrapUnavailable"
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}}, groupInfo: mlmanage.GroupInfo{Exists: false}, autoRegisterOnJoin: true, hostIDsByHost: map[string]string{host0: "host-id-0"}}
 
-			originalFactory := k8sutil.NewDynamicManagementClient
-			k8sutil.NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Client {
+			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: &sync.Mutex{}}
-			}
-			defer func() { k8sutil.NewDynamicManagementClient = originalFactory }()
+			}, dynamicNamespace)()
 
 			ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicNamespace}}
 			Expect(k8sClient.Create(ctx, &ns)).Should(Succeed())
@@ -2334,7 +2286,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			Expect(k8sClient.Create(ctx, adminSecret)).Should(Succeed())
 
 			oneReplica := int32(1)
-			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: "bootstrap-0.bootstrap.svc.cluster.local", SecretName: adminSecretName}}
+			dynamicGroup := &marklogicv1.MarklogicGroup{TypeMeta: metav1.TypeMeta{Kind: "MarklogicGroup", APIVersion: "marklogic.progress.com/v1"}, ObjectMeta: metav1.ObjectMeta{Name: dynamicName, Namespace: dynamicNamespace}, Spec: marklogicv1.MarklogicGroupSpec{Replicas: &oneReplica, Name: dynamicName, Image: imageName, ClusterDomain: "cluster.local", GroupConfig: &marklogicv1.GroupConfig{Name: groupName, EnableXdqpSsl: ptr.To(true)}, IsDynamic: true, BootstrapHost: dynamicHostFQDN("bootstrap", dynamicNamespace, "bootstrap-0"), SecretName: adminSecretName}}
 			Expect(k8sClient.Create(ctx, dynamicGroup)).Should(Succeed())
 			createReadyDynamicPod(ctx, dynamicNamespace, dynamicName, dynamicName+"-0")
 
@@ -2756,6 +2708,50 @@ func findCondition(conditions []metav1.Condition, conditionType string) *metav1.
 
 func dynamicHostFQDN(groupName, namespace, podName string) string {
 	return fmt.Sprintf("%s.%s.%s.svc.cluster.local", podName, groupName, namespace)
+}
+
+// Controllers keep processing old fixtures after a spec ends. Bind each mock
+// to its own namespace so an old group cannot use another spec's client, or
+// issue real management requests while the next spec is running.
+type dynamicClientFactory func(mlmanage.ClientOptions) mlmanage.Client
+
+var dynamicClients sync.Map // namespace -> dynamicClientFactory
+
+func registerDynamicClient(factory dynamicClientFactory, namespaces ...string) func() {
+	for _, ns := range namespaces {
+		dynamicClients.Store(ns, factory)
+	}
+	return func() {
+		for _, ns := range namespaces {
+			dynamicClients.Delete(ns)
+		}
+	}
+}
+
+func envtestDynamicClient(opts mlmanage.ClientOptions) mlmanage.Client {
+	parts := strings.Split(opts.Host, ".")
+	if len(parts) >= 4 && parts[3] == "svc" {
+		if factory, ok := dynamicClients.Load(parts[2]); ok {
+			return factory.(dynamicClientFactory)(opts)
+		}
+	}
+	return &fakeDynamicManagementClient{behavior: &fakeDynamicManagementBehavior{listHostsErr: errors.New("no active envtest management fixture")}}
+}
+
+func TestEnvtestDynamicClientIsolation(t *testing.T) {
+	fake := &fakeDynamicManagementClient{}
+	use := func(ns string) mlmanage.Client {
+		return envtestDynamicClient(mlmanage.ClientOptions{Host: dynamicHostFQDN("bootstrap", ns, "bootstrap-0")})
+	}
+	release := registerDynamicClient(func(mlmanage.ClientOptions) mlmanage.Client { return fake }, "current")
+	t.Cleanup(release)
+	if use("current") != fake || use("other") == fake {
+		t.Fatal("dynamic management clients are not isolated by namespace")
+	}
+	release()
+	if _, err := use("current").ListHostsStatus(t.Context()); err == nil {
+		t.Fatal("retired fixtures must fail locally")
+	}
 }
 
 type fakeDynamicManagementBehavior struct {
