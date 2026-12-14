@@ -19,8 +19,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -418,6 +420,24 @@ func (c *managementClient) RequestDynamicHostToken(ctx context.Context, clusterN
 	return token, nil
 }
 
+// A URL error names the init endpoint even when the transport failed before
+// it could write anything. Keep that distinction through wrapping and retries.
+type dynamicInitError struct {
+	error
+	notSent bool
+}
+
+func (e *dynamicInitError) Unwrap() error { return e.error }
+
+func IsDynamicInitNotSent(err error) bool {
+	var initErr *dynamicInitError
+	if errors.As(err, &initErr) {
+		return initErr.notSent
+	}
+	// Clients predating the dispatch marker can report a bare TLS rejection.
+	return IsCertificateVerificationError(err)
+}
+
 func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP, token string) error {
 	scheme := "http"
 	if strings.HasPrefix(c.baseURL, "https://") {
@@ -430,7 +450,7 @@ func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP,
 	address := host
 	if podIP != "" {
 		if net.ParseIP(podIP) == nil {
-			return fmt.Errorf("invalid dynamic host Pod IP %q", podIP)
+			return &dynamicInitError{error: fmt.Errorf("invalid dynamic host Pod IP %q", podIP), notSent: true}
 		}
 		address = podIP
 	}
@@ -439,7 +459,7 @@ func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP,
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, joinURL, strings.NewReader(body))
 	if err != nil {
-		return err
+		return &dynamicInitError{error: err, notSent: true}
 	}
 	req.Header.Set("Content-Type", "application/xml")
 	req.Header.Set("Accept", "application/xml")
@@ -458,19 +478,31 @@ func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP,
 		pinnedClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		httpClient = &pinnedClient
 	}
-	// Once the request is sent its outcome is unknown unless a status was read, so every failure from
-	// here on identifies the init operation (callers recognize it from the message) and keeps its cause.
+	// The standard transport acquires a connection (including TLS) before
+	// writing the request. Keep GotConn sticky across transparent retries.
+	// A partial write, a reused connection or an untraced transport cannot
+	// prove the POST was never sent.
+	var acquiring, connected atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GetConn: func(string) { acquiring.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	sent := func(err error) error {
 		if err == nil {
 			return nil
 		}
-		return fmt.Errorf("dynamic host init POST /admin/v1/init: %w", err)
+		return &dynamicInitError{error: fmt.Errorf("dynamic host init POST /admin/v1/init: %w", err)}
+	}
+	if err := ctx.Err(); err != nil {
+		return &dynamicInitError{error: err, notSent: true}
 	}
 	resp, err := httpClient.Do(req)
-	if IsCertificateVerificationError(err) {
-		return certificateDiagnosis(host, err)
-	}
 	if err != nil {
+		err = certificateDiagnosis(host, err)
+		if acquiring.Load() && !connected.Load() {
+			return &dynamicInitError{error: err, notSent: true}
+		}
 		return sent(err)
 	}
 

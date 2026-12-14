@@ -8,7 +8,13 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2084,5 +2090,115 @@ func TestRestartRecoveryCertificateFailureNeverRecreatesPod(t *testing.T) {
 		if !strings.Contains(host.Message, "certificate") || strings.Contains(host.Message, "secret-token") {
 			t.Fatalf("missing or unsafe certificate diagnosis: %s", host.Message)
 		}
+	}
+}
+
+// Exercise the real HTTP client. Even an unsent request can have a URL error
+// containing the init endpoint. Let the recheck window expire between passes.
+func TestDynamicInitDispatchRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr string
+		sent    bool
+	}{
+		{"dial refused", "connection refused", false},
+		{"HTTPS to plain HTTP", "HTTP response to HTTPS client", false},
+		{"TLS negotiation", "protocol version", false},
+		{"untrusted certificate", "certificate", false},
+		{"lost response", "EOF", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/admin/v1/init" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				posts.Add(1)
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Error(err)
+				}
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				conn.Close()
+			}))
+			if tc.name == "TLS negotiation" || tc.name == "untrusted certificate" {
+				server.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
+				server.StartTLS()
+			} else {
+				server.Start()
+			}
+			defer server.Close()
+			tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: x509.NewCertPool()}}
+			if tc.name == "TLS negotiation" {
+				tr.TLSClientConfig.MinVersion = tls.VersionTLS13
+			}
+			tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if tc.name == "dial refused" {
+					return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+			}
+			defer tr.CloseIdleConnections()
+			c := mlmanage.NewClient(mlmanage.ClientOptions{
+				Host: "bootstrap", UseTLS: !tc.sent, HTTPClient: &http.Client{Transport: tr, Timeout: 5 * time.Second},
+			})
+			attempts := 0
+			join := func(host, token string) error {
+				attempts++
+				err := c.JoinDynamicHost(t.Context(), host, "192.0.2.1", token)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected %q, got %v", tc.wantErr, err)
+				}
+				return err
+			}
+			h := newDrainHarness(t, 1, 1, false)
+			h.ml.members = nil
+			h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) { return "secret-token", nil }
+			h.ml.joinFn = join
+			setDynamicHostRecords(t, h, marklogicv1.DynamicHostStatus{
+				PodName: "dynamic-0", PodUID: "dynamic-0-uid", MemberPodUID: "previous-owner",
+				Hostname: drainPodFQDN("dynamic-0"), HostID: "1000", State: dynamicHostStateJoined,
+			})
+			if err := runRecoveryLifecycleForTest(h); err != nil {
+				t.Fatal(err)
+			}
+			group := h.group()
+			first := group.Status.Dynamic.Hosts[0]
+			if first.PendingInit != nil {
+				first.PendingInit.RecheckAfter = metav1.NewTime(time.Now().Add(-time.Second))
+				if err := h.client.Status().Update(t.Context(), group); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := runRecoveryLifecycleForTest(h); err != nil {
+				t.Fatal(err)
+			}
+			after := h.group().Status.Dynamic.Hosts[0]
+			deleted := dynamicPodMarkedDeleted(t, h, "dynamic-0-uid")
+			if attempts == 0 || strings.Contains(first.Message, "secret-token") {
+				t.Fatal("missing init attempt or leaked token")
+			}
+			if tc.sent {
+				if attempts != 1 || posts.Load() != 1 || first.PendingInit == nil || first.MemberPodUID != "dynamic-0-uid" || !deleted {
+					t.Fatalf("lost response bypassed recheck: attempts=%d posts=%d deleted=%t first=%+v", attempts, posts.Load(), deleted, first)
+				}
+			} else if posts.Load() != 0 || first.PendingInit != nil || after.PendingInit != nil || first.MemberPodUID != "previous-owner" || after.MemberPodUID != "previous-owner" || deleted {
+				t.Fatalf("unsent init: posts=%d pending=%v owner=%q deleted=%t", posts.Load(), first.PendingInit != nil, first.MemberPodUID, deleted)
+			}
+			if !tc.sent {
+				initial := newDrainHarness(t, 1, 1, false)
+				initial.ml.members = nil
+				initial.ml.requestTokenFn, initial.ml.joinFn = h.ml.requestTokenFn, join
+				if err := runRecoveryLifecycleForTest(initial); err != nil {
+					t.Fatal(err)
+				}
+				if host := initial.group().Status.Dynamic.Hosts[0]; host.MemberPodUID != "" || host.PendingInit != nil || posts.Load() != 0 {
+					t.Fatalf("unsent first join claimed membership: %+v", host)
+				}
+			}
+		})
 	}
 }

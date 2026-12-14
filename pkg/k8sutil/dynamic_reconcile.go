@@ -964,8 +964,7 @@ func (oc *OperatorContext) reconcileDynamicRestartRecovery(groupClient mlmanage.
 // host, its MarkLogic still holds the dropped host identity (the data directory survives container
 // restarts), and re-initializing it was observed to fail with XDMP-NOHOST or to hang.
 func isDynamicHostInitError(err error) bool {
-	// A URL in a failed TLS handshake does not prove a POST was sent.
-	return err != nil && !mlmanage.IsCertificateVerificationError(err) && strings.Contains(err.Error(), "/admin/v1/init")
+	return err != nil && !mlmanage.IsDynamicInitNotSent(err) && strings.Contains(err.Error(), "/admin/v1/init")
 }
 
 // isDynamicHostInitRejection reports that MarkLogic answered the init call with an error status, as
@@ -1549,7 +1548,7 @@ func isPermanentAuthError(err error) bool {
 }
 
 func isTokenExpiredError(err error) bool {
-	if err == nil || mlmanage.IsCertificateVerificationError(err) {
+	if err == nil || mlmanage.IsDynamicInitNotSent(err) || mlmanage.IsCertificateVerificationError(err) {
 		return false
 	}
 	message := strings.ToLower(err.Error())
@@ -2229,7 +2228,7 @@ func (oc *OperatorContext) dynamicInitDispatch(groupClient mlmanage.Client, pod 
 				return &dynamicInitPreparationError{err}
 			}
 			err := joinClient.JoinDynamicHost(oc.Ctx, fqdn, podIP, token)
-			if mlmanage.IsCertificateVerificationError(err) || isDynamicHostInitRejection(err) {
+			if mlmanage.IsDynamicInitNotSent(err) || isDynamicHostInitRejection(err) {
 				hosts[i].MemberPodUID = previousOwner
 			}
 			return err

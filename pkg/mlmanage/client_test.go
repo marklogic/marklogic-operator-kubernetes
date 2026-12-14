@@ -14,8 +14,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"testing"
+	"time"
 )
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
@@ -1175,7 +1177,7 @@ func TestJoinDynamicHostErrorsAfterSendIdentifyTheInitOperation(t *testing.T) {
 				httpClient: &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) { return tc.respond() })},
 			}
 			err := client.JoinDynamicHost(context.Background(), "node-1.example.test", "", "token")
-			if err == nil || !strings.Contains(err.Error(), "/admin/v1/init") {
+			if err == nil || IsDynamicInitNotSent(err) || !strings.Contains(err.Error(), "/admin/v1/init") {
 				t.Fatalf("the error must identify the init operation, got %v", err)
 			}
 			if !errors.Is(err, tc.cause) {
@@ -1188,6 +1190,48 @@ func TestJoinDynamicHostErrorsAfterSendIdentifyTheInitOperation(t *testing.T) {
 	client := &managementClient{baseURL: "http://management.example.test", httpClient: http.DefaultClient}
 	if err := client.JoinDynamicHost(context.Background(), "node-1.example.test", "not-an-ip", "token"); err == nil || strings.Contains(err.Error(), "/admin/v1/init") {
 		t.Fatalf("a request that was never sent must not look like an init outcome: %v", err)
+	}
+}
+
+func TestJoinDynamicHostPartialWriteRemainsUncertain(t *testing.T) {
+	clientSide, serverSide := net.Pipe()
+	defer clientSide.Close()
+	defer serverSide.Close()
+	read := make(chan error, 1)
+	go func() {
+		// Terminate mid-header, before WroteRequest can report success.
+		prefix := make([]byte, len("POST "))
+		_, err := io.ReadFull(serverSide, prefix)
+		if string(prefix) != "POST " {
+			t.Errorf("missing POST prefix: %q", prefix)
+		}
+		serverSide.Close()
+		read <- err
+	}()
+	tr := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return clientSide, nil
+	}}
+	c := NewClient(ClientOptions{HTTPClient: &http.Client{Transport: tr, Timeout: 5 * time.Second}})
+	err := c.JoinDynamicHost(t.Context(), "node", "192.0.2.1", "secret")
+	clientSide.Close()
+	if readErr := <-read; readErr != nil || err == nil || IsDynamicInitNotSent(err) {
+		t.Fatalf("partial write must require a membership check: read=%v err=%v", readErr, err)
+	}
+}
+
+func TestJoinDynamicHostReusedConnectionAndFailedRetry(t *testing.T) {
+	// Even a final handshake failure does not disprove an earlier write.
+	certErr := &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}
+	c := NewClient(ClientOptions{UseTLS: true, HTTPClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		trace := httptrace.ContextClientTrace(r.Context())
+		trace.GetConn(r.URL.Host)
+		trace.GotConn(httptrace.GotConnInfo{Reused: true})
+		trace.GetConn(r.URL.Host)
+		return nil, certErr
+	})}})
+	err := c.JoinDynamicHost(t.Context(), "node", "192.0.2.1", "secret")
+	if !errors.Is(err, certErr) || IsDynamicInitNotSent(err) {
+		t.Fatalf("retry lost evidence of the first connection: %v", err)
 	}
 }
 
