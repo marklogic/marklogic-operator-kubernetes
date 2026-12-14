@@ -12,7 +12,7 @@ Kubernetes Operator on AWS EKS.
 | `setup-eks.sh` | Idempotent one-time bootstrap script |
 | `check_boundary.py` | Read-only checks between installations |
 | `check_report.py` | Run gotestsum and check Go events against JUnit for all Jenkins Go suites |
-| `plan_test.groovy`, `test_boundary.py`, `test_deploy.py`, `test_report.py` | Offline regression tests |
+| `plan_test.groovy`, `test_boundary.py`, `test_deploy.py`, `test_image.py`, `test_report.py` | Offline regression tests |
 
 ---
 
@@ -210,9 +210,28 @@ reused workload suite independently.
 
 The Jenkins runner compares each Go test start and result with the package,
 name and outcome in JUnit. It rejects missing events, failures, errors and
-skipped-only reports even when gotestsum exits successfully. Each required E2E
-test must pass and run at least one passing feature assessment. Other tests can
-still skip when their prerequisites are unavailable. The raw JSON event stream
+skipped-only reports even when gotestsum exits successfully. Each selected suite must
+pass the assessments listed in `check_report.py`, including reused upgrade workloads.
+
+* Full suites check the named TLS certificates and multi-node certificates against the
+  Pod FQDNs and CA, and verify that disabled logging creates no collector or ConfigMap.
+  They also require a running MarkLogic pod and the object storage checks for missing
+  or invalid credentials. When a fixture is supplied, the report must also show credential
+  lifecycle, rotation, detach and provider removal. Set `E2E_REQUIRE_OBJECT_STORAGE_FIXTURE=true`
+  to require the fixture and both the absent-key and empty-value token clearing checks.
+  A Grafana repository outage skips only the optional dashboard assessment. The startup
+  log query uses a distinct job label derived from the test namespace UID.
+* EKS and Jenkins full suites require successful PVC expansion in both test namespaces.
+  For other local runs set `E2E_REQUIRE_VOLUME_RESIZE=true` to enforce the same check.
+  Local diagnostics can skip if the default StorageClass is missing or cannot expand.
+  StorageClass lookup errors and ambiguous defaults always fail.
+* Full cluster runs with a recognized MarkLogic 12 or newer image tag require dynamic
+  host, drain and HPA assessments. MarkLogic 11 can skip them.
+* Each selected VAC suite requires both `initial-provisioning` and `primary-live-change`.
+  The dedicated Istio suite checks provisioning, restart recovery, network and non-mesh behavior.
+  Unselected suites provide no coverage for their respective features.
+
+The raw JSON event stream
 contains test output and is kept in a temporary directory during validation.
 When using gotestsum, leave `-v` out of its Go arguments to preserve test2json
 event boundaries. Plain `make` test targets keep verbose output by default.
@@ -223,6 +242,11 @@ matching E2E suite against the upgraded operator. The source chart and its
 operator image must be reachable. The namespace selection describes the target
 scope. The upgrade runner checks the registry manifest and the deployed target
 image. It does not load an image from a Minikube profile.
+
+For Minikube upgrades, Jenkins sets `E2E_REQUIRE_UPGRADE_TARGET_IMAGE=true`.
+Both scopes require the requested candidate to exist locally and to load into
+the selected profile. Local diagnostic runs can still use the fallback image.
+Check the running manager image ID when collecting release evidence.
 
 Each upgrade scope renders the source and target CRDs. With no CRDs installed,
 Helm uses its defaults. If both definitions remain from a previous test, the
@@ -279,10 +303,23 @@ For a conflicting operator, the check reports its Deployment namespace, name
 and Helm release name when available. Zero ready replicas can mean the workers
 are idle. Scaling up may restart that operator. Confirm ownership before retiring
 an installation, or use a separate dedicated test cluster.
+
+Fresh installs require either no MarkLogic CRDs or a complete, established pair
+matching the current chart. On this dedicated cluster the pair must have a known
+test Helm owner or the expected Kustomize field manager. Both scopes reject
+unknown schemas, owners, versions, pending deletion and live instances.
+The Helm handoff patches only ownership metadata with UID and resource version
+checks. If the second patch fails, the first is restored only when both definitions
+still match the recorded state. After a lost response or a concurrent update,
+inspect both owners and managed fields before retrying. Never force a takeover.
+
 The fresh cluster suite checks the CRDs and their instances through the Kubernetes API
 before deploying and before removing the operator. A terminating definition, remaining
 instances or a failed query blocks teardown until resolved. The suite records the UIDs
-of its namespace and cluster RBAC for cleanup. It leaves empty CRDs in place for the
+of its namespace and each exclusively created ClusterRole and ClusterRoleBinding.
+Even if deployment fails partway through, cleanup verifies the install marker
+and uses UID and resource version preconditions before deleting confirmed RBAC.
+It leaves empty CRDs in place for the
 fresh Helm suite, which checks both definitions and uses resource versions when setting
 release metadata. If a deployment fails partway through, inspect the remaining RBAC and
 confirm ownership before removing anything. If teardown takes more than five minutes,
@@ -292,8 +329,13 @@ subsequent suites may run once cleanup is confirmed.
 
 Jenkins allows 120 minutes for cluster tests, 60 for namespace or Istio,
 90 per VAC suite, and 150/90 for cluster/namespace upgrades. The overall
-budget includes setup and checks. Scale-down has its own 30-minute timeout.
-Inspect EKS nodes and remaining volumes if cleanup fails.
+budget includes setup and checks. Scale-down has its own 45-minute timeout, including the initial ACTIVE waiter,
+the scale request and up to 20 minutes for the desired and registered worker
+counts to reach zero. The job logs both counts while it waits. A controller
+outage or a terminated agent may interrupt cleanup. Verify node group, ASG,
+instances, volumes and load balancers before recovering an interrupted run.
+Inspect EKS nodes and remaining volumes if cleanup fails. If setup and cleanup both
+fail, Jenkins reports the original error and logs the cleanup failure separately.
 
 ### Offline checks
 
@@ -302,13 +344,14 @@ From the repository root with Python 3 and Groovy 3 on a compatible JDK:
 ```bash
 python3 -B -m unittest discover -s test/eks-config -p 'test_*.py'
 groovy test/eks-config/plan_test.groovy
-go test ./test/utils -run '^Test(CheckManagerImage|Helm.*)$'
+go test ./test/utils -run '^Test(CheckManagerImage|Helm.*|ResizePreflight)$'
 make test-upgrade-runner
 ```
 
 Jenkins runs the isolated upgrade runner checks in the unit stage and archives
 `upgrade-runner.xml`. The Python checks run before the EKS lock or in the
-Minikube unit stage. The local Groovy harness stubs Jenkins steps. If Helm is installed, the Python tests
+Minikube unit stage. The GitHub Actions EKS pipeline plan workflow runs the Groovy
+harness with stubbed Jenkins steps on pipeline changes. If Helm is installed, the Python tests
 also validate the list flags with `helm list --help`. These checks do not start a job,
 access AWS or replace live EKS validation.
 

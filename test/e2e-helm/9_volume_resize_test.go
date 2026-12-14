@@ -28,7 +28,6 @@ import (
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	corev1 "k8s.io/api/core/v1"
-	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -77,9 +76,7 @@ func TestVolumeResizeNamespaceScoped(t *testing.T) {
 		if err := assertResizeNSNamespacesWatched(); err != nil {
 			t.Fatalf("namespace-scoped Helm resize test misconfigured: %v", err)
 		}
-		if err := assertNSStorageClassExpandable(ctx, c.Client()); err != nil {
-			utils.SkipCheckf(t, "Skipping namespace-scoped Helm volume resize test: %v", err)
-		}
+		utils.CheckResizeStorageClass(ctx, t, c.Client().Resources().GetControllerRuntimeClient())
 		return ctx
 	})
 
@@ -184,35 +181,6 @@ func TestVolumeResizeNamespaceScoped(t *testing.T) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-func assertNSStorageClassExpandable(ctx context.Context, client klient.Client) error {
-	scList := &storagev1.StorageClassList{}
-	if err := client.Resources().List(ctx, scList); err != nil {
-		return fmt.Errorf("list StorageClasses: %w", err)
-	}
-	var defaults []storagev1.StorageClass
-	for _, sc := range scList.Items {
-		if isNSDefaultStorageClass(sc) {
-			defaults = append(defaults, sc)
-		}
-	}
-	switch len(defaults) {
-	case 0:
-		return fmt.Errorf("no default StorageClass found (annotation storageclass.kubernetes.io/is-default-class=true); volume resize cannot be tested")
-	case 1:
-		sc := defaults[0]
-		if sc.AllowVolumeExpansion == nil || !*sc.AllowVolumeExpansion {
-			return fmt.Errorf("default StorageClass %q has allowVolumeExpansion=false; volume resize cannot succeed", sc.Name)
-		}
-		return nil
-	default:
-		names := make([]string, 0, len(defaults))
-		for _, sc := range defaults {
-			names = append(names, sc.Name)
-		}
-		return fmt.Errorf("multiple default StorageClasses found (%s); cannot determine which one PVCs will bind to", strings.Join(names, ", "))
-	}
-}
-
 // assertResizeNSNamespacesWatched validates that all resize namespaces are in
 // the Helm operator watch list configured in main_test.go.
 func assertResizeNSNamespacesWatched() error {
@@ -235,16 +203,6 @@ func assertResizeNSNamespacesWatched() error {
 		return fmt.Errorf("missing from watchedNamespaces: %s", strings.Join(missing, ", "))
 	}
 	return nil
-}
-
-// isNSDefaultStorageClass reports whether sc carries either the GA or the
-// legacy beta default-class annotation set to "true".
-func isNSDefaultStorageClass(sc storagev1.StorageClass) bool {
-	if sc.Annotations == nil {
-		return false
-	}
-	return sc.Annotations["storageclass.kubernetes.io/is-default-class"] == "true" ||
-		sc.Annotations["storageclass.beta.kubernetes.io/is-default-class"] == "true"
 }
 
 func createNSResizeCluster(ctx context.Context, client klient.Client, ns string) error {

@@ -28,7 +28,6 @@ import (
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	corev1 "k8s.io/api/core/v1"
-	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -74,9 +73,7 @@ func TestVolumeResizeClusterScoped(t *testing.T) {
 
 	// ── Pre-flight: storage class must allow expansion ────────────────────────
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		if err := assertDefaultStorageClassExpandable(ctx, c.Client()); err != nil {
-			utils.SkipCheckf(t, "Skipping volume resize test: %v", err)
-		}
+		utils.CheckResizeStorageClass(ctx, t, c.Client().Resources().GetControllerRuntimeClient())
 		return ctx
 	})
 
@@ -176,50 +173,6 @@ func TestVolumeResizeClusterScoped(t *testing.T) {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-// assertDefaultStorageClassExpandable returns nil only if the cluster's
-// **default** StorageClass exists and has allowVolumeExpansion=true. The
-// resize-test MarklogicCluster does not set spec.persistence.storageClassName,
-// so PVCs are bound through the default SC; checking any random expandable SC
-// would let the test proceed and then fail later during actual resize.
-func assertDefaultStorageClassExpandable(ctx context.Context, client klient.Client) error {
-	scList := &storagev1.StorageClassList{}
-	if err := client.Resources().List(ctx, scList); err != nil {
-		return fmt.Errorf("list StorageClasses: %w", err)
-	}
-	var defaults []storagev1.StorageClass
-	for _, sc := range scList.Items {
-		if isDefaultStorageClass(sc) {
-			defaults = append(defaults, sc)
-		}
-	}
-	switch len(defaults) {
-	case 0:
-		return fmt.Errorf("no default StorageClass found (annotation storageclass.kubernetes.io/is-default-class=true); volume resize cannot be tested")
-	case 1:
-		sc := defaults[0]
-		if sc.AllowVolumeExpansion == nil || !*sc.AllowVolumeExpansion {
-			return fmt.Errorf("default StorageClass %q has allowVolumeExpansion=false; volume resize cannot succeed", sc.Name)
-		}
-		return nil
-	default:
-		names := make([]string, 0, len(defaults))
-		for _, sc := range defaults {
-			names = append(names, sc.Name)
-		}
-		return fmt.Errorf("multiple default StorageClasses found (%s); cannot determine which one PVCs will bind to", strings.Join(names, ", "))
-	}
-}
-
-// isDefaultStorageClass reports whether sc carries either the GA or the legacy
-// beta default-class annotation set to "true".
-func isDefaultStorageClass(sc storagev1.StorageClass) bool {
-	if sc.Annotations == nil {
-		return false
-	}
-	return sc.Annotations["storageclass.kubernetes.io/is-default-class"] == "true" ||
-		sc.Annotations["storageclass.beta.kubernetes.io/is-default-class"] == "true"
-}
 
 // createResizeNamespaceAndCluster creates the namespace and a MarklogicCluster
 // with persistence size = resizeInitialSize.

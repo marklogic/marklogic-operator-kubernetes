@@ -41,7 +41,7 @@ var (
   match: "*"
   host: loki.loki.svc.cluster.local
   port: 3100
-  labels: job=fluent-bit
+  labels: job=%s
   http_user: admin
   http_passwd: admin`
 	adminUsername    = "admin"
@@ -78,7 +78,6 @@ var (
 					CrashLogs:   true,
 					AuditLogs:   true,
 				},
-				Outputs: logOutput,
 			},
 		},
 	}
@@ -90,7 +89,7 @@ var (
 					"title": "Fluent Bit Logs",
 					"targets": [
 						{
-							"expr": "rate({job=\"fluent-bit\"}[5m])",
+							"expr": "rate({job=\"%s\"}[5m])",
 							"legendFormat": "{{job}}"
 						}
 					]
@@ -126,6 +125,8 @@ type DataSource struct {
 func TestMarklogicCluster(t *testing.T) {
 	trackTest(t)
 	runTopLevelParallel(t)
+	// Scope the dashboard and search to this fixture, even if Loki retains old logs.
+	var logJob string
 	feature := features.New("Marklogic Cluster Test").WithLabel("type", "cluster-test")
 
 	// Register each successful creation immediately. A skipped or failed
@@ -140,18 +141,25 @@ func TestMarklogicCluster(t *testing.T) {
 			if err := utils.CreateTestFixture(ctx, t, client, ns); err != nil {
 				t.Fatalf("Creating logging namespace: %v", err)
 			}
+			if name == mlNamespace {
+				logJob = "fluent-bit-" + string(ns.UID)
+				marklogiccluster.Spec.LogCollection.Outputs = fmt.Sprintf(logOutput, logJob)
+			}
 		}
 		return ctx
 	})
 
-	// Setup Loki and Grafana to verify Logging for Operator
+	// A repository outage only skips the optional dashboard assertion.
+	// Skipping from Setup would also bypass the required cluster Pod check.
+	var dashboardUnavailable error
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		t.Log("Adding the Grafana Helm repository for Loki and Grafana")
 		client := c.Client()
 		err := utils.AddHelmRepo("grafana", "https://grafana.github.io/helm-charts")
 		if err != nil {
 			if errors.Is(err, utils.ErrHelmRepoUnavailable) {
-				utils.SkipCheckf(t, "Skipping Loki/Grafana-dependent checks due external Helm repository connectivity issue: %v", err)
+				dashboardUnavailable = err
+				return ctx
 			}
 			t.Fatalf("Failed to add helm repo: %v", err)
 		}
@@ -351,6 +359,9 @@ func TestMarklogicCluster(t *testing.T) {
 
 	// Assessment to check for logging in MarkLogic Operator
 	feature.Assess("Grafana Dashboard created", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		if dashboardUnavailable != nil {
+			utils.SkipCheckf(t, "Skipping dashboard because the Grafana repository is unavailable: %v", dashboardUnavailable)
+		}
 		client := c.Client()
 		grafanaPodName, err := utils.WaitForGrafanaPod(ctx, client.Resources().GetControllerRuntimeClient())
 		if err != nil {
@@ -363,7 +374,7 @@ func TestMarklogicCluster(t *testing.T) {
 		time.Sleep(90 * time.Second)
 		grafanaURL := "http://localhost:3000"
 		url := fmt.Sprintf("%s/api/dashboards/db", grafanaURL)
-		curlCommand := fmt.Sprintf(`curl -X POST %s -u %s:%s -H "Content-Type: application/json" -d '%s'`, url, grafanaAdminUser, grafanaAdminPassword, dashboardPayload)
+		curlCommand := fmt.Sprintf(`curl -X POST %s -u %s:%s -H "Content-Type: application/json" -d '%s'`, url, grafanaAdminUser, grafanaAdminPassword, fmt.Sprintf(dashboardPayload, logJob))
 		output, err := utils.ExecCmdInPod(grafanaPodName, "grafana", "grafana", curlCommand)
 		if err != nil {
 			t.Fatalf("Failed to execute kubectl command in grafana pod: %v", err)
@@ -384,7 +395,7 @@ func TestMarklogicCluster(t *testing.T) {
 			"queries": []map[string]interface{}{
 				{
 					"refId":     "A",
-					"expr":      "{job=\"fluent-bit\"} |= `Starting MarkLogic Server`",
+					"expr":      fmt.Sprintf("{job=%q} |= `Starting MarkLogic Server`", logJob),
 					"queryType": "range",
 					"datasource": map[string]string{
 						"type": "loki",

@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -17,15 +18,84 @@ REQUIRED = {
     "dynamic-drain": ("TestDynamicDrainPVCClusterScoped", "TestDynamicDrainEmptyDirClusterScoped"),
     "dynamic-hpa": ("TestDynamicHPAPVCClusterScoped", "TestDynamicHPAEmptyDirClusterScoped"),
     "volume-resize": ("TestVolumeResizeClusterScoped",),
-    "cluster": ("TestMarklogicCluster",),
-    "namespace": ("TestMarklogicClusterNamespaceScoped",),
-    "istio": ("TestIstioAmbientProvisioning",),
+    "cluster": ("TestMarklogicCluster", "TestObjectStorageClusterScoped"),
+    "namespace": ("TestMarklogicClusterNamespaceScoped", "TestObjectStorageNamespaceScoped"),
+    "istio": ("TestIstioAmbientProvisioning", "TestIstioAmbientResilience",
+              "TestIstioAmbientNetworkGatekeeper", "TestNonIstioRegression"),
     "vac": ("TestVolumeAttributesClassClusterScoped",),
     "namespace-vac": ("TestVolumeAttributesClassNamespaceScoped",),
     "upgrade-cluster": ("TestUpgradeClusterScope",),
     "upgrade-namespace": ("TestUpgradeNamespaceScope",),
 }
 CHILD_REPORT = "E2E_UPGRADE_SUITE_REPORT"
+
+# Names below are relative to Test/feature/. Check the actual assessment,
+# since a skipped setup or nested check may leave a passing parent in JUnit.
+VAC = ("initial-provisioning", "primary-live-change")
+RESIZE = {
+    "cluster": "TestVolumeResizeClusterScoped",
+    "namespace": "TestVolumeResizeNamespaceScoped",
+}
+ASSESSMENTS = {
+    "TestMarklogicCluster": ("MarklogicCluster_Pod_created",),
+    "TestMarklogicClusterNamespaceScoped": ("MarklogicCluster_pod_running",),
+    RESIZE["cluster"]: ("PVCs_resized_to_target_size_in_both_namespaces",),
+    RESIZE["namespace"]: ("PVCs_resized_to_target_size_in_both_watched_namespaces",),
+    "TestVolumeAttributesClassClusterScoped": VAC,
+    "TestVolumeAttributesClassNamespaceScoped": VAC,
+    "TestIstioAmbientProvisioning": ("MarkLogic_cluster_is_formed",),
+    "TestIstioAmbientResilience": ("Process_crash_triggers_container_restart",
+                                   "Pod_recovers_and_cluster_is_healthy"),
+    "TestIstioAmbientNetworkGatekeeper": ("Inter-node_communication_works_via_mesh",),
+    "TestNonIstioRegression": ("Cluster_forms_normally_without_Istio",),
+    "TestDynamicHostLifecycleClusterScoped": ("Scale-to-zero_cleans_up_all_dynamic_hosts",),
+}
+for parent in REQUIRED["dynamic-drain"]:
+    ASSESSMENTS[parent] = ("Busy_requests_and_queued_tasks_drain_before_exact_pod_retirement",
+                           "Timeout_stays_blocked_until_an_explicit_one-use_retry",
+                           "Pre-commit_cancellation_restores_the_original_healthy_host")
+for parent in REQUIRED["dynamic-hpa"]:
+    ASSESSMENTS[parent] = ("HPA_scale_changes_preserve_parent_seed_and_graceful_busy_retirement",)
+
+
+def required_checks(suite):
+    parents = REQUIRED[suite]
+    if suite in ("cluster", "namespace"):
+        # The two packages share test names but use different assessment names.
+        cluster = suite == "cluster"
+        yield "TestTlsWithNamedCert", ("Verify_Named_Certificate" if cluster else "Named_certificates_are_applied",)
+        yield "TestTlsWithMultiNode", ("Verify_Named_Cert_on_Multi_Node" if cluster else
+                                       "Named_certs_applied_on_multi-node_cluster",)
+        yield "TestLogCollectionDisabled", ("Fluent-bit_ConfigMap_not_created",
+                                            "Pod_created_without_fluent-bit" if cluster else
+                                            "Pod_created_without_fluent-bit_container")
+    if suite in RESIZE and (os.getenv("E2E_RUNTIME") == "eks" or
+                            os.getenv("E2E_REQUIRE_VOLUME_RESIZE", "").lower() == "true"):
+        parents += (RESIZE[suite],)
+    if suite == "cluster":
+        # Match the supported tags in skipIfDynamicHostUnsupported. Full ML11
+        # suites legitimately skip dynamic hosts, but ML12 release runs must not.
+        image = os.getenv("E2E_MARKLOGIC_IMAGE_VERSION", "").split("@")[0]
+        major = re.fullmatch(r"(?:v?(\d+)(?:[.\-].*)?|latest-(\d+))", image.split(":")[-1])
+        if major and int(major.group(1) or major.group(2)) >= 12:
+            parents += REQUIRED["dynamic-host"] + REQUIRED["dynamic-drain"] + REQUIRED["dynamic-hpa"]
+    for parent in parents:
+        if parent.startswith("TestObjectStorage"):
+            prefix = "Credential_resolution_and_lifecycle/"
+            checks = ("OS-T05_cross_namespace_secret_does_not_resolve",
+                      "OS-T05_missing_secret_and_revision_watch", "OS-T11_scale_while_credentials_invalid",
+                      "OS-T14_sanitized_status_events_and_operator_logs")
+            if (os.getenv("E2E_REQUIRE_OBJECT_STORAGE_FIXTURE", "").lower() == "true" or
+                    os.getenv("E2E_OBJECT_STORAGE_FIXTURE", "").strip()):
+                checks += ("credential_lifecycle", "credential_lifecycle/OS-T03_independent_rotation",
+                           "credential_lifecycle/OS-T07_detach_and_identical_recreation",
+                           "credential_lifecycle/OS-T12_remove_providers")
+            if os.getenv("E2E_REQUIRE_OBJECT_STORAGE_FIXTURE", "").lower() == "true":
+                checks += ("credential_lifecycle/OS-T02_session_token_clearing/absent_key",
+                           "credential_lifecycle/OS-T02_session_token_clearing/empty_value")
+            yield parent, tuple(prefix + name for name in checks)
+        else:
+            yield parent, () if suite.startswith("upgrade-") else ASSESSMENTS[parent]
 
 
 def read_events(stream):
@@ -94,14 +164,14 @@ def check(suite, report, events=None):
         raise RuntimeError("JUnit report contains only skipped tests")
     if not suite:
         return
-    for required in REQUIRED[suite]:
+    for required, assessments in required_checks(suite):
         if required not in passed:
             raise RuntimeError(f"{suite} report has no passing {required} test")
-        # e2e-framework may report a passing parent when setup skips its
-        # feature. Require an assessment (Test/feature/assessment) as well.
-        if not suite.startswith("upgrade-") and not any(
-                name.startswith(required + "/") and name.count("/") >= 2 for name in passed):
-            raise RuntimeError(f"{suite} report has no passing assessment for {required}")
+        completed = {name.split("/", 2)[2] for name in passed
+                     if name.startswith(required + "/") and name.count("/") >= 2}
+        for assessment in assessments:
+            if assessment not in completed:
+                raise RuntimeError(f"{suite} report has no passing {required} assessment: {assessment}")
 
 
 def run(suite, report, go_args):
