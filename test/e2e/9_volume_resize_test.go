@@ -19,6 +19,7 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/e2e-framework/klient"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
@@ -79,7 +81,8 @@ func TestVolumeResizeClusterScoped(t *testing.T) {
 
 	// ── Create both namespaces and both clusters in parallel ──────────────────
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		client := c.Client()
+		// Resources mutates its namespace. Share only its concurrency-safe client.
+		client := c.Client().Resources().GetControllerRuntimeClient()
 
 		var wg sync.WaitGroup
 		errCh := make(chan error, len(resizeNamespaces))
@@ -95,8 +98,12 @@ func TestVolumeResizeClusterScoped(t *testing.T) {
 		}
 		wg.Wait()
 		close(errCh)
+		var setupErr error
 		for err := range errCh {
-			t.Fatalf("Setup failed: %v", err)
+			setupErr = errors.Join(setupErr, err)
+		}
+		if setupErr != nil {
+			t.Fatalf("Setup failed: %v", setupErr)
 		}
 		return ctx
 	})
@@ -158,7 +165,7 @@ func TestVolumeResizeClusterScoped(t *testing.T) {
 	})
 
 	// ── Teardown: delete both namespaces (drops cluster + PVCs) ───────────────
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		for _, ns := range resizeNamespaces {
 			nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}
@@ -176,11 +183,15 @@ func TestVolumeResizeClusterScoped(t *testing.T) {
 
 // createResizeNamespaceAndCluster creates the namespace and a MarklogicCluster
 // with persistence size = resizeInitialSize.
-func createResizeNamespaceAndCluster(ctx context.Context, t *testing.T, client klient.Client, ns string) error {
+func createResizeNamespaceAndCluster(ctx context.Context, t *testing.T, client ctrlclient.Client, ns string) error {
 	t.Logf("[%s] creating namespace + MarklogicCluster (size=%s)", ns, resizeInitialSize)
 
 	nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: namespaceLabels()}}
-	if err := client.Resources().Create(ctx, nsObj); err != nil && !apierrors.IsAlreadyExists(err) {
+	if isEKS() {
+		if err := utils.CreateTestFixture(ctx, t, client, nsObj); err != nil {
+			return err
+		}
+	} else if err := client.Create(ctx, nsObj); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("create namespace: %w", err)
 	}
 
@@ -229,7 +240,7 @@ func createResizeNamespaceAndCluster(ctx context.Context, t *testing.T, client k
 			},
 		},
 	}
-	if err := client.Resources(ns).Create(ctx, cluster); err != nil {
+	if err := client.Create(ctx, cluster); err != nil {
 		return fmt.Errorf("create MarklogicCluster: %w", err)
 	}
 	return nil

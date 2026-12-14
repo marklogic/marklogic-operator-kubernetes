@@ -669,12 +669,12 @@ e2e-setup-eks: kustomize controller-gen build ecr-login eks-update-kubeconfig ek
 EKS_TEST_ENV = PATH="$(LOCALBIN):$$PATH" E2E_RUNTIME=eks IMG="$(ECR_OPERATOR_IMAGE)" E2E_DOCKER_IMAGE="$(ECR_OPERATOR_IMAGE)" E2E_MARKLOGIC_IMAGE_VERSION="$(E2E_MARKLOGIC_IMAGE_VERSION)"
 
 .PHONY: e2e-preflight-eks
-e2e-preflight-eks: eks-update-kubeconfig ## Require idle workers and a clean cluster before taking ownership.
+e2e-preflight-eks: eks-test-inventory eks-update-kubeconfig ## Require idle workers and a clean cluster before taking ownership.
 	@PATH="$(LOCALBIN):$$PATH" helm version --short
 	PATH="$(LOCALBIN):$$PATH" python3 test/eks-config/check_boundary.py "$(AWS_ACCOUNT_ID)" "$(EKS_REGION)" "$(EKS_CLUSTER_NAME)" "$(EKS_NODEGROUP_NAME)"
 
 .PHONY: e2e-verify-eks-clean
-e2e-verify-eks-clean: ## Check the dedicated EKS context and wait for the previous suite to release resources.
+e2e-verify-eks-clean: eks-test-inventory ## Check the dedicated EKS context and wait for the previous suite to release resources.
 	PATH="$(LOCALBIN):$$PATH" python3 test/eks-config/check_boundary.py "$(AWS_ACCOUNT_ID)" "$(EKS_REGION)" "$(EKS_CLUSTER_NAME)"
 
 .PHONY: e2e-test-eks e2e-test-eks-namespace
@@ -838,6 +838,11 @@ undeploy: ## Undeploy controller from the K8s cluster specified in ~/.kube/confi
 LOCALBIN ?= $(shell pwd)/bin
 $(LOCALBIN):
 	mkdir -p $(LOCALBIN)
+
+.PHONY: eks-test-inventory
+eks-test-inventory: $(LOCALBIN)/eks-test-inventory
+$(LOCALBIN)/eks-test-inventory: test/eks-config/inventory/main.go go.mod go.sum | $(LOCALBIN)
+	go build -mod=readonly -o "$@" ./test/eks-config/inventory
 
 ## Tool Binaries
 KUBECTL ?= kubectl

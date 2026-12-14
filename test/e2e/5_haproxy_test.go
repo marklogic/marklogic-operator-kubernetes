@@ -11,7 +11,6 @@ import (
 	"time"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/marklogic/marklogic-operator-kubernetes/test/utils"
@@ -152,12 +151,7 @@ func TestHAPorxyPathBaseEnabled(t *testing.T) {
 	// Assessment for MarklogicCluster creation
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
-		client.Resources(namespace).Create(ctx, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   namespace,
-				Labels: namespaceLabels(),
-			},
-		})
+		createFixtureNamespace(ctx, t, client, namespace)
 
 		if err := client.Resources(namespace).Create(ctx, cr); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
@@ -209,8 +203,8 @@ func TestHAPorxyPathBaseEnabled(t *testing.T) {
 		return ctx
 	})
 
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		utils.DeleteNS(ctx, c, namespace)
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		_ = utils.DeleteNS(ctx, c, namespace)
 		return ctx
 	})
 
@@ -276,12 +270,7 @@ func TestHAPorxWithNoPathBasedDisabled(t *testing.T) {
 	// Assessment for MarklogicCluster creation
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
-		client.Resources(namespace).Create(ctx, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   namespace,
-				Labels: namespaceLabels(),
-			},
-		})
+		createFixtureNamespace(ctx, t, client, namespace)
 
 		if err := client.Resources(namespace).Create(ctx, cr); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
@@ -346,8 +335,8 @@ func TestHAPorxWithNoPathBasedDisabled(t *testing.T) {
 		return ctx
 	})
 
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		utils.DeleteNS(ctx, c, namespace)
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		_ = utils.DeleteNS(ctx, c, namespace)
 		return ctx
 	})
 

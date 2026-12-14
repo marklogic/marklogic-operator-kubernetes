@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/e2e-framework/pkg/env"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/envfuncs"
+	"sigs.k8s.io/e2e-framework/pkg/features"
 	"sigs.k8s.io/e2e-framework/pkg/utils"
 )
 
@@ -81,6 +82,8 @@ var (
 		"non-istio-test",
 	}
 )
+
+func isEKS() bool { return os.Getenv("E2E_RUNTIME") == "eks" }
 
 func envOrDefault(key, fallback string) string {
 	if value := os.Getenv(key); value != "" {
@@ -210,7 +213,7 @@ func TestMain(m *testing.M) {
 	log.Printf("Operator namespace: %s", operatorNamespace)
 	log.Printf("Reuse existing operator install: %v", useExistingOperator)
 
-	eks := os.Getenv("E2E_RUNTIME") == "eks"
+	eks := isEKS()
 	var install testutils.EKSClusterInstall
 	var deployStarted, cleanupFailed bool
 
@@ -489,7 +492,7 @@ func TestMain(m *testing.M) {
 				return ctx, err
 			}
 
-			if os.Getenv("E2E_RUNTIME") == "eks" {
+			if isEKS() {
 				if err := testutils.CheckEKSOperatorImage(ctx, client, operatorNamespace, dockerImage); err != nil {
 					return ctx, err
 				}
@@ -656,6 +659,44 @@ func forceDeleteNamespacedTestResources(ctx context.Context, cfg *envconf.Config
 	return errors.Join(failures...)
 }
 
+// EKS tests own only a namespace they created. CreateTestFixture captures
+// its UID and registers one cleanup even when a later setup step fails.
+func createFixtureNamespace(ctx context.Context, t *testing.T, c klient.Client, name string) {
+	t.Helper()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: namespaceLabels()}}
+	if !isEKS() {
+		// Preserve local TLS and HAProxy setup on a reused profile.
+		_ = c.Resources(name).Create(ctx, ns)
+		return
+	}
+	if err := testutils.CreateTestFixture(ctx, t, c.Resources().GetControllerRuntimeClient(), ns); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func createFreshFixtureNamespace(ctx context.Context, t *testing.T, cfg *envconf.Config, name string) {
+	t.Helper()
+	if isEKS() {
+		createFixtureNamespace(ctx, t, cfg.Client(), name)
+		return
+	}
+	if err := ensureFreshNamespace(ctx, cfg, name); err != nil {
+		t.Fatalf("Failed to reset namespace %s: %v", name, err)
+	}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: namespaceLabels()}}
+	if err := cfg.Client().Resources().Create(ctx, ns); err != nil {
+		t.Fatalf("Failed to create namespace: %v", err)
+	}
+}
+
+// Local profiles can reuse fixtures. On EKS, CreateTestFixture already
+// registered UID-checked cleanup and a second, name-only teardown is unsafe.
+func localFixtureTeardown(feature *features.FeatureBuilder, teardown features.Func) {
+	if !isEKS() {
+		feature.Teardown(teardown)
+	}
+}
+
 func ensureFreshNamespace(ctx context.Context, cfg *envconf.Config, nsName string) error {
 	client := cfg.Client()
 	ns := &corev1.Namespace{}
@@ -665,6 +706,9 @@ func ensureFreshNamespace(ctx context.Context, cfg *envconf.Config, nsName strin
 	}
 	if err != nil {
 		return fmt.Errorf("failed to query namespace %s: %w", nsName, err)
+	}
+	if isEKS() {
+		return fmt.Errorf("refusing to reset existing EKS namespace %s", nsName)
 	}
 
 	log.Printf("Ensuring stale namespace is removed: %s", nsName)

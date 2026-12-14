@@ -73,13 +73,7 @@ func TestVolumeAttributesClassUnsupportedEnvironment(t *testing.T) {
 		if served {
 			utils.SkipCheckf(t, "VolumeAttributesClass API is served; the unsupported-environment case needs a cluster without it")
 		}
-		if err := ensureFreshNamespace(ctx, c, vacUnsupportedNamespace); err != nil {
-			t.Fatalf("Failed to reset namespace %s: %v", vacUnsupportedNamespace, err)
-		}
-		namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: vacUnsupportedNamespace, Labels: namespaceLabels()}}
-		if err := c.Client().Resources().Create(ctx, namespace); err != nil {
-			t.Fatalf("Failed to create namespace: %v", err)
-		}
+		createFreshFixtureNamespace(ctx, t, c, vacUnsupportedNamespace)
 		if err := c.Client().Resources(vacUnsupportedNamespace).Create(ctx, cluster); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %v", err)
 		}
@@ -139,8 +133,8 @@ func TestVolumeAttributesClassUnsupportedEnvironment(t *testing.T) {
 		return ctx
 	})
 
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		utils.DeleteNS(ctx, c, vacUnsupportedNamespace)
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		_ = utils.DeleteNS(ctx, c, vacUnsupportedNamespace)
 		return ctx
 	})
 

@@ -99,12 +99,7 @@ func TestTlsWithSelfSigned(t *testing.T) {
 	// Assessment for MarklogicCluster creation
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
-		client.Resources(namespace).Create(ctx, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   namespace,
-				Labels: namespaceLabels(),
-			},
-		})
+		createFixtureNamespace(ctx, t, client, namespace)
 
 		if err := client.Resources(namespace).Create(ctx, cr); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
@@ -199,8 +194,8 @@ func TestTlsWithSelfSigned(t *testing.T) {
 	})
 
 	// Using feature.Teardown to clean up
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		utils.DeleteNS(ctx, c, namespace)
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		_ = utils.DeleteNS(ctx, c, namespace)
 		return ctx
 	})
 
@@ -252,12 +247,7 @@ func TestTlsWithNamedCert(t *testing.T) {
 
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
-		client.Resources(namespace).Create(ctx, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   namespace,
-				Labels: namespaceLabels(),
-			},
-		})
+		createFixtureNamespace(ctx, t, client, namespace)
 		prepareTLSCertDir(t, caCertDir, "")
 		prepareTLSCertDir(t, podZeroCertDir, filepath.Join("test", "test_data", "pod_zero_certs", "server.cnf"))
 		prepareTLSCertDir(t, podOneCertDir, filepath.Join("test", "test_data", "pod_one_certs", "server.cnf"))
@@ -275,10 +265,11 @@ func TestTlsWithNamedCert(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Failed to generate pod_one_certs TLS certificates: %s", err)
 		}
-		// Delete existing secrets if they exist (cleanup from previous failed runs)
-		e2eutils.RunCommand("kubectl -n " + namespace + " delete secret ca-cert --ignore-not-found=true")
-		e2eutils.RunCommand("kubectl -n " + namespace + " delete secret marklogic-0-cert --ignore-not-found=true")
-		e2eutils.RunCommand("kubectl -n " + namespace + " delete secret marklogic-1-cert --ignore-not-found=true")
+		if !isEKS() {
+			e2eutils.RunCommand("kubectl -n " + namespace + " delete secret ca-cert --ignore-not-found=true")
+			e2eutils.RunCommand("kubectl -n " + namespace + " delete secret marklogic-0-cert --ignore-not-found=true")
+			e2eutils.RunCommand("kubectl -n " + namespace + " delete secret marklogic-1-cert --ignore-not-found=true")
+		}
 
 		p := e2eutils.RunCommand(fmt.Sprintf("kubectl -n %s create secret generic ca-cert --from-file=%s", namespace, filepath.Join(caCertDir, "cacert.pem")))
 		if p.Err() != nil {
@@ -338,8 +329,8 @@ func TestTlsWithNamedCert(t *testing.T) {
 	})
 
 	// Using feature.Teardown to clean up
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		utils.DeleteNS(ctx, c, namespace)
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		_ = utils.DeleteNS(ctx, c, namespace)
 		return ctx
 	})
 
@@ -412,56 +403,60 @@ func TestTlsWithMultiNode(t *testing.T) {
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 
-		// Check if namespace exists and wait if it's terminating
-		ns := &corev1.Namespace{}
-		for i := 0; i < 60; i++ {
-			err := client.Resources().Get(ctx, namespace, "", ns)
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					// Namespace doesn't exist, we can create it
-					break
+		if isEKS() {
+			createFixtureNamespace(ctx, t, client, namespace)
+		} else {
+			// Check if namespace exists and wait if it's terminating
+			ns := &corev1.Namespace{}
+			for i := 0; i < 60; i++ {
+				err := client.Resources().Get(ctx, namespace, "", ns)
+				if err != nil {
+					if apierrors.IsNotFound(err) {
+						// Namespace doesn't exist, we can create it
+						break
+					}
+					// Other error - fail the test
+					t.Fatalf("Error checking namespace status: %v", err)
 				}
-				// Other error - fail the test
-				t.Fatalf("Error checking namespace status: %v", err)
-			}
-			if ns.Status.Phase == corev1.NamespaceTerminating {
-				if i == 59 {
-					// Timeout waiting for namespace to finish terminating
-					t.Fatalf("Timeout waiting for namespace %s to finish terminating after 120 seconds", namespace)
+				if ns.Status.Phase == corev1.NamespaceTerminating {
+					if i == 59 {
+						// Timeout waiting for namespace to finish terminating
+						t.Fatalf("Timeout waiting for namespace %s to finish terminating after 120 seconds", namespace)
+					}
+					t.Logf("Namespace %s is terminating, waiting... (attempt %d/60)", namespace, i+1)
+					time.Sleep(2 * time.Second)
+					continue
 				}
-				t.Logf("Namespace %s is terminating, waiting... (attempt %d/60)", namespace, i+1)
-				time.Sleep(2 * time.Second)
-				continue
+				// Namespace exists and is active, can proceed
+				break
 			}
-			// Namespace exists and is active, can proceed
-			break
-		}
 
-		// Create namespace if it doesn't exist
-		err := client.Resources(namespace).Create(ctx, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   namespace,
-				Labels: namespaceLabels(),
-			},
-		})
-		if err != nil && !apierrors.IsAlreadyExists(err) {
-			t.Fatalf("Failed to create namespace %s: %v", namespace, err)
-		}
-
-		// Delete existing MarklogicCluster if it exists (cleanup from previous failed runs)
-		existingCR := &marklogicv1.MarklogicCluster{}
-		if err := client.Resources(namespace).Get(ctx, cr.Name, namespace, existingCR); err == nil {
-			t.Log("Deleting existing MarklogicCluster from previous run")
-			if err := client.Resources(namespace).Delete(ctx, existingCR); err != nil {
-				t.Logf("Warning: Failed to delete existing MarklogicCluster: %s", err)
+			// Create namespace if it doesn't exist
+			err := client.Resources(namespace).Create(ctx, &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   namespace,
+					Labels: namespaceLabels(),
+				},
+			})
+			if err != nil && !apierrors.IsAlreadyExists(err) {
+				t.Fatalf("Failed to create namespace %s: %v", namespace, err)
 			}
-			time.Sleep(10 * time.Second) // Wait for deletion
+
+			// Delete existing MarklogicCluster if it exists (cleanup from previous failed runs)
+			existingCR := &marklogicv1.MarklogicCluster{}
+			if err := client.Resources(namespace).Get(ctx, cr.Name, namespace, existingCR); err == nil {
+				t.Log("Deleting existing MarklogicCluster from previous run")
+				if err := client.Resources(namespace).Delete(ctx, existingCR); err != nil {
+					t.Logf("Warning: Failed to delete existing MarklogicCluster: %s", err)
+				}
+				time.Sleep(10 * time.Second) // Wait for deletion
+			}
 		}
 		prepareTLSCertDir(t, caCertDir, "")
 		prepareTLSCertDir(t, enodeCertDir, filepath.Join("test", "test_data", "enode_zero_certs", "server.cnf"))
 		prepareTLSCertDir(t, dnodeCertDir, filepath.Join("test", "test_data", "dnode_zero_certs", "server.cnf"))
 
-		err = utils.GenerateCACertificate(caCertDir)
+		err := utils.GenerateCACertificate(caCertDir)
 		if err != nil {
 			t.Fatalf("Failed to generate CA certificate: %s", err)
 		}
@@ -473,10 +468,11 @@ func TestTlsWithMultiNode(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Failed to generate pod_one_certs TLS certificates: %s", err)
 		}
-		// Delete existing secrets if they exist (cleanup from previous failed runs)
-		e2eutils.RunCommand("kubectl -n " + namespace + " delete secret ca-cert --ignore-not-found=true")
-		e2eutils.RunCommand("kubectl -n " + namespace + " delete secret dnode-0-cert --ignore-not-found=true")
-		e2eutils.RunCommand("kubectl -n " + namespace + " delete secret enode-0-cert --ignore-not-found=true")
+		if !isEKS() {
+			e2eutils.RunCommand("kubectl -n " + namespace + " delete secret ca-cert --ignore-not-found=true")
+			e2eutils.RunCommand("kubectl -n " + namespace + " delete secret dnode-0-cert --ignore-not-found=true")
+			e2eutils.RunCommand("kubectl -n " + namespace + " delete secret enode-0-cert --ignore-not-found=true")
+		}
 
 		p := e2eutils.RunCommand(fmt.Sprintf("kubectl -n %s create secret generic ca-cert --from-file=%s", namespace, filepath.Join(caCertDir, "cacert.pem")))
 		if p.Err() != nil {
@@ -541,8 +537,8 @@ func TestTlsWithMultiNode(t *testing.T) {
 	})
 
 	// Using feature.Teardown to clean up
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		utils.DeleteNS(ctx, c, namespace)
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		_ = utils.DeleteNS(ctx, c, namespace)
 		return ctx
 	})
 

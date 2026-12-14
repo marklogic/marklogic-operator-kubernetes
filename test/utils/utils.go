@@ -499,7 +499,12 @@ func InstallHelmChart(releaseName string, chartName string, namespace string, ve
 	return nil
 }
 
+// DeleteNS is the legacy local name-based cleanup. EKS requires the UID
+// from a successful create and must never fall back to /finalize.
 func DeleteNS(ctx context.Context, cfg *envconf.Config, nsName string) error {
+	if os.Getenv("E2E_RUNTIME") == "eks" {
+		return fmt.Errorf("refusing to delete an EKS namespace by name")
+	}
 	nsObj := &corev1.Namespace{}
 	if err := cfg.Client().Resources().Get(ctx, nsName, "", nsObj); err != nil {
 		if errors.IsNotFound(err) {

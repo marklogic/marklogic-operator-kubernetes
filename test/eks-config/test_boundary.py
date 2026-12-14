@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 import check_boundary as guard
 
+EMPTY = dict.fromkeys(guard.RESOURCES, 0)
+
 
 class BoundaryTest(unittest.TestCase):
     def test_helm_list_flags_and_failure(self):
@@ -79,13 +81,73 @@ class BoundaryTest(unittest.TestCase):
                 return json.dumps({"items": data.get("deployments", [])})
             return data.get(args[2] if args[0] == "kubectl" else "helm", "")
 
-        with patch.object(guard, "read", side_effect=fake):
-            return guard.pending("expected")
+        with patch.object(guard, "read", side_effect=fake), \
+                patch.object(guard.subprocess, "check_output", return_value=json.dumps(EMPTY)) as probe:
+            result = guard.pending("expected")
+            if result:
+                probe.assert_not_called()
+            else:
+                probe.assert_called_once()
+            return result
+
+    def test_inventory_uses_the_visible_namespace_rules(self):
+        for name in list(guard.FIXED) + list(guard.PREFIXES) + [
+                "ml-dynamic-drain-pvc", "ml-dynamic-drain-hpa-emptydir", "ml-ns-test",
+                "mlop-upg-cluster-42", "ml-upg-ns-42", "ml-vac-unsupported", "log-test-secret-env",
+                "default", "kube-system", "istio-system", "other-ml-dynamic-drain-pvc",
+                "loki-backend", "ednode2", "ml-dynamic", "ml-ns"]:
+            expected = name in guard.FIXED or name.startswith(guard.PREFIXES)
+            self.assertEqual(bool(guard.TEST_NAMESPACE.match(name)), expected, name)
+            self.assertEqual(bool(self.inspect({"namespaces": "namespace/" + name})), expected, name)
+
+    def test_orphans_block_preflight_and_handoff_with_no_namespace_or_crd(self):
+        expected = "arn:aws:eks:us-west-1:123456789012:cluster/test"
+        clean = [expected, "namespace/kube-system", "", "", '{"items":[]}', "", ""]
+        for nodegroup in ("ml-worker", None):
+            for key in guard.RESOURCES:
+                with self.subTest(key=key, nodegroup=nodegroup), patch.object(guard, "read", side_effect=clean), \
+                        patch.object(guard.time, "monotonic", side_effect=[0, 301]), \
+                        patch.object(guard.subprocess, "check_output", return_value=json.dumps(
+                            dict(EMPTY, **{key: 1}))) as probe:
+                    with self.assertRaisesRegex(RuntimeError, key + "=1"):
+                        guard.check("123456789012", "us-west-1", "test", nodegroup)
+                    probe.assert_called_once_with(("eks-test-inventory", expected, guard.TEST_NAMESPACE.pattern),
+                                                  stderr=subprocess.DEVNULL, universal_newlines=True, timeout=45)
+
+        residue = {"pods": 4, "persistentvolumeclaims": 1, "persistentvolumes": 1,
+                   "configmaps": 6, "serviceaccounts": 2}
+        with patch.object(guard, "read", side_effect=clean * 2 + ["0", ""]) as read, \
+                patch.object(guard.subprocess, "check_output", side_effect=[json.dumps(residue), json.dumps(EMPTY)]), \
+                patch.object(guard.time, "sleep") as sleep, patch("builtins.print") as output:
+            guard.check("123456789012", "us-west-1", "test", "ml-worker")
+            sleep.assert_called_once_with(10)
+            for key, value in residue.items():
+                self.assertIn(f"{key}={value}", str(output.call_args_list[0]))
+            self.assertIn("nodes", read.call_args[0])
+            self.assertIn("boundary clean", str(output.call_args_list[-1]))
+
+    def test_inventory_errors_never_mean_clean_or_log_object_data(self):
+        for value in ["", "private", "null", "[]", '{"pods":0}', json.dumps(dict(EMPTY, private=0)),
+                      json.dumps(dict(EMPTY, pods=False)), json.dumps(dict(EMPTY, configmaps=-1)),
+                      json.dumps(dict(EMPTY, persistentvolumes="0")), FileNotFoundError("private"),
+                      subprocess.CalledProcessError(1, "private"), subprocess.TimeoutExpired("private", 45)]:
+            with self.subTest(value=value), patch.object(guard.subprocess, "check_output", side_effect=[value]), \
+                    self.assertRaisesRegex(RuntimeError, "EKS test inventory") as caught:
+                guard.orphaned_fixtures("expected")
+            self.assertNotIn("private", str(caught.exception))
 
     def test_empty_or_retained_definitions(self):
         self.assertEqual(self.inspect({"definition": ""}), [])
         self.assertEqual(self.inspect({"namespaces": "namespace/kube-system",
                                        "helm": "aws-load-balancer-controller"}), [])
+
+    def test_only_the_exact_metrics_fixture_binding_blocks_handoff(self):
+        key = "clusterroles,clusterrolebindings"
+        name = "metrics-reader-e2e-binding"
+        for kind in ("clusterrolebinding.rbac.authorization.k8s.io", "clusterrolebinding"):
+            match = kind + "/" + name
+            self.assertEqual(self.inspect({key: match}), [match])
+            self.assertEqual(self.inspect({key: match + "-other\nclusterrole/" + name}), [])
 
     def test_leftovers(self):
         for key, value in [

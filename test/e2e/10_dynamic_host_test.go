@@ -75,7 +75,7 @@ func TestDynamicHostLifecycleClusterScoped(t *testing.T) {
 		if err := verifyDynamicHostOperator(ctx, t, client); err != nil {
 			t.Fatal(err)
 		}
-		if err := createDynamicHostNamespaceAndCluster(ctx, client); err != nil {
+		if err := createDynamicHostNamespaceAndCluster(ctx, t, client); err != nil {
 			t.Fatalf("Setup failed: %v", err)
 		}
 		return ctx
@@ -239,7 +239,7 @@ func TestDynamicHostLifecycleClusterScoped(t *testing.T) {
 		return ctx
 	})
 
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicE2ENamespace}}
 		if err := client.Resources().Delete(ctx, nsObj); err != nil && !apierrors.IsNotFound(err) {
@@ -283,19 +283,17 @@ func verifyDynamicHostOperator(ctx context.Context, t *testing.T, client klient.
 	return nil
 }
 
-func createDynamicHostNamespaceAndCluster(ctx context.Context, client klient.Client) error {
-	if err := ensureFreshDynamicHostNamespace(ctx, client); err != nil {
-		return err
-	}
-
-	ns := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   dynamicE2ENamespace,
-			Labels: namespaceLabels(),
-		},
-	}
-	if err := client.Resources().Create(ctx, ns); err != nil {
-		return fmt.Errorf("create namespace: %w", err)
+func createDynamicHostNamespaceAndCluster(ctx context.Context, t *testing.T, client klient.Client) error {
+	if isEKS() {
+		createFixtureNamespace(ctx, t, client, dynamicE2ENamespace)
+	} else {
+		if err := ensureFreshDynamicHostNamespace(ctx, client); err != nil {
+			return err
+		}
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicE2ENamespace, Labels: namespaceLabels()}}
+		if err := client.Resources().Create(ctx, ns); err != nil {
+			return fmt.Errorf("create namespace: %w", err)
+		}
 	}
 
 	bootstrapReplicas := int32(1)

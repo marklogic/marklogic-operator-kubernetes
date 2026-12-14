@@ -6,6 +6,7 @@ def locked = false
 def failAt = ''
 def failures = 0
 def pythonChecked = false
+def inventoryBuilt = false
 def messages = []
 def steps = new Binding([
     params: [EKS_MARKLOGIC_IMAGE_TAG:'latest-12', VERIFY_ISTIO_AMBIENT:true],
@@ -14,8 +15,9 @@ def steps = new Binding([
     echo: { msg -> messages << msg.toString() },
     pwd: { opts -> '/tmp/agent' },
     lock: { opts, body ->
-        assert pythonChecked
+        assert pythonChecked && inventoryBuilt
         pythonChecked = false
+        inventoryBuilt = false
         assert opts.resource == 'jenkinsKubeNinjasEksCluster'
         if (failAt == 'queue') { throw new IllegalStateException('queue') }
         locked = true
@@ -25,7 +27,7 @@ def steps = new Binding([
         assert settings*.toString().contains('EKS_OPERATOR_TAG=ci-abc123-42')
         body()
     },
-    withCredentials: { bindings, body -> body() },
+    withCredentials: { bindings, body -> assert locked; body() },
     timeout: { opts, body -> assert opts.time > 0; body() },
     stage: { name, body -> assert locked; body() },
     catchError: { opts, body ->
@@ -39,6 +41,12 @@ def steps = new Binding([
             assert !locked
             if (failAt == 'python') { throw new IllegalStateException('python') }
             pythonChecked = true
+            return
+        }
+        if (cmd == 'make -B eks-test-inventory') {
+            assert pythonChecked && !locked && !inventoryBuilt
+            if (failAt == 'inventory') { throw new IllegalStateException('inventory') }
+            inventoryBuilt = true
             return
         }
         if (cmd.contains('go install')) { return }
@@ -62,7 +70,10 @@ def steps = new Binding([
                 (target == 'e2e-setup-eks' && failAt in ['double', 'cleanup-interrupted'])) {
             throw new IllegalStateException(target)
         }
-        if (failAt == 'dirty' && target == 'e2e-verify-eks-clean' && calls.count(target) == 2) {
+        if (failAt == 'failed-dirty' && target == 'e2e-test-eks') {
+            throw new IllegalStateException('cluster')
+        }
+        if (failAt in ['dirty', 'failed-dirty'] && target == 'e2e-verify-eks-clean' && calls.count(target) == 2) {
             throw new IllegalStateException('dirty')
         }
     }
@@ -127,15 +138,24 @@ assert calls == ['e2e-preflight-eks','e2e-setup-eks','e2e-verify-eks-clean','e2e
                  'e2e-verify-eks-clean','e2e-test-eks-upgrade-namespace','e2e-verify-eks-clean','e2e-cleanup-eks']
 run('e2e-test-eks-upgrade-cluster')
 assert failures == 1 && calls.contains('e2e-test-eks-upgrade-namespace')
-['python','queue','e2e-preflight-eks','dirty','e2e-setup-eks','e2e-verify-eks-clean','e2e-cleanup-eks'].each { failure ->
+['python','inventory','queue','e2e-preflight-eks','dirty','e2e-setup-eks','e2e-verify-eks-clean','e2e-cleanup-eks'].each { failure ->
     try { run(failure); assert false } catch (IllegalStateException ex) { assert ex.message == failure }
     assert !locked
-    if (failure in ['python', 'queue']) { assert calls.empty }
+    if (failure in ['python', 'inventory', 'queue']) { assert calls.empty }
     else if (failure == 'e2e-preflight-eks') { assert calls == [failure] }
     else { assert calls.last() == 'e2e-cleanup-eks' }
     if (failure == 'dirty') { assert !calls.contains('e2e-test-eks-upgrade-namespace') }
     if (failure == 'e2e-verify-eks-clean') { assert !calls.any { it.startsWith('e2e-test-') } }
 }
+// A failed cluster suite followed by incomplete teardown must not hand off to Istio.
+calls.clear()
+failAt = 'failed-dirty'
+try { job.runEKSPlan(['cluster','istio'], '4'); assert false } catch (IllegalStateException ex) {
+    assert ex.message == 'dirty'
+}
+assert !locked && failures == 2
+assert calls == ['e2e-preflight-eks','e2e-setup-eks-istio','e2e-verify-eks-clean',
+                 'e2e-test-eks','e2e-verify-eks-clean','e2e-cleanup-eks']
 calls.clear()
 failAt = ''
 job.runEKSPlan(job.eksTestPlan('fresh', 'both', true, true), '4')

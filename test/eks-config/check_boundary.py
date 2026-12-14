@@ -9,7 +9,7 @@ import sys
 import time
 
 CRDS = ("marklogicclusters.marklogic.progress.com", "marklogicgroups.marklogic.progress.com")
-# The cluster suite deletes stale namespaces. Refuse to inherit them from another run.
+# Use the same namespace policy for visible namespaces and orphaned fixtures.
 FIXED = set("""
 marklogic-operator-system ednode tls-self-signed marklogic-tlsnamed marklogic-tlsednode
 haproxy-pathbased haproxy-test istio-ambient-test istio-resilience-test istio-multinode-test
@@ -17,6 +17,9 @@ non-istio-test loki grafana
 """.split())
 PREFIXES = ("ml-ns-", "mlop-upg-", "ml-upg-", "ml-dynamic-", "ml-resize-", "ml-vac",
             "ml-object-storage", "ml-cluster-test", "log-test")
+TEST_NAMESPACE = re.compile("^(" + "|".join(
+    [re.escape(name) + "$" for name in sorted(FIXED)] + [re.escape(p) for p in PREFIXES]) + ")")
+RESOURCES = ("pods", "persistentvolumeclaims", "persistentvolumes", "configmaps", "serviceaccounts")
 OPERATORS = ("marklogic-operator", "mlop-upg-")
 MANAGER = "marklogic-operator-controller-manager"
 
@@ -42,13 +45,28 @@ def operator_deployments():
         yield description
 
 
+def orphaned_fixtures(expected):
+    # A forced namespace finalization can leave objects accessible by their old namespace.
+    # Only accept a complete report. Keep client diagnostics and arbitrary object names out of CI.
+    try:
+        output = subprocess.check_output(("eks-test-inventory", expected, TEST_NAMESPACE.pattern),
+                                         stderr=subprocess.DEVNULL, universal_newlines=True, timeout=45)
+        counts = json.loads(output)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise RuntimeError("Could not verify EKS test inventory") from None
+    if (not isinstance(counts, dict) or counts.keys() != set(RESOURCES) or
+            any(type(n) is not int or n < 0 for n in counts.values())):
+        raise RuntimeError("Invalid EKS test inventory")
+    return [f"{key}={counts[key]}" for key in RESOURCES if counts[key]]
+
+
 def pending(expected):
     if read("kubectl", "config", "current-context") != expected:
         raise RuntimeError("Refusing to run on an unexpected Kubernetes context")
     leftovers = []
     for name in read("kubectl", "get", "namespaces", "-o", "name").split():
         ns = name.split("/")[-1]
-        if ns in FIXED or ns.startswith(PREFIXES):
+        if TEST_NAMESPACE.match(ns):
             leftovers.append(name)
     # Helm 3 defaults to deployed/failed only. Helm 4 rejects --all.
     releases = read("helm", "list", "--all-namespaces", "--max", "0", "--deployed",
@@ -57,7 +75,9 @@ def pending(expected):
         if name.startswith(OPERATORS):
             leftovers.append("release/" + name)
     for name in read("kubectl", "get", "clusterroles,clusterrolebindings", "-o", "name").split():
-        if name.split("/")[-1].startswith(OPERATORS):
+        if name.split("/")[-1].startswith(OPERATORS) or name in (
+                "clusterrolebinding.rbac.authorization.k8s.io/metrics-reader-e2e-binding",
+                "clusterrolebinding/metrics-reader-e2e-binding"):
             leftovers.append(name)
     leftovers.extend(operator_deployments())
     # Helm deliberately keeps these definitions. Empty CRDs may be adopted by the next release.
@@ -66,7 +86,8 @@ def pending(expected):
                      "jsonpath={.metadata.name}{.metadata.deletionTimestamp}")
         if state and (state != crd or read("kubectl", "get", crd, "-A", "-o", "name")):
             leftovers.append(crd)
-    return leftovers
+    # Avoid cluster-wide inventory polling while ordinary teardown is visibly in progress.
+    return leftovers or orphaned_fixtures(expected)
 
 
 def worker_counts(region, cluster, nodegroup):

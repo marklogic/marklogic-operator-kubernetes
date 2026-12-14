@@ -77,19 +77,7 @@ func TestLogCollectionDisabled(t *testing.T) {
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 
-		if err := ensureFreshNamespace(ctx, c, testNamespace); err != nil {
-			t.Fatalf("Failed to reset namespace %s: %v", testNamespace, err)
-		}
-
-		namespace := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   testNamespace,
-				Labels: namespaceLabels(),
-			},
-		}
-		if err := client.Resources().Create(ctx, namespace); err != nil {
-			t.Fatalf("Failed to create namespace: %s", err)
-		}
+		createFreshFixtureNamespace(ctx, t, c, testNamespace)
 
 		var err error
 		before, err = utils.CaptureDisabledLogCollection(ctx, client.Resources().GetControllerRuntimeClient(), testNamespace, logConfigMapName)
@@ -141,7 +129,7 @@ func TestLogCollectionDisabled(t *testing.T) {
 	})
 
 	// Cleanup
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		if err := client.Resources(testNamespace).Delete(ctx, mlclusterDisabled); err != nil {
 			t.Fatalf("Failed to delete MarklogicCluster: %s", err)
@@ -206,19 +194,7 @@ func TestLogCollectionPartialLogs(t *testing.T) {
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 
-		if err := ensureFreshNamespace(ctx, c, testNamespace); err != nil {
-			t.Fatalf("Failed to reset namespace %s: %v", testNamespace, err)
-		}
-
-		namespace := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   testNamespace,
-				Labels: namespaceLabels(),
-			},
-		}
-		if err := client.Resources().Create(ctx, namespace); err != nil {
-			t.Fatalf("Failed to create namespace: %s", err)
-		}
+		createFreshFixtureNamespace(ctx, t, c, testNamespace)
 
 		if err := client.Resources(testNamespace).Create(ctx, mlclusterPartial); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
@@ -254,7 +230,7 @@ func TestLogCollectionPartialLogs(t *testing.T) {
 	})
 
 	// Cleanup
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		if err := client.Resources(testNamespace).Delete(ctx, mlclusterPartial); err != nil {
 			t.Fatalf("Failed to delete MarklogicCluster: %s", err)
@@ -322,19 +298,7 @@ func TestLogCollectionSecretBackedEnvironment(t *testing.T) {
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 
-		if err := ensureFreshNamespace(ctx, c, testNamespace); err != nil {
-			t.Fatalf("Failed to reset namespace %s: %v", testNamespace, err)
-		}
-
-		namespace := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   testNamespace,
-				Labels: namespaceLabels(),
-			},
-		}
-		if err := client.Resources().Create(ctx, namespace); err != nil {
-			t.Fatalf("Failed to create namespace: %s", err)
-		}
+		createFreshFixtureNamespace(ctx, t, c, testNamespace)
 
 		secret := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "otel-auth", Namespace: testNamespace},
@@ -373,7 +337,7 @@ func TestLogCollectionSecretBackedEnvironment(t *testing.T) {
 		return ctx
 	})
 
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		if err := client.Resources(testNamespace).Delete(ctx, mlclusterSecretEnv); err != nil {
 			t.Fatalf("Failed to delete MarklogicCluster: %s", err)
@@ -446,19 +410,7 @@ func TestLogCollectionCustomResources(t *testing.T) {
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 
-		if err := ensureFreshNamespace(ctx, c, testNamespace); err != nil {
-			t.Fatalf("Failed to reset namespace %s: %v", testNamespace, err)
-		}
-
-		namespace := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   testNamespace,
-				Labels: namespaceLabels(),
-			},
-		}
-		if err := client.Resources().Create(ctx, namespace); err != nil {
-			t.Fatalf("Failed to create namespace: %s", err)
-		}
+		createFreshFixtureNamespace(ctx, t, c, testNamespace)
 
 		if err := client.Resources(testNamespace).Create(ctx, mlclusterCustom); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
@@ -539,7 +491,7 @@ func TestLogCollectionCustomResources(t *testing.T) {
 	})
 
 	// Cleanup
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		if err := client.Resources(testNamespace).Delete(ctx, mlclusterCustom); err != nil {
 			t.Fatalf("Failed to delete MarklogicCluster: %s", err)
@@ -610,19 +562,7 @@ func TestLogCollectionCustomFilters(t *testing.T) {
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 
-		if err := ensureFreshNamespace(ctx, c, testNamespace); err != nil {
-			t.Fatalf("Failed to reset namespace %s: %v", testNamespace, err)
-		}
-
-		namespace := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   testNamespace,
-				Labels: namespaceLabels(),
-			},
-		}
-		if err := client.Resources().Create(ctx, namespace); err != nil {
-			t.Fatalf("Failed to create namespace: %s", err)
-		}
+		createFreshFixtureNamespace(ctx, t, c, testNamespace)
 
 		if err := client.Resources(testNamespace).Create(ctx, mlclusterFilters); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
@@ -658,7 +598,7 @@ func TestLogCollectionCustomFilters(t *testing.T) {
 	})
 
 	// Cleanup
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		if err := client.Resources(testNamespace).Delete(ctx, mlclusterFilters); err != nil {
 			t.Fatalf("Failed to delete MarklogicCluster: %s", err)
