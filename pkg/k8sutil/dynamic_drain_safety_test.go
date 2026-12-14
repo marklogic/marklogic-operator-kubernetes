@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
@@ -349,7 +350,7 @@ func TestDynamicDrainDeadlineExpiresDuringActionObservation(t *testing.T) {
 		if pvc {
 			name, phase = "replica reduction", marklogicv1.DynamicDrainPhaseDeletingPod
 		}
-		t.Run(name, func(t *testing.T) {
+		run := func(t *testing.T) {
 			h := newDrainHarness(t, 2, 1, pvc)
 			h.runUntil(phase, 8)
 			if !pvc {
@@ -366,9 +367,12 @@ func TestDynamicDrainDeadlineExpiresDuringActionObservation(t *testing.T) {
 				if !time.Now().Before(deadline.Time) {
 					t.Fatal("observation must start before the deadline")
 				}
-				timer := time.NewTimer(time.Until(deadline.Time))
-				defer timer.Stop()
-				<-timer.C
+				// Advance the test clock only inside the observation. A slow
+				// setup must not consume the deadline before this callback.
+				time.Sleep(time.Until(deadline.Time))
+				if !time.Now().Equal(deadline.Time) {
+					t.Fatal("observation must finish exactly at the deadline")
+				}
 			}
 			h.pass()
 			if !observed {
@@ -393,7 +397,8 @@ func TestDynamicDrainDeadlineExpiresDuringActionObservation(t *testing.T) {
 			if h.drain().Phase != marklogicv1.DynamicDrainPhaseBlocked || len(h.ml.removed) != 0 || h.replicas() != 2 {
 				t.Fatal("timeout must stay blocked without an explicit retry")
 			}
-		})
+		}
+		t.Run(name, func(t *testing.T) { synctest.Test(t, run) })
 	}
 }
 
