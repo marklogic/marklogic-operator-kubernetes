@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/mlmanage"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -200,6 +202,224 @@ func TestDynamicReplacementRequiresVerifiedHostName(t *testing.T) {
 	}
 }
 
+func TestDynamicCleanupTerminatingRetry(t *testing.T) {
+	for _, mode := range []string{"resolved", "no token", "wrong operation", "used token", "still ambiguous", "no ID", "different hostname",
+		"host check absent", "bound host changed", "changed after binding", "Pod UID", "StatefulSet UID", "owner", "storage"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newDrainHarness(t, 2, 1, false)
+			if mode != "bound host changed" {
+				h.ml.members = append(h.ml.members, mlmanage.GroupHost{Name: "dynamic-1", HostID: "conflict", Online: true})
+			}
+			reconcileMemberCleanupForTest(t, h)
+			original := h.drain()
+			if original.Target.PodUID == "" || (original.Target.HostID != "") != (mode == "bound host changed") {
+				t.Fatalf("wrong target selection: %+v", original.Target)
+			}
+			pod := &corev1.Pod{}
+			key := client.ObjectKey{Namespace: drainTestNamespace, Name: original.Target.PodName}
+			if err := h.client.Get(t.Context(), key, pod); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "owner" {
+				pod.OwnerReferences = nil
+				if err := h.client.Update(t.Context(), pod); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := h.client.Delete(t.Context(), pod); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "still ambiguous" {
+				h.ml.members = h.ml.members[:2]
+			}
+			switch mode {
+			case "bound host changed":
+				h.ml.members[1].HostID = "2001"
+			case "different hostname":
+				h.ml.members[1].Name = "dynamic-1.dynamic.other.svc.cluster.local"
+			case "host check absent":
+				// A short name in the list alone is insufficient. HostPresent
+				// must independently confirm the full target identity.
+				h.ml.members[1].Name = "dynamic-1"
+			case "no ID":
+				h.ml.members[1].HostID = ""
+			}
+			reconcileMemberCleanupForTest(t, h)
+			d := h.drain()
+			if d.Phase != marklogicv1.DynamicDrainPhaseBlocked || d.Reason != drainReasonIdentityChanged || len(h.ml.removed) != 0 {
+				t.Fatalf("expected an identity block while terminating: %+v", d)
+			}
+			h.updateDrain(func(d *marklogicv1.DynamicDrainStatus) {
+				switch mode {
+				case "Pod UID":
+					d.Target.PodUID = "other"
+				case "StatefulSet UID":
+					d.Target.StatefulSetUID = "other"
+				case "storage":
+					d.Target.PVCBacked = true
+				case "used token":
+					d.LastHandledRetryToken = d.OperationID + "/verify"
+				}
+			})
+			before := h.drain().Target
+			token := d.OperationID + "/verify"
+			if mode == "wrong operation" {
+				token = "other/verify"
+			}
+			if mode != "no token" {
+				g := h.group()
+				g.Annotations = map[string]string{DynamicDrainRetryAnnotation: token}
+				if err := h.client.Update(t.Context(), g); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "resolved" {
+				h.failNext = func(client.Object) error { return errors.New("binding write failed") }
+				step, _ := h.pass()
+				if _, err := step.Output(); err == nil || h.drain().Target != before || h.drain().LastHandledRetryToken != "" ||
+					h.replicas() != 2 || len(h.ml.removed) != 0 {
+					t.Fatal("failed binding write authorized cleanup or consumed the token")
+				}
+				h.failNext = nil
+			}
+			for i := 0; i < 10; i++ {
+				reconcileMemberCleanupForTest(t, h)
+				d = h.drain()
+				if i == 0 && (len(h.ml.removed) != 0 || h.replicas() != 2) {
+					t.Fatal("retirement occurred before persisting a verified binding")
+				}
+				if i == 0 && mode == "changed after binding" {
+					before.HostID = "1001"
+					h.ml.members[1].HostID = "2001"
+				}
+				if d.Phase == marklogicv1.DynamicDrainPhaseCompleted {
+					break
+				}
+			}
+			err := h.client.Get(t.Context(), key, pod)
+			if mode != "resolved" {
+				if err != nil || !controllerutil.ContainsFinalizer(pod, dynamicHostCleanupFinalizer) || h.replicas() != 2 ||
+					len(h.ml.removed) != 0 || d.Target != before || d.Phase != marklogicv1.DynamicDrainPhaseBlocked {
+					t.Fatalf("unverified rebind: phase=%s target=%+v removed=%v podError=%v", d.Phase, d.Target, h.ml.removed, err)
+				}
+				return
+			}
+			before.HostID = "1001"
+			if d.Phase != marklogicv1.DynamicDrainPhaseCompleted || !d.UnplannedTermination || d.Attempt != 2 ||
+				d.LastHandledRetryToken != token || d.Target != before || !apierrors.IsNotFound(err) || h.replicas() != 1 ||
+				len(h.ml.removed) != 1 || h.ml.removed[0] != "1001" {
+				t.Fatalf("retry did not finish verified cleanup: phase=%s attempt=%d id=%q removed=%v podError=%v", d.Phase, d.Attempt, d.Target.HostID, h.ml.removed, err)
+			}
+		})
+	}
+}
+
+func TestDynamicCleanupDuplicateRecheck(t *testing.T) {
+	for _, pvc := range []bool{false, true} {
+		for _, name := range []string{"dynamic-0", drainPodFQDN("dynamic-0"), "dynamic-0.dynamic.other.svc.cluster.local"} {
+			t.Run(fmt.Sprintf("pvc=%t/%s", pvc, name), func(t *testing.T) {
+				h := newDrainHarness(t, 1, 1, pvc)
+				routed := dynamicMembershipRouteForTest(t, h)
+				reconcileMemberCleanupForTest(t, h)
+				if !routed() {
+					t.Fatal("expected an initial backend")
+				}
+				h.ml.members = append(h.ml.members, mlmanage.GroupHost{Name: name, HostID: "other", Online: true})
+				for range 2 {
+					wait := reconcileMemberCleanupForTest(t, h)
+					s := h.group().Status.Dynamic
+					if wait <= 0 || s.Phase == dynamicPhaseIdle || s.ReadyReplicas != 0 || routed() || len(h.ml.removed) != 0 {
+						t.Fatalf("conflicting member listing: wait=%s phase=%s ready=%d routed=%t removed=%v", wait, s.Phase, s.ReadyReplicas, routed(), h.ml.removed)
+					}
+				}
+				// Only the management listing changes. No Kubernetes event triggers this pass.
+				h.ml.members = h.ml.members[:1]
+				reconcileMemberCleanupForTest(t, h)
+				s := h.group().Status.Dynamic
+				if s.ReadyReplicas != 1 || s.Phase != dynamicPhaseIdle || !routed() || len(h.ml.removed) != 0 {
+					t.Fatalf("unique member did not return to service: %+v", s)
+				}
+			})
+		}
+	}
+}
+
+func TestDynamicCleanupOutOfRangeHistoryPreservesRecheck(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			h := newDrainHarness(t, 1, 1, false)
+			routed := dynamicMembershipRouteForTest(t, h)
+			records := []marklogicv1.DynamicHostStatus{{
+				PodName: "dynamic-1", Hostname: drainPodFQDN("dynamic-1"), HostID: "1001",
+				State: dynamicHostStateFailed, IdentityHistory: &marklogicv1.DynamicHostIdentityHistory{Exhausted: true},
+			}}
+			if restart {
+				row := legacyJoinedHostForTest(t)
+				row.PodUID, row.MemberPodUID = "dynamic-0-uid", "dynamic-0-uid"
+				records = append(records, row)
+			}
+			setDynamicHostRecords(t, h, records...)
+			h.ml.members = []mlmanage.GroupHost{{Name: records[0].Hostname, HostID: "1001", Online: true}}
+			calls := 0
+			h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) { return "token", nil }
+			h.ml.joinFn = func(name, _ string) error {
+				if name != drainPodFQDN("dynamic-0") {
+					t.Fatalf("unexpected init for %s", name)
+				}
+				calls++
+				return errors.New("dynamic host init POST /admin/v1/init: EOF")
+			}
+			for range 3 {
+				wait := reconcileMemberCleanupForTest(t, h)
+				s := h.group().Status.Dynamic
+				row, _ := findDynamicHostStatusByPod(s.Hosts, "dynamic-0")
+				if wait <= 0 || row.PendingInit == nil || calls != 1 || len(h.ml.removed) != 0 || s.ReadyReplicas != 0 || routed() {
+					t.Fatalf("lost desired ordinal timer: wait=%s init=%d pending=%t removed=%v reason=%s", wait, calls, row.PendingInit != nil, h.ml.removed, s.Reason)
+				}
+			}
+			h.ml.members = []mlmanage.GroupHost{{Name: drainPodFQDN("dynamic-0"), HostID: "1000", Online: true}}
+			reconcileMemberCleanupForTest(t, h)
+			if h.group().Status.Dynamic.ReadyReplicas != 1 || !routed() || calls != 1 || len(h.ml.removed) != 0 {
+				t.Fatal("desired ordinal did not recover after its membership was confirmed")
+			}
+		})
+	}
+}
+
+func TestDynamicCleanupConflictingCompletion(t *testing.T) {
+	for _, name := range []string{"dynamic-1", drainPodFQDN("dynamic-1"), "dynamic-1.dynamic.other.svc.cluster.local"} {
+		t.Run(name, func(t *testing.T) {
+			h := newDrainHarness(t, 2, 1, false)
+			target := h.ml.members[1]
+			h.runUntil(marklogicv1.DynamicDrainPhaseDeletingPod, 9)
+			h.pass()
+			if h.replicas() != 1 || len(h.ml.removed) != 1 {
+				t.Fatal("replica reduction was not applied")
+			}
+			h.deletePod("dynamic-1")
+			h.ml.members = append(h.ml.members, target, mlmanage.GroupHost{Name: name, HostID: "other", Online: true})
+			for _, count := range []int{3, 3, 2} {
+				h.ml.members = h.ml.members[:count]
+				wait := reconcileMemberCleanupForTest(t, h)
+				d := h.drain()
+				if wait <= 0 || d.CompletedAt != nil || d.Phase == marklogicv1.DynamicDrainPhaseCompleted || len(h.ml.removed) != 1 {
+					t.Fatalf("absence not verified: members=%d wait=%s phase=%s removed=%v", count, wait, d.Phase, h.ml.removed)
+				}
+			}
+			// A renamed row still carries the exact ID we retired.
+			h.ml.members[1].Name = drainPodFQDN("dynamic-2")
+			if wait := reconcileMemberCleanupForTest(t, h); wait <= 0 || h.drain().CompletedAt != nil || len(h.ml.removed) != 1 {
+				t.Fatal("completed while the retired ID was still listed")
+			}
+			h.ml.members = h.ml.members[:1]
+			reconcileMemberCleanupForTest(t, h)
+			if d := h.drain(); d.Phase != marklogicv1.DynamicDrainPhaseCompleted || d.CompletedAt == nil || len(h.ml.removed) != 1 {
+				t.Fatalf("did not complete after verified absence: %+v", d)
+			}
+		})
+	}
+}
+
 func startGroupDeletionForCleanup(t *testing.T, h *drainHarness) {
 	t.Helper()
 	g := h.group()
@@ -212,7 +432,7 @@ func startGroupDeletionForCleanup(t *testing.T, h *drainHarness) {
 	}
 }
 
-func reconcileMemberCleanupForTest(t *testing.T, h *drainHarness) {
+func reconcileMemberCleanupForTest(t *testing.T, h *drainHarness) time.Duration {
 	t.Helper()
 	g := h.group()
 	oc := &OperatorContext{Ctx: t.Context(), Client: h.client, MarklogicGroup: g, Recorder: h.recorder, ReqLogger: log.Log}
@@ -220,10 +440,13 @@ func reconcileMemberCleanupForTest(t *testing.T, h *drainHarness) {
 	oc.HostRetirementClientFactory = func(mlmanage.ClientOptions) mlmanage.HostRetirementClient { return h.ml }
 	step := oc.reconcileDynamicLifecycle(cleanupMembershipClient{h.ml}, "ml", "dynamic", "PT15M", desiredDynamicReplicas(g))
 	if step.Completed() {
-		if _, err := step.Output(); err != nil {
+		next, err := step.Output()
+		if err != nil {
 			t.Fatal(err)
 		}
+		return next.RequeueAfter
 	}
+	return 0
 }
 
 func assertMemberCleanupComplete(t *testing.T, h *drainHarness, deleting bool, want string) {

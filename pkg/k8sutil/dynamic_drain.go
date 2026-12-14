@@ -194,6 +194,19 @@ func (p *drainPass) targetMember() (mlmanage.GroupHost, bool) {
 	return findGroupHostForPod(p.next.Target.PodName, p.next.Target.Hostname, p.members)
 }
 
+// An ambiguous listing cannot select a member for removal, but every
+// reference to the retired name or ID prevents confirming its absence.
+func (p *drainPass) targetStillListed() bool {
+	target := p.next.Target
+	for _, member := range p.members {
+		if strings.EqualFold(hostnameToPodName(member.Name), target.PodName) ||
+			(target.HostID != "" && strings.TrimSpace(member.HostID) == target.HostID) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *drainPass) mustRemoveMembership() bool {
 	return !isDynamicPVCBacked(p.oc.MarklogicGroup)
 }
@@ -395,11 +408,12 @@ func (p *drainPass) checkUnplannedTermination() (result.ReconcileResult, bool) {
 	if pod == nil || pod.DeletionTimestamp == nil {
 		return result.Continue(), false
 	}
-	if p.next.Target.PodUID == "" || string(pod.UID) != p.next.Target.PodUID {
-		return result.Continue(), false
-	}
-	if p.sts == nil || p.next.Target.StatefulSetUID != string(p.sts.UID) {
-		return result.Continue(), false
+	if p.next.Target.PodUID == "" || string(pod.UID) != p.next.Target.PodUID ||
+		p.sts == nil || p.next.Target.StatefulSetUID != string(p.sts.UID) {
+		// Never fall through to normal retry discovery for a replacement
+		// that is already terminating. It cannot undergo a fresh drain.
+		return p.block(drainFailure{component: drainComponentKubernetes, reason: drainReasonIdentityChanged,
+			message: "terminating pod or StatefulSet differs from the bound target"}, marklogicv1.DynamicDrainPhaseRetiringHost), true
 	}
 	if p.next.UnplannedTermination && p.next.Phase == marklogicv1.DynamicDrainPhaseBlocked &&
 		p.next.NextRetryAt != nil && p.now.Before(p.next.NextRetryAt.Time) {
@@ -409,7 +423,27 @@ func (p *drainPass) checkUnplannedTermination() (result.ReconcileResult, bool) {
 	if p.next.Checkpoint != nil && p.next.Checkpoint.AuthorizedAt != nil {
 		resume = marklogicv1.DynamicDrainPhaseDeletingPod
 	}
+	// A conflicting listing at selection can leave only the host ID
+	// unbound. A fresh retry may fill that one slot before any irreversible
+	// step. Verify the exact member and all live owners before persisting it.
+	binding := p.next.Target.HostID == "" && p.mustRemoveMembership() &&
+		!p.retirementCommitted() && resume == marklogicv1.DynamicDrainPhaseRetiringHost && p.retryToken() != ""
+	if binding {
+		if member, found := p.targetMember(); found {
+			p.next.Target.HostID = member.HostID
+		}
+	}
 	removed, failure := p.freshActionWithMode(true)
+	if binding && p.next.Target.HostID != "" {
+		if failure == nil && !removed {
+			return p.consumeRetryToken()
+		}
+		p.next.Target.HostID = ""
+		if failure == nil {
+			failure = &drainFailure{component: drainComponentMarkLogic, reason: drainReasonIdentityChanged,
+				message: "listed host could not be confirmed for the terminating target"}
+		}
+	}
 	if failure != nil {
 		return p.block(*failure, resume), true
 	}
@@ -838,11 +872,9 @@ func (p *drainPass) deletingPod(recovering bool) result.ReconcileResult {
 		p.next.Message = fmt.Sprintf("waiting for %s to be deleted", p.next.Target.PodName)
 		return p.persist(p.poll)
 	}
-	if checkpoint.MembershipAction == membershipActionRemove {
-		if _, found := p.targetMember(); found {
-			p.next.Message = "waiting for the removed host to disappear from the membership listing"
-			return p.persist(p.poll)
-		}
+	if checkpoint.MembershipAction == membershipActionRemove && p.targetStillListed() {
+		p.next.Message = "waiting for the removed host to disappear from the membership listing"
+		return p.persist(p.poll)
 	}
 	// After deletion only stale routes matter; earlier workers can no longer reach the pod.
 	if !p.next.UnplannedTermination {
@@ -1021,14 +1053,22 @@ func (p *drainPass) backoff() time.Duration {
 	return max(min(delay, drainMaxBackoff), time.Second)
 }
 
-// consumeRetryToken starts a new attempt for a blocked operation when a fresh token names it.
-func (p *drainPass) consumeRetryToken() (result.ReconcileResult, bool) {
+func (p *drainPass) retryToken() string {
 	if p.next.Phase != marklogicv1.DynamicDrainPhaseBlocked {
-		return result.Continue(), false
+		return ""
 	}
 	value := strings.TrimSpace(p.oc.MarklogicGroup.Annotations[DynamicDrainRetryAnnotation])
 	operationID, token, found := strings.Cut(value, "/")
 	if !found || operationID != p.next.OperationID || strings.TrimSpace(token) == "" || value == p.next.LastHandledRetryToken {
+		return ""
+	}
+	return value
+}
+
+// consumeRetryToken starts a new attempt for a blocked operation when a fresh token names it.
+func (p *drainPass) consumeRetryToken() (result.ReconcileResult, bool) {
+	value := p.retryToken()
+	if value == "" {
 		return result.Continue(), false
 	}
 	now := metav1.NewTime(p.now)
@@ -1037,10 +1077,8 @@ func (p *drainPass) consumeRetryToken() (result.ReconcileResult, bool) {
 	p.next.LastHandledRetryToken = value
 	p.next.StartedAt, p.next.Deadline, p.next.TimeoutSeconds = &now, &deadline, int32(p.timeout/time.Second)
 	p.next.RetryCount, p.next.NextRetryAt, p.next.LastError = 0, nil, nil
-	if p.next.Reason == drainReasonIdentityChanged {
-		if !p.retirementCommitted() {
-			p.rediscoverTarget()
-		}
+	if p.next.Reason == drainReasonIdentityChanged && !p.retirementCommitted() && !p.targetTerminating() {
+		p.rediscoverTarget()
 	}
 	resume := marklogicv1.DynamicDrainPhaseDrainingHAProxy
 	switch {

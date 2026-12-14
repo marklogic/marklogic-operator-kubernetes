@@ -416,7 +416,7 @@ func (oc *OperatorContext) reconcileDynamicLifecycle(groupClient mlmanage.Client
 	if step, handled := oc.reconcileDynamicDrain(groupClient, clusterName, groupName, desiredReplicas, pods, members, hostStatuses, localReadyReplicas, readyReplicas); handled {
 		return step
 	}
-	if desiredReplicas < int32(len(members)) || hasPodsAboveDesiredOrdinal(pods, desiredReplicas) {
+	if hasPodsAboveDesiredOrdinal(pods, desiredReplicas) || hasExcessDynamicMembers(members, desiredReplicas) {
 		return oc.reconcileDynamicScaleDown(groupClient, clusterName, groupName, desiredReplicas, false, pods, members, hostStatuses, localReadyReplicas, readyReplicas)
 	}
 
@@ -438,7 +438,9 @@ func (oc *OperatorContext) reconcileDynamicLifecycle(groupClient mlmanage.Client
 		var blocked int32
 		var blockedPod string
 		for _, host := range hostStatuses {
-			if identityHistoryFull(host) {
+			// Retained records outside the requested set cannot account
+			// for a pending replica's recheck.
+			if identityHistoryFull(host) && podOrdinal(host.PodName) < int(desiredReplicas) {
 				blocked++
 				blockedPod = host.PodName
 			}
@@ -2712,6 +2714,21 @@ func hasPodsAboveDesiredOrdinal(pods []corev1.Pod, desiredReplicas int32) bool {
 		}
 	}
 	return false
+}
+
+func hasExcessDynamicMembers(members []mlmanage.GroupHost, desired int32) bool {
+	if len(members) <= int(desired) {
+		return false
+	}
+	// Conflicting rows for a desired Pod withhold its route. They must
+	// still reach the normal membership recheck, not idle scale-down.
+	names := make(map[string]struct{}, len(members))
+	for _, member := range members {
+		if name := strings.ToLower(hostnameToPodName(member.Name)); name != "" {
+			names[name] = struct{}{}
+		}
+	}
+	return len(names) > int(desired)
 }
 
 func findDynamicPodByName(pods []corev1.Pod, podName string) *corev1.Pod {
