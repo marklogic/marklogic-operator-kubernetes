@@ -97,6 +97,11 @@ preserved. Review the following before upgrading, because some existing pods are
   A file check cannot confirm which certificate a running server presents. The existing
   self-signed mode without a configured CA still encrypts traffic without verifying the
   server identity. Keep the CA configured for authenticated TLS.
+* **Check the saved operator scope.** Chart 1.4.0 rejects a nonempty
+  `scope.watchNamespaces` with `scope.type=cluster`. Before reusing 1.3.x values,
+  set `watchNamespaces: ""` under `scope` and review `metrics.secure` (default `true` for
+  cluster scope). If only selected namespaces should be watched, use `scope.type=namespace` and
+  `metrics.secure=false`. Restrict access to the HTTP metrics port.
 * **Check both image tags.** Reusing old Helm values can keep the manager and HAProxy
   installer on 1.3.x. Verify `controllerManager.manager.image.tag` and any
   `controllerManager.manager.haproxyReloaderImage` override in the rendered Deployment.
@@ -113,6 +118,23 @@ preserved. Review the following before upgrading, because some existing pods are
   must have `clusterIP: None` for Pod DNS. If an older operator assigned it an IP,
   schedule a controlled replacement of that Service. The operator reports the conflict
   and leaves the existing Service intact. Keep the separate `<group>-cluster` client Service.
+  For example, for a group called `data-cluster`, the following command should return
+  `None`. The client Service is `data-cluster-cluster`.
+
+  ```sh
+  kubectl -n prod get service data-cluster -o jsonpath='{.spec.clusterIP}{"\n"}'
+  ```
+
+* **Check existing PVC requests before resizing.** For each claim template,
+  compare the desired size with the largest storage request among that template's
+  PVCs, including expansions still in progress. If a single PVC was expanded
+  outside the operator, a smaller group target is rejected as a shrink. Review
+  quota, capacity and cost before increasing the target for the remaining claims.
+
+  ```sh
+  kubectl -n prod get pvc -o custom-columns='CLAIM:.metadata.name,REQUEST:.spec.resources.requests.storage,CAPACITY:.status.capacity.storage'
+  ```
+
 * **HAProxy pods roll once.** Every HAProxy Deployment gains the hot-reload init container and
   sidecar (see [HAProxy configuration hot reload](#haproxy-configuration-hot-reload)). The init
   container image defaults to the operator image, so HAProxy pods also roll on every later operator
