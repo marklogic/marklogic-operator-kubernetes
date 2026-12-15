@@ -476,6 +476,21 @@ type DynamicHostStatus struct {
 	// IdentityHistory preserves additional host IDs across unresolved EmptyDir replacements.
 	// It is cleared when membership is confirmed.
 	IdentityHistory *DynamicHostIdentityHistory `json:"identityHistory,omitempty"`
+	// PVCCleanup binds one membership loss to the cleanup of this Pod's retained data.
+	// A confirmed membership ends that recovery, even if the Job still exists.
+	PVCCleanup *DynamicHostPVCCleanup `json:"pvcCleanup,omitempty"`
+}
+
+// DynamicHostPVCCleanup records the target before submission. Only the UID
+// returned by that create authorizes a completed Job to advance recovery.
+type DynamicHostPVCCleanup struct {
+	StatefulSetUID string `json:"statefulSetUID"`
+	ClaimUID       string `json:"claimUID"`
+	VolumeName     string `json:"volumeName"`
+	VolumeUID      string `json:"volumeUID"`
+	JobUID         string `json:"jobUID,omitempty"`
+	// Interrupted prevents a late completion from authorizing another recovery.
+	Interrupted bool `json:"interrupted,omitempty"`
 }
 
 // DynamicHostIdentityHistory records exclusions, never permission to route traffic.

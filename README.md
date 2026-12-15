@@ -84,6 +84,10 @@ preserved. Review the following before upgrading, because some existing pods are
   while replacing a Pod. An older Group CRD can discard this information.
   The controller requires a valid status checkpoint before sending init.
   See [dynamic host identity recovery](docs/dynamic-enode-hpa-technical.md#dynamic-host-identity-recovery).
+  PVC-backed dynamic groups also require the new `status.dynamic.hosts[].pvcCleanup`
+  field to recover lost membership. Check for outstanding cleanup Jobs before
+  upgrading. The default roles do not grant Job access. See
+  [PVC restart recovery limits](docs/spec/Dynamic%20Host.md#pvc-backed-restart-recovery-handling).
 * **Verify management TLS before upgrading.** When TLS on default app servers uses
   `tls.caSecretName`, 1.4.0 verifies the server chain against the Secret's `cacert.pem`
   and the Pod DNS name against a DNS subject alternative name (SAN). A CN alone fails.

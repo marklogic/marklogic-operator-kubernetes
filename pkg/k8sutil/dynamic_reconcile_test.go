@@ -22,7 +22,6 @@ import (
 	"github.com/go-logr/logr"
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/mlmanage"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1949,23 +1948,24 @@ func TestRestartRecoveryDoesNotSendInitForPodReplacedDuringTokenRequest(t *testi
 func TestPVCInitRechecksPodAfterTokenRequest(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
-			h := newDrainHarness(t, 1, 1, true)
-			h.ml.members = nil
 			const name = "dynamic-0"
+			var h *drainHarness
+			var recovery *pvcRecoveryTest
 			if restart {
-				setDynamicHostRecords(t, h, marklogicv1.DynamicHostStatus{
-					PodName: name, PodUID: "dynamic-0-uid", MemberPodUID: "dynamic-0-uid", HostID: "3000", State: dynamicHostStateJoined,
-				})
-				if err := batchv1.AddToScheme(h.client.Scheme()); err != nil {
-					t.Fatal(err)
+				recovery = newPVCRestartTest(t)
+				h = recovery.drainHarness
+				recovery.step(1, 0, 0)
+				recovery.complete()
+			} else {
+				h = newDrainHarness(t, 1, 1, true)
+				h.ml.members = nil
+			}
+			reconcile := func() error {
+				if !restart {
+					return runRecoveryLifecycleForTest(h)
 				}
-				job := &batchv1.Job{
-					ObjectMeta: metav1.ObjectMeta{Namespace: drainTestNamespace, Name: dynamicPVCRestartCleanupJobName("dynamic", name)},
-					Status:     batchv1.JobStatus{Succeeded: 1},
-				}
-				if err := h.client.Create(t.Context(), job); err != nil {
-					t.Fatal(err)
-				}
+				_, err := recovery.reconcile()
+				return err
 			}
 			tokens, joins := 0, 0
 			h.ml.requestTokenFn = func(_, _, fqdn, _ string) (string, error) {
@@ -1993,7 +1993,7 @@ func TestPVCInitRechecksPodAfterTokenRequest(t *testing.T) {
 				return nil
 			}
 			var preparation *dynamicInitPreparationError
-			if err := runRecoveryLifecycleForTest(h); !errors.As(err, &preparation) || joins != 0 || tokens != 1 {
+			if err := reconcile(); !errors.As(err, &preparation) || joins != 0 || tokens != 1 {
 				t.Fatalf("obsolete observation must not send init: tokens=%d joins=%d err=%v", tokens, joins, err)
 			}
 			pod := makeDynamicPodReadyForTest(t, h)
@@ -2001,12 +2001,22 @@ func TestPVCInitRechecksPodAfterTokenRequest(t *testing.T) {
 			if err := h.client.Status().Update(t.Context(), pod); err != nil {
 				t.Fatal(err)
 			}
-			if err := runRecoveryLifecycleForTest(h); err != nil {
+			if restart {
+				recovery.attach()
+				recovery.step(1, 0, 0)
+				if tokens != 1 || joins != 0 {
+					t.Fatal("replacement reused the previous cleanup")
+				}
+				recovery.must(h.client.Delete(t.Context(), recovery.job())) // simulate TTL
+				recovery.step(2, 0, 0)
+				recovery.complete()
+			}
+			if err := reconcile(); err != nil {
 				t.Fatal(err)
 			}
 			// Reattaching an existing PVC member does not require another init.
 			recreateDynamicPodForTest(t, h, "reattached", true, true)
-			if err := runRecoveryLifecycleForTest(h); err != nil {
+			if err := reconcile(); err != nil {
 				t.Fatal(err)
 			}
 			status := h.group().Status.Dynamic

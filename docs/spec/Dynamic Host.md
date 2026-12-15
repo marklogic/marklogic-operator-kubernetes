@@ -436,6 +436,7 @@ For static groups, the existing `status.conditions`, `status.stage`, and `status
 | `hostId` | string | MarkLogic host ID used for removal |
 | `state` | enum | Wire values are lowercase. Core values include `pending`, `joining`, `joined`, `retained`, `removing`, `removed` and `failed`. After stale membership disappears, `replacement-pending` identifies a first join that still excludes the old host ID. Restart recovery uses `rejoin-pending`, `rejoining`, `rejoining-replacement`, `init-uncertain` and `rejoined`. |
 | `pendingInit` | object | Holds the Pod UID and earliest membership recheck time for an EmptyDir join. It prevents another init while the controller waits for the result. |
+| `pvcCleanup` | object | Records the StatefulSet UID, claim UID, volume name and UID for one PVC restart recovery. The controller records the Job UID after submission. An interrupted cleanup cannot authorize a later join. |
 | `identityHistory` | object | Tracks up to 16 additional observed host IDs and possible Pod UIDs during unresolved EmptyDir replacements. It excludes known predecessors. If no previous ID was ever observed, it cannot distinguish which of two Pods joined after both lost their init responses. See [dynamic host identity recovery](../dynamic-enode-hpa-technical.md#dynamic-host-identity-recovery). |
 | `message` | string | Human-readable detail |
 | `attempts` | integer | Retry-attempt counter tracked per host |
@@ -602,6 +603,23 @@ Required handling in this design:
 2.  Before issuing a new token join for that PVC-backed host, the operator must clear the retained dynamic-host data in the mounted volume so stale local MarkLogic state does not interfere with rejoin.
 3.  The operator should preserve the log folder in that volume if possible, but correctness of restart recovery takes precedence over log retention.
 4.  This cleanup requirement is specific to restart-driven rejoin after membership loss. It does not change the ordinary replica scale-down rule that PVC-backed hosts may remain registered while their Pods are scaled down.
+
+The operator verifies the current Pod, its owner and data mount, both sides of
+the PVC binding and the missing membership before submitting a cleanup Job.
+Only the completed Job recorded for this recovery can authorize a token.
+A previous Job can occupy the name until Kubernetes collects it. The operator
+waits without deleting or adopting it. If the target or submission receipt
+cannot be verified, inspect the Group status and the original Job before
+attempting recovery. Do not remove a checkpoint to force another cleanup.
+
+**Operational limits.** The default roles do not grant access to Jobs.
+If Kubernetes denies a Job request, recovery reports the error and rechecks
+access later. Check the Group CRD and the operator's permissions before
+planning recovery. A queued Job can start after conditions change, and the
+server Pod may still be using the volume. A terminal Job's retention period
+does not limit its queue time. Do not enable cleanup through additional
+permissions without first ensuring the workload is quiescent and the volume
+is isolated from other writers.
 
 #### `EmptyDir` Capacity and Limit Handling
 

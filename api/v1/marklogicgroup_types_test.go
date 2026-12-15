@@ -140,8 +140,17 @@ func TestDynamicIdentityHistorySchemas(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"podName":"dynamic-0","hostId":"original","state":"joined","lastUpdated":"2023-11-14T22:13:20Z"}`), &legacy); err != nil {
 		t.Fatal(err)
 	}
-	if legacy.IdentityHistory != nil {
-		t.Fatal("1.3.1 status acquired synthetic identity history")
+	if legacy.IdentityHistory != nil || legacy.PVCCleanup != nil {
+		t.Fatal("1.3.1 status acquired a synthetic recovery checkpoint")
+	}
+	intent := legacy.DeepCopy()
+	intent.PVCCleanup = &DynamicHostPVCCleanup{StatefulSetUID: "sts", ClaimUID: "claim", VolumeName: "volume", VolumeUID: "pv"}
+	submitted := intent.DeepCopy()
+	submitted.PVCCleanup.JobUID = "job"
+	interrupted := submitted.DeepCopy()
+	interrupted.PVCCleanup.Interrupted = true
+	if intent.PVCCleanup.JobUID != "" || submitted.PVCCleanup.Interrupted {
+		t.Fatal("deep copy shared a PVC cleanup checkpoint")
 	}
 	tracked := legacy
 	tracked.IdentityHistory = &DynamicHostIdentityHistory{Observed: map[string]string{"id.before-dispatch": ""}}
@@ -182,7 +191,7 @@ func TestDynamicIdentityHistorySchemas(t *testing.T) {
 		}
 		full := tracked.DeepCopy()
 		full.IdentityHistory.Exhausted = true
-		for _, row := range []*DynamicHostStatus{&legacy, &tracked, full, overflow} {
+		for _, row := range []*DynamicHostStatus{&legacy, &tracked, full, overflow, intent, submitted, interrupted} {
 			data, err := json.Marshal(row)
 			if err != nil {
 				t.Fatal(err)
