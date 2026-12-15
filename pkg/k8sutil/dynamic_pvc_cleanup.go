@@ -73,11 +73,78 @@ func requiresPVCRecovery(host marklogicv1.DynamicHostStatus) bool {
 	return isDynamicRestartRecoveryExpectedHost(host) || pendingPVCInit(host)
 }
 
-// A single registration that cannot start cleanup must not starve a new
-// ordinal. Only use an existing first-join candidate, never another recovery
-// or a Pod with an outstanding Job or an uncertain dispatch.
-func (oc *OperatorContext) independentPVCJoin(blocked *corev1.Pod, previous *marklogicv1.DynamicGroupStatus, hosts []marklogicv1.DynamicHostStatus, candidates []corev1.Pod, members []mlmanage.GroupHost) (*corev1.Pod, error) {
-	if previous == nil || oc.APIReader == nil || len(candidates) == 0 {
+func retryPVCStatusWrite(err error) bool {
+	return apierrors.IsConflict(err) || apierrors.IsServiceUnavailable(err) || apierrors.IsTimeout(err)
+}
+
+// Clear only the dispatch that was conclusively rejected or never sent.
+// Token refresh can fail before the next dispatch gets a chance to write
+// its own checkpoint. Keep a verified cleanup receipt for that later try.
+func (oc *OperatorContext) clearRejectedPVCInit(pod corev1.Pod, previousOwner string) error {
+	group := oc.MarklogicGroup
+	sent, ok := recordedDynamicHostForPod(group, pod)
+	if !ok || group.UID == "" || group.ResourceVersion == "" || sent.MemberPodUID != string(pod.UID) ||
+		!pendingPVCInit(sent) || sent.State == dynamicHostStateInitUncertain {
+		return fmt.Errorf("cannot verify the rejected PVC init checkpoint for %s", pod.Name)
+	}
+	current := group.DeepCopy()
+	var firstError error
+	var uncertainVersion string
+	err := retry.OnError(retry.DefaultRetry, retryPVCStatusWrite, func() error {
+		if firstError != nil {
+			current = &marklogicv1.MarklogicGroup{}
+			if err := oc.drainReader().Get(oc.Ctx, client.ObjectKeyFromObject(group), current); err != nil {
+				return err
+			}
+			// A conflict did not apply. After a lost write response, even
+			// an identical row at a different version might be a new attempt.
+			if current.UID != group.UID || current.DeletionTimestamp != nil || current.Status.Dynamic == nil ||
+				(uncertainVersion != "" && current.ResourceVersion != uncertainVersion) {
+				return nil
+			}
+		}
+		for i := range current.Status.Dynamic.Hosts {
+			h := &current.Status.Dynamic.Hosts[i]
+			if !dynamicHostEquivalentWithoutTimestamp(*h, sent) || !dynamicTimestampEqual(h.LastUpdated, sent.LastUpdated) {
+				continue
+			}
+			original := current.DeepCopy()
+			h.MemberPodUID = previousOwner
+			h.State = dynamicHostStatePending
+			if h.PVCCleanup != nil {
+				h.State = dynamicHostStateRejoinPending
+			}
+			h.Message = "init was not accepted"
+			now := metav1.Now()
+			h.LastUpdated = &now
+			patch := client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
+			err := dynamicCheckpointError(oc.Client.Status().Patch(oc.Ctx, current, patch, client.FieldValidation(metav1.FieldValidationStrict)))
+			if firstError == nil {
+				firstError = err
+			}
+			if err != nil && !apierrors.IsConflict(err) {
+				uncertainVersion = original.ResourceVersion
+			}
+			return err
+		}
+		return nil
+	})
+	// Do not continue token acquisition against a stale snapshot even
+	// if a narrowly scoped corrective write succeeded.
+	if firstError != nil {
+		return firstError
+	}
+	if err != nil {
+		return err
+	}
+	*group = *current
+	return nil
+}
+
+// Only pass a new ordinal when every missing registration is accounted
+// for and none can start cleanup or has a possibly accepted dispatch.
+func (oc *OperatorContext) independentPVCJoin(blocked []corev1.Pod, previous *marklogicv1.DynamicGroupStatus, hosts []marklogicv1.DynamicHostStatus, candidates []corev1.Pod, members []mlmanage.GroupHost) (*corev1.Pod, error) {
+	if previous == nil || oc.APIReader == nil || len(blocked) == 0 || len(candidates) == 0 {
 		return nil, nil
 	}
 	fresh := &candidates[0]
@@ -89,37 +156,60 @@ func (oc *OperatorContext) independentPVCJoin(blocked *corev1.Pod, previous *mar
 			return nil, nil
 		}
 	}
+	missing := make(map[string]marklogicv1.DynamicHostStatus, len(blocked))
 	for _, h := range hosts {
-		if h.PodName != blocked.Name && h.State != dynamicHostStatePending && !isDynamicHostMembershipState(h.State) {
+		if h.State == dynamicHostStateRejoinPending && h.PVCCleanup == nil {
+			missing[h.PodName] = h
+		} else if h.State != dynamicHostStatePending && !isDynamicHostMembershipState(h.State) {
 			return nil, nil
 		}
 	}
-	old, ok := findDynamicHostStatusByPod(hosts, blocked.Name)
-	if !ok || old.State != dynamicHostStateRejoinPending || old.PVCCleanup != nil {
+	if len(missing) != len(blocked) {
 		return nil, nil
-	}
-	for _, m := range members {
-		if old.HostID != "" && strings.TrimSpace(m.HostID) == strings.TrimSpace(old.HostID) {
-			return nil, nil
-		}
 	}
 	next, ok := findDynamicHostStatusByPod(hosts, fresh.Name)
 	if !ok || next.State != dynamicHostStatePending || next.HostID != "" || next.MemberPodUID != "" || next.PodUID != string(fresh.UID) {
 		return nil, nil
 	}
-	// Check both live mounts and bindings. A different ordinal by itself
-	// does not prove the new Pod is independent of the retained data.
-	retained, err := oc.livePVCCleanupTarget(blocked, old)
-	if err != nil {
-		return nil, err
-	}
 	joining, err := oc.livePVCCleanupTarget(fresh, next)
 	if err != nil {
 		return nil, err
 	}
-	if retained.StatefulSetUID != joining.StatefulSetUID || retained.ClaimUID == joining.ClaimUID ||
-		retained.VolumeUID == joining.VolumeUID || retained.VolumeName == joining.VolumeName {
-		return nil, fmt.Errorf("cannot verify independent data volumes for %s and %s", blocked.Name, fresh.Name)
+	ids := make(map[string]bool)
+	for _, member := range members {
+		ids[strings.TrimSpace(member.HostID)] = true
+	}
+	claims := map[string]bool{joining.ClaimUID: true}
+	volumes := map[string]bool{joining.VolumeUID: true}
+	names := map[string]bool{joining.VolumeName: true}
+	for i := range blocked {
+		pod := &blocked[i]
+		old, ok := missing[pod.Name]
+		if !ok || old.PodUID != string(pod.UID) {
+			return nil, nil
+		}
+		if id := strings.TrimSpace(old.HostID); id != "" {
+			if ids[id] {
+				return nil, nil
+			}
+			ids[id] = true
+			// The first named read already failed. Check the others
+			// read-only, without ever triggering a cleanup submission.
+			if i > 0 {
+				if _, err := defaultDynamicPVCRestartCleanup(oc, pod); !errors.Is(err, errPVCCleanupReadDenied) {
+					return nil, nil
+				}
+			}
+		}
+		retained, err := oc.livePVCCleanupTarget(pod, old)
+		if err != nil {
+			return nil, err
+		}
+		if retained.StatefulSetUID != joining.StatefulSetUID || claims[retained.ClaimUID] ||
+			volumes[retained.VolumeUID] || names[retained.VolumeName] {
+			return nil, fmt.Errorf("cannot verify an independent data volume for %s", pod.Name)
+		}
+		claims[retained.ClaimUID], volumes[retained.VolumeUID], names[retained.VolumeName] = true, true, true
 	}
 	return fresh, nil
 }
@@ -167,10 +257,7 @@ func (oc *OperatorContext) preservePVCCleanupRevocations(before *marklogicv1.Mar
 	if len(revoked) == 0 {
 		return cause
 	}
-	retryable := func(err error) bool {
-		return apierrors.IsConflict(err) || apierrors.IsServiceUnavailable(err) || apierrors.IsTimeout(err)
-	}
-	err := retry.OnError(retry.DefaultRetry, retryable, func() error {
+	err := retry.OnError(retry.DefaultRetry, retryPVCStatusWrite, func() error {
 		current := &marklogicv1.MarklogicGroup{}
 		if err := oc.APIReader.Get(oc.Ctx, client.ObjectKeyFromObject(before), current); err != nil {
 			return err

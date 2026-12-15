@@ -1038,8 +1038,8 @@ func (oc *OperatorContext) reconcileDynamicRestartRecovery(groupClient mlmanage.
 			return oc.discardPVCCleanup(pod.Name, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas, cleanupErr)
 		}
 		if cleanupErr != nil {
-			if len(restartCandidates) == 1 && (errors.Is(cleanupErr, errPVCCleanupUnknownHost) || errors.Is(cleanupErr, errPVCCleanupReadDenied)) {
-				fresh, err := oc.independentPVCJoin(&pod, status, hostStatuses, joinCandidates, members)
+			if errors.Is(cleanupErr, errPVCCleanupUnknownHost) || errors.Is(cleanupErr, errPVCCleanupReadDenied) {
+				fresh, err := oc.independentPVCJoin(restartCandidates, status, hostStatuses, joinCandidates, members)
 				if err != nil {
 					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("cannot verify another PVC join: %w", err))
 				} else if fresh != nil {
@@ -2661,13 +2661,14 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			continue
 		}
 		// A replacement and the old member can both be absent for a pass.
-		// Keep the ownership evidence until this ordinal leaves desired scope.
+		// Lowering desired replicas does not retire a PVC or prove that
+		// a previous init on that volume never reached the server.
 		inScope := podOrdinal(podName) < int(desiredDynamicReplicas(oc.MarklogicGroup))
 		if emptyDir && !inScope && (unconfirmedReplacement(previousStatus) || previousStatus.PendingInit != nil || previousStatus.IdentityHistory != nil) {
 			continue
 		}
-		keepIdentity := inScope && ((emptyDir && hasDynamicInstanceHistory(previousStatus)) ||
-			(!emptyDir && requiresPVCRecovery(previousStatus)))
+		keepIdentity := (emptyDir && inScope && hasDynamicInstanceHistory(previousStatus)) ||
+			(!emptyDir && requiresPVCRecovery(previousStatus))
 		if keepIdentity && !emptyDir && isDynamicHostMembershipState(previousStatus.State) {
 			previousStatus.State = dynamicHostStateRejoinPending
 		}
@@ -2750,6 +2751,11 @@ func (oc *OperatorContext) dynamicInitDispatch(groupClient mlmanage.Client, pod 
 				hosts[i].MemberPodUID = previousOwner
 				hosts[i].State = previousState
 				hosts[i].PendingInit = nil
+				if !emptyDir {
+					if writeErr := oc.clearRejectedPVCInit(pod, previousOwner); writeErr != nil {
+						return &dynamicInitPreparationError{errors.Join(err, writeErr)}
+					}
+				}
 				return err
 			}
 			if emptyDir {

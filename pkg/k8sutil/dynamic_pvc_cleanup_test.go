@@ -180,6 +180,7 @@ func (f *pvcRecoveryTest) completeJob(j *batchv1.Job) {
 func (f *pvcRecoveryTest) reconcile() (time.Duration, error) {
 	f.t.Helper()
 	oc := &OperatorContext{Ctx: f.t.Context(), Client: f.client, APIReader: f.read, Scheme: f.client.Scheme(), MarklogicGroup: f.group()}
+	oc.HostRetirementClientFactory = func(mlmanage.ClientOptions) mlmanage.HostRetirementClient { return f.ml }
 	r := oc.reconcileDynamicLifecycle(f.ml.stubDynamicManagementClient, "ml", resolvedMarkLogicGroupName(oc.MarklogicGroup), "PT15M", desiredDynamicReplicas(oc.MarklogicGroup))
 	if r.Completed() {
 		out, err := r.Output()
@@ -1466,6 +1467,391 @@ func TestPVCRecoveryFirstInitOutcome(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func newPVCInitAttempt(t *testing.T, recovery bool) (*pvcRecoveryTest, int) {
+	t.Helper()
+	f := newPVCRestartTest(t)
+	if recovery {
+		f.step(1, 0, 0)
+		f.complete()
+		return f, 1
+	}
+	setDynamicHostRecords(t, f.drainHarness)
+	return f, 0
+}
+
+func TestPVCRecoveryRejectedInitBeforeRefresh(t *testing.T) {
+	for _, recovery := range []bool{false, true} {
+		for _, mode := range []string{"success", "unready", "read error", "new UID", "response lost"} {
+			t.Run(fmt.Sprintf("recovery=%t/%s", recovery, mode), func(t *testing.T) {
+				f, jobs := newPVCInitAttempt(t, recovery)
+				f.onToken = func() {
+					if f.tokens != 2 {
+						return
+					}
+					h := f.group().Status.Dynamic.Hosts[0]
+					if pendingPVCInit(h) || routableDynamicMember(h) || (h.PVCCleanup != nil) != recovery {
+						t.Fatalf("refresh inherited a rejected init: %+v", h)
+					}
+					switch mode {
+					case "unready":
+						p := &corev1.Pod{}
+						f.get(h.PodName, p)
+						p.Status.Conditions = nil
+						f.must(f.client.Status().Update(t.Context(), p))
+					case "new UID":
+						recreateDynamicPodForTest(t, f.drainHarness, "replacement", true, true)
+						f.attach()
+					case "read error":
+						f.onRead = func(o client.Object) error {
+							if _, ok := o.(*corev1.Pod); ok {
+								return apierrors.NewServiceUnavailable("read interrupted")
+							}
+							return nil
+						}
+					}
+				}
+				member := mlmanage.GroupHost{Name: "dynamic-0", HostID: "2000", Online: true}
+				f.ml.joinFn = func(_, _ string) error {
+					f.joins++
+					if f.joins == 1 {
+						return errors.New("/admin/v1/init returned status 400: token expired")
+					}
+					if mode == "response lost" {
+						return io.EOF
+					}
+					f.ml.members = []mlmanage.GroupHost{member}
+					return nil
+				}
+				switch mode {
+				case "success":
+					f.step(jobs, 2, 2)
+				case "response lost":
+					for range 4 {
+						if f.step(jobs, 2, 2) <= 0 || !pendingPVCInit(f.group().Status.Dynamic.Hosts[0]) {
+							t.Fatal("lost the second, possibly accepted init")
+						}
+					}
+					f.ml.members = []mlmanage.GroupHost{member}
+					f.step(jobs, 2, 2)
+				default:
+					_, err := f.reconcile()
+					if err == nil || f.tokens != 2 || f.joins != 1 || pendingPVCInit(f.group().Status.Dynamic.Hosts[0]) {
+						t.Fatalf("unexpected second dispatch: err=%v tokens=%d init=%d", err, f.tokens, f.joins)
+					}
+					f.onRead = nil
+					if mode == "unready" {
+						makeDynamicPodReadyForTest(t, f.drainHarness)
+					}
+					if recovery && mode == "new UID" {
+						for range 3 {
+							f.step(jobs, 2, 1)
+						}
+						return
+					}
+					f.step(jobs, 3, 2)
+				}
+				d := f.group().Status.Dynamic
+				if d.ReadyReplicas != 1 || !routableDynamicMember(d.Hosts[0]) || d.Hosts[0].HostID != member.HostID {
+					t.Fatalf("confirmed member did not converge: %+v", d)
+				}
+			})
+		}
+	}
+}
+
+func TestPVCRecoveryRejectedInitWriteFailure(t *testing.T) {
+	for _, recovery := range []bool{false, true} {
+		for _, mode := range []string{"metadata", "unavailable", "saved", "new attempt", "new owner", "new Group", "outage"} {
+			t.Run(fmt.Sprintf("recovery=%t/%s", recovery, mode), func(t *testing.T) {
+				f, jobs := newPVCInitAttempt(t, recovery)
+				denial := &tls.CertificateVerificationError{Err: errors.New("not sent")}
+				f.ml.joinFn = func(_, _ string) error {
+					f.joins++
+					if f.joins == 1 {
+						if mode == "metadata" {
+							g := f.group()
+							g.Labels = map[string]string{"unrelated": "preserve"}
+							f.must(f.client.Update(t.Context(), g))
+							return errors.New("/admin/v1/init returned status 403")
+						}
+						return denial
+					}
+					f.ml.members = []mlmanage.GroupHost{{Name: "dynamic-0", HostID: "2000", Online: true}}
+					return nil
+				}
+				writes := 0
+				f.client = interceptor.NewClient(f.client, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if f.joins == 1 {
+						writes++
+						if mode == "outage" {
+							return apierrors.NewServiceUnavailable("unavailable")
+						}
+						if writes == 1 {
+							switch mode {
+							case "saved":
+								f.must(c.SubResource(sub).Patch(ctx, obj, patch, opts...))
+								fallthrough
+							case "unavailable":
+								return apierrors.NewServiceUnavailable("lost response")
+							case "new attempt", "new owner", "new Group":
+								g := f.group()
+								h := &g.Status.Dynamic.Hosts[0]
+								if mode == "new Group" {
+									g.UID = "other"
+									f.must(c.Update(ctx, g))
+								} else {
+									if mode == "new owner" {
+										h.PodUID, h.MemberPodUID = "other", "other"
+									} else if recovery {
+										h.PVCCleanup.JobUID = "later"
+									} else {
+										h.State = dynamicHostStateInitUncertain
+									}
+									f.must(c.Status().Update(ctx, g))
+								}
+							}
+						}
+					}
+					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+				}})
+				_, err := f.reconcile()
+				if err == nil || f.creates != jobs || f.tokens != 1 || f.joins != 1 {
+					t.Fatalf("did not stop after write failure: %v", err)
+				}
+				g := f.group()
+				h := g.Status.Dynamic.Hosts[0]
+				switch mode {
+				case "new attempt", "new owner", "new Group", "outage":
+					if !pendingPVCInit(h) || (mode == "outage" && (writes < 2 || writes > 6)) || (mode != "outage" && writes != 1) {
+						t.Fatalf("overwrote another dispatch or unbounded retry: writes=%d host=%+v", writes, h)
+					}
+				default:
+					if pendingPVCInit(h) || (mode == "metadata" && g.Labels["unrelated"] != "preserve") || (mode == "saved" && writes != 1) {
+						t.Fatalf("incorrect correction: writes=%d host=%+v", writes, h)
+					}
+					f.step(jobs, 2, 2)
+					if f.group().Status.Dynamic.ReadyReplicas != 1 {
+						t.Fatal("did not recover after a definite result")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPVCRecoveryAcrossScaleGap(t *testing.T) {
+	for _, mode := range []string{"joined", "rejoined", "joining", "init-uncertain", "rejoining", "rejoin-pending", "fresh", "registered"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPVCRestartTest(t)
+			low := mlmanage.GroupHost{Name: "dynamic-0", HostID: "1000", Online: true}
+			high := f.addPeer()
+			f.ml.hostOnlineFn = func(id string) (bool, error) { return f.ml.GetHostOnline(t.Context(), id) }
+			f.provision(high.Name, "-1")
+			registered := high
+			registered.Name = drainPodFQDN(high.Name)
+			f.ml.members = []mlmanage.GroupHost{low}
+			// Reach the actual dispatch checkpoints, including a lost reply
+			// followed by a conflict persisting its outcome.
+			f.ml.joinFn = func(host, _ string) error {
+				if host != registered.Name {
+					t.Fatalf("unexpected initial target %s", host)
+				}
+				f.joins++
+				if mode == "joining" || (mode == "rejoining" && f.joins == 2) {
+					g := f.group()
+					g.Labels = map[string]string{"event": "during-init"}
+					f.must(f.client.Update(t.Context(), g))
+					return io.EOF
+				}
+				if mode == "init-uncertain" {
+					return io.EOF
+				}
+				f.ml.members = append(f.ml.members, registered)
+				return nil
+			}
+			jobs, calls := 0, 0
+			if mode != "fresh" {
+				if mode == "rejoining" || mode == "rejoined" {
+					f.step(0, 1, 1)
+					f.ml.members = []mlmanage.GroupHost{low}
+					f.step(1, 1, 1)
+					f.completeJob(f.jobFor(high.Name))
+					jobs, calls = 1, 1
+				}
+				_, err := f.reconcile()
+				calls++
+				if (mode == "joining" || mode == "rejoining") != apierrors.IsConflict(err) || f.joins != calls || f.tokens != calls {
+					t.Fatalf("did not reach the requested checkpoint: err=%v calls=%d", err, f.joins)
+				}
+			}
+			if mode != "registered" {
+				f.ml.members = []mlmanage.GroupHost{low}
+			}
+			f.onRead = func(o client.Object) error {
+				if _, ok := o.(*batchv1.Job); ok {
+					return apierrors.NewForbidden(batchv1.Resource("jobs"), "cleanup", errors.New("denied"))
+				}
+				return nil
+			}
+			if mode == "rejoin-pending" {
+				f.step(jobs, calls, calls)
+			}
+			before, _ := findDynamicHostStatusByPod(f.group().Status.Dynamic.Hosts, high.Name)
+			if mode != "fresh" && mode != "registered" && before.State != mode {
+				t.Fatalf("unexpected starting state: %+v", before)
+			}
+			f.deletePod(high.Name)
+			f.setDesired(1)
+			f.step(jobs, calls, calls)
+			if _, kept := findDynamicHostStatusByPod(f.group().Status.Dynamic.Hosts, high.Name); kept != (mode != "fresh") {
+				t.Fatal("temporary scale-in changed the history of a retained volume")
+			}
+			f.setDesired(2)
+			p := readyDynamicPod(high.Name)
+			p.UID = "replacement"
+			f.must(f.client.Create(t.Context(), p))
+			f.attachTo(high.Name)
+			f.ml.joinFn = func(host, _ string) error {
+				if mode != "fresh" || host != drainPodFQDN(high.Name) {
+					t.Fatalf("unexpected init of %s", host)
+				}
+				f.joins++
+				f.ml.members = append(f.ml.members, high)
+				return nil
+			}
+			for range 6 {
+				_, err := f.reconcile()
+				f.must(err)
+			}
+			d := f.group().Status.Dynamic
+			h, ok := findDynamicHostStatusByPod(d.Hosts, high.Name)
+			wantRoute := mode == "fresh" || mode == "registered"
+			if !ok || routableDynamicMember(h) != wantRoute || f.replicas() != 2 || len(f.ml.removed) != 0 || f.creates != jobs {
+				t.Fatalf("unexpected membership after reversal: %+v", d)
+			}
+			if mode == "fresh" {
+				f.step(0, 1, 1)
+			} else {
+				if !wantRoute && (d.ReadyReplicas != 1 || h.HostID != before.HostID || pendingPVCInit(h) != pendingPVCInit(before)) {
+					t.Fatalf("lost membership evidence: %+v", h)
+				}
+				f.ml.members = []mlmanage.GroupHost{low, registered}
+				f.step(jobs, calls, calls)
+			}
+			if d := f.group().Status.Dynamic; d.ReadyReplicas != 2 || d.Phase != dynamicPhaseIdle || (d.Drain != nil && d.Drain.Phase != marklogicv1.DynamicDrainPhaseCancelled) {
+				t.Fatalf("did not recover after cancellation: %+v", d)
+			}
+		})
+	}
+}
+
+func TestPVCRecoveryIndependentOfTwoBlockedHosts(t *testing.T) {
+	for _, mode := range []string{"denied", "both unknown", "mixed", "other can clean", "other read failed", "other unready", "other initializing", "other Job", "same host ID", "wrong mount", "shared volume"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPVCRestartTest(t)
+			old := []mlmanage.GroupHost{{Name: "dynamic-0", HostID: "1000", Online: true}, f.addPeer()}
+			f.provision("dynamic-1", "-1")
+			f.ml.members = old
+			f.step(0, 0, 0)
+			host := f.group().Status.Dynamic.Hosts
+			jobs := 0
+			switch mode {
+			case "both unknown":
+				host[0].HostID = ""
+				fallthrough
+			case "mixed":
+				host[1].HostID = ""
+			case "same host ID":
+				host[1].HostID = host[0].HostID
+			case "other initializing":
+				host[1].State = dynamicHostStateInitUncertain
+				host[1].HostID = ""
+			case "other Job":
+				f.ml.members = old[:1]
+				f.step(1, 0, 0)
+				host = f.group().Status.Dynamic.Hosts
+				jobs = 1
+			}
+			setDynamicHostRecords(t, f.drainHarness, host...)
+			f.ml.members = nil
+			f.setDesired(3)
+			sts := &appsv1.StatefulSet{}
+			f.get("dynamic", sts)
+			*sts.Spec.Replicas = 3
+			f.must(f.client.Update(t.Context(), sts))
+			fresh := readyDynamicPod("dynamic-2")
+			f.must(f.client.Create(t.Context(), fresh))
+			f.provision(fresh.Name, "-2")
+			if mode == "wrong mount" || mode == "other unready" {
+				p := &corev1.Pod{}
+				f.get("dynamic-1", p)
+				if mode == "wrong mount" {
+					p.Spec.Volumes[0].PersistentVolumeClaim.ClaimName = "datadir-dynamic-2"
+					f.must(f.client.Update(t.Context(), p))
+				} else {
+					p.Status.Conditions = nil
+					f.must(f.client.Status().Update(t.Context(), p))
+				}
+			}
+			otherReads := 0
+			f.read = interceptor.NewClient(f.client, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+				if _, ok := o.(*batchv1.Job); ok {
+					if k.Name == dynamicPVCRestartCleanupJobName("dynamic", "dynamic-1") {
+						otherReads++
+						switch mode {
+						case "other can clean":
+							return apierrors.NewNotFound(batchv1.Resource("jobs"), k.Name)
+						case "other read failed":
+							return apierrors.NewServiceUnavailable("cannot inspect the second job")
+						}
+					}
+					return apierrors.NewForbidden(batchv1.Resource("jobs"), k.Name, errors.New("denied"))
+				}
+				err := c.Get(ctx, k, o, opts...)
+				if mode == "shared volume" && k.Name == "test-volume-1" {
+					o.SetUID("volume-uid-2")
+				}
+				return err
+			}})
+			f.ml.joinFn = func(target, _ string) error {
+				if target != drainPodFQDN(fresh.Name) {
+					t.Fatalf("unexpected target %s", target)
+				}
+				f.joins++
+				f.ml.members = []mlmanage.GroupHost{{Name: fresh.Name, HostID: "1002", Online: true}}
+				return nil
+			}
+			want := 0
+			if mode == "denied" || mode == "both unknown" || mode == "mixed" {
+				want = 1
+			}
+			for range 3 {
+				wait := f.step(jobs, want, want)
+				d := f.group().Status.Dynamic
+				if d.ReadyReplicas != int32(want) || wait <= 0 || (want == 1 && (wait != 30*time.Second || d.Phase != dynamicPhaseDegraded)) {
+					t.Fatalf("unexpected progress or recheck: wait=%v status=%+v", wait, d)
+				}
+				for _, h := range host {
+					row, ok := findDynamicHostStatusByPod(d.Hosts, h.PodName)
+					if !ok || routableDynamicMember(row) || row.HostID != h.HostID || row.Attempts != h.Attempts || (row.PVCCleanup == nil) != (h.PVCCleanup == nil) {
+						t.Fatalf("changed retained target: %+v", row)
+					}
+				}
+			}
+			if (mode == "denied" || mode == "other read failed" || mode == "other can clean") && otherReads == 0 {
+				t.Fatal("did not verify the other retained host")
+			}
+			if want == 1 {
+				f.ml.members = append(f.ml.members, old...)
+				f.step(0, 1, 1)
+				if d := f.group().Status.Dynamic; d.Phase != dynamicPhaseIdle || d.ReadyReplicas != 3 {
+					t.Fatalf("members did not converge: %+v", d)
+				}
+			}
+		})
 	}
 }
 
