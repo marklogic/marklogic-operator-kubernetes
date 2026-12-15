@@ -1,9 +1,18 @@
 controllerManager:
   manager:
-    # Optional operator image mirror for HAProxy reloader installation.
-    # Empty uses this chart's operator image (repository:tag), so the operator
-    # needs no API lookup; HAProxy pods need their own pull secrets for it.
+    # Image that provides the HAProxy reloader. An init container in every HAProxy pod runs
+    # it, and the image is part of the HAProxy pod definition, so changing it restarts the
+    # HAProxy pods. When set, this value replaces the default below.
+    # - The HAProxy pods pull this image, so spec.haproxy.imagePullSecrets must allow it.
+    # - Changing it restarts the HAProxy pods once.
     haproxyReloaderImage: ""
+    # Tag of the reloader image when haproxyReloaderImage is empty. The default image is
+    # <image.repository>:<haproxyReloaderTag>, so a mirrored operator image (image.repository)
+    # is followed automatically; mirror this tag too. The tag is fixed, not the tag of the
+    # running operator, so that operator upgrades do not restart the HAProxy pods. It changes
+    # only in a release that changes the reloader (the release notes say so). Keep the image
+    # available in your registry for as long as HAProxy pods use it. Empty uses image.tag.
+    haproxyReloaderTag: "1.4.0"
     containerSecurityContext:
       allowPrivilegeEscalation: false
       capabilities:

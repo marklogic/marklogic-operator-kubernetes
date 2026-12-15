@@ -1,0 +1,5 @@
+# One line per released reloader: "<tag> <sha256 of the reloader sources>", oldest first.
+# The Helm chart runs the reloader from the last tag, so HAProxy pods restart only when a new
+# line is added. TestReloaderSourcesChangeOnlyWithNewTag fails when cmd/haproxy-reloader or
+# pkg/haproxyreload (without tests) changes and no new tag is added here.
+1.4.0 2996de0aab46f00bb77098398d045417e046873fe20e8fb716726fecbd50ff8b

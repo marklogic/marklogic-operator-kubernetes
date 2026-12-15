@@ -7,6 +7,13 @@
 # - use environment variables to overwrite this value (e.g export VERSION=0.0.2)
 VERSION ?= 1.4.0
 
+# Tag of the operator image that provides the HAProxy reloader. The Helm chart pins the
+# reloader image to this tag instead of the running operator's tag, so operator upgrades do not
+# restart the HAProxy pods. Change it only in a release that changes the reloader; the test in
+# pkg/haproxyreload (see hack/haproxy-reloader.lock) fails when the reloader sources change
+# without a new tag.
+HAPROXY_RELOADER_TAG ?= 1.4.0
+
 # Tool Versions
 KUSTOMIZE_VERSION ?= v5.5.0
 CONTROLLER_TOOLS_VERSION ?= v0.19.0
@@ -998,7 +1005,7 @@ $(HELMIFY): $(LOCALBIN)
 helm: manifests kustomize helmify
 	cd config/manager && $(KUSTOMIZE) edit set image controller=$(IMG)
 	$(KUSTOMIZE) build config/default | $(HELMIFY) -image-pull-secrets -original-name charts/marklogic-operator-kubernetes
-	bash hack/helmify-post-process.sh
+	HAPROXY_RELOADER_TAG=$(HAPROXY_RELOADER_TAG) bash hack/helmify-post-process.sh
 
 .PHONY: image-scan
 image-scan: docker-build
