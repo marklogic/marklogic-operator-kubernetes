@@ -53,11 +53,31 @@ func renderManager(t *testing.T, wantError string, values ...string) (corev1.Con
 
 func TestStringManagerImageAndReloaderDefault(t *testing.T) {
 	const repo = "registry.example:5000/operator"
-	for _, tc := range []struct{ tag, override string }{
-		{"12345", ""}, {"0", ""}, {"12345", "mirror.example/reloader:pin"},
+	var values struct {
+		ControllerManager struct {
+			Manager struct{ HAProxyReloaderTag string }
+		}
+	}
+	if err := k8syaml.Unmarshal([]byte(repoFile(t, "charts", "marklogic-operator-kubernetes", "values.yaml")), &values); err != nil {
+		t.Fatal(err)
+	}
+	pin := values.ControllerManager.Manager.HAProxyReloaderTag
+	if pin == "" {
+		t.Fatal("missing default HAProxy reloader tag")
+	}
+	for _, tc := range []struct {
+		tag, override string
+		clearPin      bool
+	}{
+		{tag: "12345"}, {tag: "0"},
+		{tag: "12345", clearPin: true}, {tag: "0", clearPin: true},
+		{tag: "12345", override: "mirror.example/reloader:pin"},
 	} {
 		args := []string{"--set", "controllerManager.manager.image.repository=" + repo,
 			"--set-string", "controllerManager.manager.image.tag=" + tc.tag}
+		if tc.clearPin {
+			args = append(args, "--set", "controllerManager.manager.haproxyReloaderTag=")
+		}
 		if tc.override != "" {
 			args = append(args, "--is-upgrade", "--set", "controllerManager.manager.haproxyReloaderImage="+tc.override)
 		}
@@ -68,6 +88,8 @@ func TestStringManagerImageAndReloaderDefault(t *testing.T) {
 		}
 		if tc.override != "" {
 			want = tc.override
+		} else if !tc.clearPin {
+			want = repo + ":" + pin
 		}
 		if !slices.ContainsFunc(manager.Env, func(env corev1.EnvVar) bool {
 			return env.Name == "HAPROXY_RELOADER_IMAGE" && env.Value == want

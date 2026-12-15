@@ -338,6 +338,10 @@ func TestMain(m *testing.M) {
 				if !eks {
 					args = append(args, "--set", "controllerManager.manager.image.pullPolicy=Never")
 				}
+				// The chart's fixed reloader tag does not exist for a locally built operator image, so use
+				// the operator image's tag (empty falls back to the chart's operator tag). The repository
+				// still comes from the chart's default <image.repository>:<haproxyReloaderTag>.
+				args = append(args, "--set", "controllerManager.manager.haproxyReloaderTag="+tag)
 			}
 
 			if eks {
