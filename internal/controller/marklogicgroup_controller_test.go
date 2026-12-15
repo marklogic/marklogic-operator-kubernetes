@@ -32,6 +32,7 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -2041,7 +2042,7 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			}, cleanupTimeout, interval).Should(BeTrue())
 		})
 
-		It("Should clear retained PVC state before restart recovery rejoin", func() {
+		It("Should wait for recovery of a retained PVC registration without requesting another token", func() {
 			cleanupTimeout := 45 * time.Second
 			dynamicNamespace := "testns-dynamic-restart-pvc-cleanup"
 			dynamicName := "dynamic-restart-pvc-cleanup"
@@ -2054,22 +2055,6 @@ var _ = Describe("MarkLogicGroup controller", func() {
 			tokenHostCalls := []string{}
 			callsMu := &sync.Mutex{}
 			behavior := &fakeDynamicManagementBehavior{hosts: []mlmanage.HostStatus{{Name: "bootstrap-0", Online: true, Version: "12.0-1"}}, groupInfo: mlmanage.GroupInfo{Exists: false}, autoRegisterOnJoin: true, hostIDsByHost: map[string]string{host0: "host-id-initial"}}
-
-			cleanupCalls := []string{}
-			cleanupMu := &sync.Mutex{}
-			cleanupGate := false
-			originalCleanup := k8sutil.DynamicPVCRestartCleanup
-			k8sutil.DynamicPVCRestartCleanup = func(oc *k8sutil.OperatorContext, pod *corev1.Pod) (bool, error) {
-				cleanupMu.Lock()
-				cleanupCalls = append(cleanupCalls, pod.Name)
-				gate := cleanupGate
-				cleanupMu.Unlock()
-				if !gate {
-					return false, nil
-				}
-				return true, nil
-			}
-			defer func() { k8sutil.DynamicPVCRestartCleanup = originalCleanup }()
 
 			defer registerDynamicClient(func(opts mlmanage.ClientOptions) mlmanage.Client {
 				return &fakeDynamicManagementClient{behavior: behavior, callsMu: callsMu, tokenHostCalls: &tokenHostCalls}
@@ -2099,14 +2084,6 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				return false
 			}, cleanupTimeout, interval).Should(BeTrue())
 
-			behavior.mu.Lock()
-			behavior.hostIDsByHost[host0] = "host-id-after-cleanup"
-			behavior.groupHosts = nil
-			if behavior.groupHostsByGroup != nil {
-				behavior.groupHostsByGroup[groupName] = nil
-			}
-			behavior.mu.Unlock()
-
 			countHostTokenCalls := func(host string) int {
 				callsMu.Lock()
 				defer callsMu.Unlock()
@@ -2118,6 +2095,15 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				}
 				return count
 			}
+
+			baselineHost0Calls := countHostTokenCalls(host0)
+			Expect(baselineHost0Calls).To(Equal(1))
+			behavior.mu.Lock()
+			behavior.groupHosts = nil
+			if behavior.groupHostsByGroup != nil {
+				behavior.groupHostsByGroup[groupName] = nil
+			}
+			behavior.mu.Unlock()
 
 			Eventually(func() error {
 				latest := &marklogicv1.MarklogicGroup{}
@@ -2136,26 +2122,40 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				if err != nil || createdCR.Status.Dynamic == nil {
 					return false
 				}
-				if createdCR.Status.Dynamic.Reason != "ClusterRestartDetected" {
+				if d := createdCR.Status.Dynamic; d.Phase != "Degraded" || d.Reason != "ClusterRestartDetected" ||
+					d.ReadyReplicas != 0 || !strings.Contains(d.Message, "Progress Support") {
 					return false
 				}
 				for _, host := range createdCR.Status.Dynamic.Hosts {
 					if host.PodName == dynamicName+"-0" {
-						return host.State == "rejoin-pending" || host.State == "pending"
+						return host.State == "rejoin-pending" && host.HostID == "host-id-initial"
 					}
 				}
 				return false
 			}, cleanupTimeout, interval).Should(BeTrue())
 
-			baselineHost0Calls := countHostTokenCalls(host0)
-
 			Consistently(func() bool {
-				return countHostTokenCalls(host0) == baselineHost0Calls
+				jobs := &batchv1.JobList{}
+				return k8sClient.List(ctx, jobs, ctrlclient.InNamespace(dynamicNamespace)) == nil &&
+					len(jobs.Items) == 0 && countHostTokenCalls(host0) == baselineHost0Calls
 			}, 2*time.Second, interval).Should(BeTrue())
 
-			cleanupMu.Lock()
-			cleanupGate = true
-			cleanupMu.Unlock()
+			// Model an externally restored registration. Trigger a new observation
+			// without waiting for the periodic membership recheck.
+			behavior.mu.Lock()
+			behavior.groupHosts = []mlmanage.GroupHost{{Name: host0, HostID: "host-id-initial", Online: true}}
+			if behavior.groupHostsByGroup != nil {
+				behavior.groupHostsByGroup[groupName] = behavior.groupHosts
+			}
+			behavior.mu.Unlock()
+			Eventually(func() error {
+				latest := &marklogicv1.MarklogicGroup{}
+				if err := k8sClient.Get(ctx, dynamicNsName, latest); err != nil {
+					return err
+				}
+				latest.Annotations["marklogic.progress.com/test-restart-trigger"] = "restored"
+				return k8sClient.Update(ctx, latest)
+			}, cleanupTimeout, interval).Should(Succeed())
 
 			Eventually(func() bool {
 				err := k8sClient.Get(ctx, dynamicNsName, createdCR)
@@ -2164,20 +2164,13 @@ var _ = Describe("MarkLogicGroup controller", func() {
 				}
 				for _, host := range createdCR.Status.Dynamic.Hosts {
 					if host.PodName == dynamicName+"-0" {
-						return createdCR.Status.Dynamic.Phase == "Idle" && (host.State == "rejoined" || host.State == "joined") && host.HostID == "host-id-after-cleanup"
+						return createdCR.Status.Dynamic.Phase == "Idle" && (host.State == "rejoined" || host.State == "joined") && host.HostID == "host-id-initial" && createdCR.Status.Dynamic.ReadyReplicas == 1
 					}
 				}
 				return false
 			}, cleanupTimeout, interval).Should(BeTrue())
 
-			Eventually(func() bool {
-				cleanupMu.Lock()
-				defer cleanupMu.Unlock()
-				return len(cleanupCalls) > 0
-			}, cleanupTimeout, interval).Should(BeTrue())
-			Eventually(func() bool {
-				return countHostTokenCalls(host0) >= baselineHost0Calls+1
-			}, cleanupTimeout, interval).Should(BeTrue())
+			Expect(countHostTokenCalls(host0)).To(Equal(baselineHost0Calls))
 		})
 
 		It("Should keep dynamic group degraded when restart recovery is partial", func() {

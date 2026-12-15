@@ -137,7 +137,7 @@ func TestIngressRejectsAmbiguousPathTargets(t *testing.T) {
 
 func TestIngressHonorsEffectivePathPrefixes(t *testing.T) {
 	for _, tc := range []struct{ public, group string }{
-		{"/team", "/team/"}, {"/team/", "/team"}, {"/", "/"},
+		{"/team", "/team/"}, {"/team/", "/team"}, {"/team/", "/team/"}, {"/", "/"},
 	} {
 		t.Run(tc.public+" to "+tc.group, func(t *testing.T) {
 			cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
@@ -152,9 +152,16 @@ func TestIngressHonorsEffectivePathPrefixes(t *testing.T) {
 			if err != nil || len(rules) != 1 || rules[0].HTTP.Paths[0].Backend.Service.Port.Number != 8080 {
 				t.Fatalf("expected the shared path listener: rules=%v err=%v", rules, err)
 			}
+			if got := rules[0].HTTP.Paths[0].Path; got != tc.public {
+				t.Fatalf("Ingress path = %q, want %q", got, tc.public)
+			}
 			front := generateFrontendConfig(cr, cfg)
-			if strings.Contains(front, "// }") || !strings.Contains(front, "{ path_beg "+strings.TrimSuffix(tc.public, "/")+"/ }") {
-				t.Fatalf("incorrect prefix match: %s", front)
+			if tc.group == "/" {
+				if !strings.Contains(front, "if { path_beg / }") {
+					t.Fatalf("missing root listener: %s", front)
+				}
+			} else if !strings.Contains(front, "if { path "+tc.group+" }") {
+				t.Fatalf("group listener path changed: %s", front)
 			}
 			if proxy.AppServers[0].Path != tc.public || cr.Spec.MarkLogicGroups[0].HAProxy.AppServers[0].Path != tc.group {
 				t.Fatal("building routes changed the input")
@@ -208,15 +215,15 @@ func TestIngressKeepsDirectMatchAheadOfTrailingSlashAlias(t *testing.T) {
 
 func TestIngressKeepsGroupOnlyTrailingPathsWithinTheirOriginalMatch(t *testing.T) {
 	for _, tc := range []struct {
-		name, parent, child          string
-		explicit, disabled, preserve bool
+		name, parent, child string
+		explicit, disabled  bool
 	}{
-		{"group-only child", "/team", "/team/b/", false, false, true},
-		{"under root", "/", "/team/b/", false, false, true},
-		{"public child", "/team", "/team/b/", true, false, false},
-		{"ordinary child", "/team", "/team/b", false, false, false},
-		{"adjacent prefixes", "/team", "/teamx/b/", false, false, false},
-		{"Ingress management disabled", "/team", "/team/b/", false, true, true},
+		{"group-only child", "/team", "/team/b/", false, false},
+		{"under root", "/", "/team/b/", false, false},
+		{"public child", "/team", "/team/b/", true, false},
+		{"ordinary child", "/team", "/team/b", false, false},
+		{"adjacent prefixes", "/team", "/teamx/b/", false, false},
+		{"Ingress management disabled", "/team", "/team/b/", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
@@ -240,10 +247,7 @@ func TestIngressKeepsGroupOnlyTrailingPathsWithinTheirOriginalMatch(t *testing.T
 				t.Fatal(err)
 			}
 			cfg := effectiveHAProxyListeners(cr)
-			want := routePrefix(tc.child)
-			if tc.preserve {
-				want = tc.child
-			}
+			want := tc.child
 			if front := generateFrontendConfig(cr, cfg); !strings.Contains(front, "if { path "+want+" }") {
 				t.Fatalf("unexpected path matcher, want %q: %s", want, front)
 			}
@@ -282,18 +286,17 @@ func TestIngressKeepsDistinctGroupPoolsAcrossTrailingSlashAliases(t *testing.T) 
 	}
 }
 
-func TestIngressProtectsAdditionalSharedPrefixesOnly(t *testing.T) {
+func TestAdditionalHostsKeepLiteralGroupPaths(t *testing.T) {
 	for _, tc := range []struct {
 		name, service, port string
 		number              int32
 		kind                networkingv1.PathType
-		preserve            bool
 	}{
-		{"frontend name", "marklogic-haproxy", "frontend", 0, networkingv1.PathTypePrefix, true},
-		{"frontend number", "marklogic-haproxy", "", 8080, networkingv1.PathTypePrefix, true},
-		{"direct port", "marklogic-haproxy", "", 18000, networkingv1.PathTypePrefix, false},
-		{"unrelated service", "unrelated", "frontend", 0, networkingv1.PathTypePrefix, false},
-		{"exact parent", "marklogic-haproxy", "frontend", 0, networkingv1.PathTypeExact, false},
+		{"frontend name", "marklogic-haproxy", "frontend", 0, networkingv1.PathTypePrefix},
+		{"frontend number", "marklogic-haproxy", "", 8080, networkingv1.PathTypePrefix},
+		{"direct port", "marklogic-haproxy", "", 18000, networkingv1.PathTypePrefix},
+		{"unrelated service", "unrelated", "frontend", 0, networkingv1.PathTypePrefix},
+		{"exact parent", "marklogic-haproxy", "frontend", 0, networkingv1.PathTypeExact},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
@@ -323,32 +326,32 @@ func TestIngressProtectsAdditionalSharedPrefixesOnly(t *testing.T) {
 				t.Fatalf("unexpected primary rule: %v err=%v", rules, err)
 			}
 			front := generateFrontendConfig(cr, cfg)
-			if strings.Contains(front, "if { path /team/b/ }") != tc.preserve ||
-				strings.Contains(front, "if { path /team/b }") == tc.preserve {
+			if !strings.Contains(front, "if { path /team/b/ }") ||
+				strings.Contains(front, "if { path /team/b }") {
 				t.Fatalf("unexpected group match: %s", front)
 			}
 		})
 	}
 }
 
-func TestIngressConsidersSharedRoutesOnEachHostBeforeExpandingPrefixes(t *testing.T) {
+func TestIngressChangesNeverExpandGroupPathsAcrossHosts(t *testing.T) {
 	for _, tc := range []struct {
-		name, primary, extra      string
-		exact, sameHost, preserve bool
+		name, primary, extra string
+		exact, sameHost      bool
 	}{
-		{"exact descendant", "/else", "/team/b/child", true, false, true},
-		{"exact base", "/else", "/team/b", true, false, true},
-		{"prefix descendant", "/else", "/team/b/child", false, false, true},
-		{"same host descendant", "/else", "/team/b/child", true, true, true},
-		{"ancestor on another host", "/team", "/team/b/", false, false, true},
-		{"ancestor and alias on another host", "/team", "/team/b", false, false, true},
-		{"public child", "/else", "/team/b/", false, false, false},
-		{"public child on same host", "/team", "/team/b/", false, true, false},
-		{"unlisted child keeps direct service target", "/else", "/other", false, false, true},
-		{"published child and extra exact descendant", "/team/b/", "/team/b/child", true, false, true},
-		{"published child and extra descendant", "/team/b/", "/team/b/child", false, false, true},
-		{"adjacent exact", "/team/b/", "/team/beta/child", true, false, false},
-		{"adjacent prefix", "/team/b/", "/teams", false, false, false},
+		{"exact descendant", "/else", "/team/b/child", true, false},
+		{"exact base", "/else", "/team/b", true, false},
+		{"prefix descendant", "/else", "/team/b/child", false, false},
+		{"same host descendant", "/else", "/team/b/child", true, true},
+		{"ancestor on another host", "/team", "/team/b/", false, false},
+		{"ancestor and alias on another host", "/team", "/team/b", false, false},
+		{"public child", "/else", "/team/b/", false, false},
+		{"public child on same host", "/team", "/team/b/", false, true},
+		{"unlisted child keeps direct service target", "/else", "/other", false, false},
+		{"published child and extra exact descendant", "/team/b/", "/team/b/child", true, false},
+		{"published child and extra descendant", "/team/b/", "/team/b/child", false, false},
+		{"adjacent exact", "/team/b/", "/team/beta/child", true, false},
+		{"adjacent prefix", "/team/b/", "/teams", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
@@ -387,8 +390,8 @@ func TestIngressConsidersSharedRoutesOnEachHostBeforeExpandingPrefixes(t *testin
 					t.Fatalf("additional rule changed: %v err=%v", rules, err)
 				}
 				front := generateFrontendConfig(cr, cfg)
-				if strings.Contains(front, "if { path /team/b/ }") != tc.preserve ||
-					strings.Contains(front, "if { path /team/b }") == tc.preserve {
+				if !strings.Contains(front, "if { path /team/b/ }") ||
+					strings.Contains(front, "if { path /team/b }") {
 					t.Fatalf("wrong path selection with %v: %s", port, front)
 				}
 				cr.Spec.MarkLogicGroups = []*marklogicv1.MarklogicGroups{b, a}
@@ -528,7 +531,7 @@ func TestAllDirectGroupsDoNotBindAnUnusedPathPort(t *testing.T) {
 	}
 }
 
-func TestEquivalentPrefixesKeepEachGroupExactlyOnce(t *testing.T) {
+func TestEquivalentIngressPrefixesKeepEachGroupOncePerLiteralPath(t *testing.T) {
 	cr := handlerHarness(t, withHAProxy(true)).context().MarklogicCluster
 	proxy := cr.Spec.HAProxy
 	proxy.PathBasedRouting = boolPtr(true)
@@ -539,11 +542,12 @@ func TestEquivalentPrefixesKeepEachGroupExactlyOnce(t *testing.T) {
 	cr.Spec.MarkLogicGroups = append(cr.Spec.MarkLogicGroups, other)
 	cfg := effectiveHAProxyListeners(cr)
 	rules, err := ingressRules(proxy, cfg)
-	if err != nil || len(rules) != 1 || len(cfg.BackendConfigMap) != 1 {
-		t.Fatalf("expected one equivalent route: rules=%v err=%v", rules, err)
+	if err != nil || len(rules) != 1 || len(cfg.BackendConfigMap) != 2 {
+		t.Fatalf("expected one Ingress prefix and two literal paths: rules=%v backends=%v err=%v", rules, cfg.BackendConfigMap, err)
 	}
-	for _, endpoints := range cfg.BackendConfigMap {
-		if len(endpoints) != 2 || endpoints[0].GroupName == endpoints[1].GroupName {
+	for _, path := range []string{"/team", "/team/"} {
+		endpoints := cfg.BackendConfigMap[pathListenerKey(8000, path)]
+		if len(endpoints) != 2 || endpoints[0].GroupName == endpoints[1].GroupName || endpoints[0].Path != path || endpoints[1].Path != path {
 			t.Fatalf("duplicate or dropped backend group: %+v", endpoints)
 		}
 	}

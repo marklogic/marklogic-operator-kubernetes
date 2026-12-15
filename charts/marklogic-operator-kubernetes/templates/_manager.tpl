@@ -1,14 +1,3 @@
-{{/* The manager and the reloader installer must use the same image by default.
-     Helm --set can parse numeric tags as integers, including zero. */}}
-{{- define "marklogic-operator-kubernetes.managerImage" -}}
-{{- $image := .Values.controllerManager.manager.image -}}
-{{- $tag := .Chart.AppVersion -}}
-{{- if ne $image.tag nil -}}
-  {{- $tag = toString $image.tag | default .Chart.AppVersion -}}
-{{- end -}}
-{{- printf "%s:%s" (toString $image.repository) $tag -}}
-{{- end -}}
-
 {{/* Return the same non-empty CSV for WATCH_NAMESPACE and the namespaced
      manager roles. Only the latter adds the implicit operator namespace. */}}
 {{- define "marklogic-operator-kubernetes.watchNamespaces" -}}

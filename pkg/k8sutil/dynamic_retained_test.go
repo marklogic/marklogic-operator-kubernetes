@@ -5,6 +5,7 @@ package k8sutil
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
@@ -154,21 +155,19 @@ func TestDynamicRetainedMembersDoNotBlockDesiredPod(t *testing.T) {
 					h.ml.members = original[1:]
 					wantCalls = 1
 				case "restart":
-					originalCleanup := DynamicPVCRestartCleanup
-					t.Cleanup(func() { DynamicPVCRestartCleanup = originalCleanup })
-					checks := 0
-					DynamicPVCRestartCleanup = func(_ *OperatorContext, pod *corev1.Pod) (bool, error) {
-						if pod.Name != "dynamic-0" {
-							t.Fatalf("attempted restart cleanup on retained Pod %s", pod.Name)
-						}
-						checks++
-						return checks == 2, nil
-					}
 					h.ml.members = original[1:]
-					if wait := reconcileMemberCleanupForTest(t, h); wait <= 0 || checks != 1 || calls != 0 || routed() {
-						t.Fatalf("restart cleanup lost or bypassed: wait=%s checks=%d init=%d", wait, checks, calls)
+					h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) {
+						t.Fatal("requested a token for a previously registered PVC")
+						return "", nil
 					}
-					wantCalls = 1
+					for range 2 {
+						wait := reconcileMemberCleanupForTest(t, h)
+						s := h.group().Status.Dynamic
+						if wait <= 0 || calls != 0 || routed() || s.ReadyReplicas != 0 || s.Phase != dynamicPhaseDegraded || !strings.Contains(s.Message, "Progress Support") {
+							t.Fatalf("expected safe PVC recovery pause: wait=%s init=%d status=%+v", wait, calls, s)
+						}
+					}
+					h.ml.members = original
 				}
 				for range 3 {
 					wait := reconcileMemberCleanupForTest(t, h)

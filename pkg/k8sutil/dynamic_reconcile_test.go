@@ -679,45 +679,6 @@ func TestRemoveDynamicHostWithClusterFallbackRetriesResolvedClusterName(t *testi
 	}
 }
 
-func TestDynamicPVCRestartCleanupJobNameAddsOrdinalAndHashWhenTruncated(t *testing.T) {
-	groupName := "dynamic-pool-with-an-extremely-long-name-that-will-force-job-name-truncation-and-needs-uniqueness"
-	podName := "dynamic-pool-with-an-extremely-long-name-that-will-force-job-name-truncation-and-needs-uniqueness-12"
-
-	name := dynamicPVCRestartCleanupJobName(groupName, podName)
-	if len(name) > 63 {
-		t.Fatalf("expected name length <= 63, got %d (%s)", len(name), name)
-	}
-	if !strings.Contains(name, "-12-") {
-		t.Fatalf("expected ordinal-preserving suffix in truncated name, got %s", name)
-	}
-
-	segments := strings.Split(name, "-")
-	if len(segments) < 2 {
-		t.Fatalf("expected hashed suffix segments in name, got %s", name)
-	}
-	hashPart := segments[len(segments)-1]
-	if len(hashPart) != 8 {
-		t.Fatalf("expected 8-char hash suffix, got %q in %s", hashPart, name)
-	}
-}
-
-func TestDynamicPVCRestartCleanupJobNameIsUniqueAcrossPodOrdinals(t *testing.T) {
-	groupName := "dynamic-group-with-a-very-long-name-that-forces-truncation-in-cleanup-job-name-generation"
-	podZero := "dynamic-group-with-a-very-long-name-that-forces-truncation-in-cleanup-job-name-generation-0"
-	podOne := "dynamic-group-with-a-very-long-name-that-forces-truncation-in-cleanup-job-name-generation-1"
-
-	nameZero := dynamicPVCRestartCleanupJobName(groupName, podZero)
-	nameOne := dynamicPVCRestartCleanupJobName(groupName, podOne)
-	if nameZero == nameOne {
-		t.Fatalf("expected unique job names for different pods, got %s", nameZero)
-	}
-
-	nameZeroRepeat := dynamicPVCRestartCleanupJobName(groupName, podZero)
-	if nameZero != nameZeroRepeat {
-		t.Fatalf("expected deterministic naming for same input, got %s and %s", nameZero, nameZeroRepeat)
-	}
-}
-
 func TestIsValidDynamicTokenDuration(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -1704,7 +1665,7 @@ func TestRestartRecoveryPreservesLeftoverOwnershipAfterRemovalFails(t *testing.T
 }
 
 func joinDynamicPodForTest(oc *OperatorContext, management mlmanage.Client, cluster, group, fqdn string) (mlmanage.GroupHost, error) {
-	return oc.joinDynamicPod(management, cluster, group, fqdn, "PT15M", nil, func(token string) error {
+	return oc.joinDynamicPod(management, cluster, group, fqdn, "PT15M", func(token string) error {
 		return management.JoinDynamicHost(oc.Ctx, fqdn, "", token)
 	})
 }
@@ -1946,86 +1907,56 @@ func TestRestartRecoveryDoesNotSendInitForPodReplacedDuringTokenRequest(t *testi
 }
 
 func TestPVCInitRechecksPodAfterTokenRequest(t *testing.T) {
-	for _, restart := range []bool{false, true} {
-		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
-			const name = "dynamic-0"
-			var h *drainHarness
-			var recovery *pvcRecoveryTest
-			if restart {
-				recovery = newPVCRestartTest(t)
-				h = recovery.drainHarness
-				recovery.step(1, 0, 0)
-				recovery.complete()
-			} else {
-				h = newDrainHarness(t, 1, 1, true)
-				h.ml.members = nil
-			}
-			reconcile := func() error {
-				if !restart {
-					return runRecoveryLifecycleForTest(h)
-				}
-				_, err := recovery.reconcile()
-				return err
-			}
-			tokens, joins := 0, 0
-			h.ml.requestTokenFn = func(_, _, fqdn, _ string) (string, error) {
-				tokens++
-				if fqdn != drainPodFQDN(name) {
-					t.Fatalf("unexpected token host %s", fqdn)
-				}
-				if tokens == 1 {
-					// Same DNS name and IP, but a different Pod.
-					recreateDynamicPodForTest(t, h, "replacement", true, true)
-					return "stale", nil
-				}
-				return "fresh", nil
-			}
-			h.ml.joinFn = func(fqdn, token string) error {
-				joins++
-				if token != "fresh" || fqdn != drainPodFQDN(name) || h.ml.joinIP != "192.0.2.11" {
-					t.Errorf("init reached wrong target or used stale token: %s %s", fqdn, h.ml.joinIP)
-				}
-				host, _ := findDynamicHostStatusByPod(h.group().Status.Dynamic.Hosts, name)
-				if host.MemberPodUID != "replacement" || host.PendingInit != nil {
-					t.Errorf("unexpected PVC checkpoint: %+v", host)
-				}
-				h.ml.members = []mlmanage.GroupHost{{Name: fqdn, HostID: "4000", Online: true}}
-				return nil
-			}
-			var preparation *dynamicInitPreparationError
-			if err := reconcile(); !errors.As(err, &preparation) || joins != 0 || tokens != 1 {
-				t.Fatalf("obsolete observation must not send init: tokens=%d joins=%d err=%v", tokens, joins, err)
-			}
-			pod := makeDynamicPodReadyForTest(t, h)
-			pod.Status.PodIP = "192.0.2.11"
-			if err := h.client.Status().Update(t.Context(), pod); err != nil {
-				t.Fatal(err)
-			}
-			if restart {
-				recovery.attach()
-				recovery.step(1, 0, 0)
-				if tokens != 1 || joins != 0 {
-					t.Fatal("replacement reused the previous cleanup")
-				}
-				recovery.must(h.client.Delete(t.Context(), recovery.job())) // simulate TTL
-				recovery.step(2, 0, 0)
-				recovery.complete()
-			}
-			if err := reconcile(); err != nil {
-				t.Fatal(err)
-			}
-			// Reattaching an existing PVC member does not require another init.
-			recreateDynamicPodForTest(t, h, "reattached", true, true)
-			if err := reconcile(); err != nil {
-				t.Fatal(err)
-			}
-			status := h.group().Status.Dynamic
-			host, _ := findDynamicHostStatusByPod(status.Hosts, name)
-			if tokens != 2 || joins != 1 || len(h.ml.removed) != 0 || status.ReadyReplicas != 1 ||
-				host.MemberPodUID != "reattached" || host.HostID != "4000" || host.PendingInit != nil {
-				t.Fatalf("expected one join and retained PVC membership: tokens=%d joins=%d removed=%v host=%+v", tokens, joins, h.ml.removed, host)
-			}
-		})
+	const name = "dynamic-0"
+	h := newDrainHarness(t, 1, 1, true)
+	h.ml.members = nil
+	tokens, joins := 0, 0
+	h.ml.requestTokenFn = func(_, _, fqdn, _ string) (string, error) {
+		tokens++
+		if fqdn != drainPodFQDN(name) {
+			t.Fatalf("unexpected token host %s", fqdn)
+		}
+		if tokens == 1 {
+			// Same DNS name and IP, but a different Pod.
+			recreateDynamicPodForTest(t, h, "replacement", true, true)
+			return "stale", nil
+		}
+		return "fresh", nil
+	}
+	h.ml.joinFn = func(fqdn, token string) error {
+		joins++
+		if token != "fresh" || fqdn != drainPodFQDN(name) || h.ml.joinIP != "192.0.2.11" {
+			t.Errorf("init reached wrong target or used stale token: %s %s", fqdn, h.ml.joinIP)
+		}
+		host, _ := findDynamicHostStatusByPod(h.group().Status.Dynamic.Hosts, name)
+		if host.MemberPodUID != "replacement" || host.PendingInit != nil {
+			t.Errorf("unexpected PVC checkpoint: %+v", host)
+		}
+		h.ml.members = []mlmanage.GroupHost{{Name: fqdn, HostID: "4000", Online: true}}
+		return nil
+	}
+	var preparation *dynamicInitPreparationError
+	if err := runRecoveryLifecycleForTest(h); !errors.As(err, &preparation) || joins != 0 || tokens != 1 {
+		t.Fatalf("obsolete observation must not send init: tokens=%d joins=%d err=%v", tokens, joins, err)
+	}
+	pod := makeDynamicPodReadyForTest(t, h)
+	pod.Status.PodIP = "192.0.2.11"
+	if err := h.client.Status().Update(t.Context(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := runRecoveryLifecycleForTest(h); err != nil {
+		t.Fatal(err)
+	}
+	// Reattaching an existing PVC member does not require another init.
+	recreateDynamicPodForTest(t, h, "reattached", true, true)
+	if err := runRecoveryLifecycleForTest(h); err != nil {
+		t.Fatal(err)
+	}
+	status := h.group().Status.Dynamic
+	host, _ := findDynamicHostStatusByPod(status.Hosts, name)
+	if tokens != 2 || joins != 1 || len(h.ml.removed) != 0 || status.ReadyReplicas != 1 ||
+		host.MemberPodUID != "reattached" || host.HostID != "4000" || host.PendingInit != nil {
+		t.Fatalf("expected one join and retained PVC membership: tokens=%d joins=%d removed=%v host=%+v", tokens, joins, h.ml.removed, host)
 	}
 }
 

@@ -389,7 +389,7 @@ with open(deployment_file) as f:
     deployment = f.read()
 env = (
     '        - name: HAPROXY_RELOADER_IMAGE\n'
-    '          value: {{ .Values.controllerManager.manager.haproxyReloaderImage | default (include "marklogic-operator-kubernetes.managerImage" .) | quote }}\n'
+    '          value: {{ .Values.controllerManager.manager.haproxyReloaderImage | default (printf "%s:%s" .Values.controllerManager.manager.image.repository (.Values.controllerManager.manager.image.tag | default .Chart.AppVersion)) | quote }}\n'
 )
 if '- name: HAPROXY_RELOADER_IMAGE\n' in deployment:
     deployment, count = re.subn(
@@ -404,15 +404,6 @@ else:
     )
 if count != 1:
     sys.exit("manager env anchor not found")
-image = '        image: {{ include "marklogic-operator-kubernetes.managerImage" . | quote }}\n'
-if image not in deployment:
-    deployment, count = re.subn(
-        r'(?m)^        image: {{ \.Values\.controllerManager\.manager\.image\.repository }}:'
-        r'{{ \.Values\.controllerManager\.manager\.image\.tag\s+\| default \.Chart\.AppVersion }}\n',
-        image, deployment, count=1,
-    )
-    if count != 1:
-        sys.exit("manager image anchor not found")
 with open(deployment_file, 'w') as f:
     f.write(deployment)
 PYEOF

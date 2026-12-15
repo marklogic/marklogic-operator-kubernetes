@@ -5761,31 +5761,6 @@ spec:
                             PodUID identifies the pod instance this entry was last recorded for, so a recreated pod
                             with the same name can be told apart.
                           type: string
-                        pvcCleanup:
-                          description: |-
-                            PVCCleanup binds one membership loss to the cleanup of this Pod's retained data.
-                            A confirmed membership ends that recovery, even if the Job still exists.
-                          properties:
-                            claimUID:
-                              type: string
-                            interrupted:
-                              description: Interrupted prevents a late completion
-                                from authorizing another recovery.
-                              type: boolean
-                            jobUID:
-                              type: string
-                            statefulSetUID:
-                              type: string
-                            volumeName:
-                              type: string
-                            volumeUID:
-                              type: string
-                          required:
-                          - claimUID
-                          - statefulSetUID
-                          - volumeName
-                          - volumeUID
-                          type: object
                         removalAttempts:
                           description: |-
                             RemovalAttempts counts dispatch attempts for the stale member identified by HostID,

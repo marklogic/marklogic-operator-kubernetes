@@ -145,26 +145,12 @@ func (t *transactionState) settle(phaseKey, transaction string, report *PodStatu
 	}
 }
 
-// reloadRetry throttles repeat attempts for one failing operation.
-type reloadRetry struct {
+// idleState throttles re-applying a committed configuration that keeps failing.
+type idleState struct {
 	err      string
 	failedID string
 	retryAt  time.Time
 	backoff  time.Duration
-}
-
-func (r *reloadRetry) waiting(id string) bool {
-	if id != r.failedID {
-		*r = reloadRetry{}
-		return false
-	}
-	return time.Now().Before(r.retryAt)
-}
-
-func (r *reloadRetry) failed(id, message string) {
-	r.err = message
-	r.backoff = nextIdleBackoff(r.backoff)
-	r.failedID, r.retryAt = id, time.Now().Add(r.backoff)
 }
 
 type watcher struct {
@@ -178,9 +164,7 @@ type watcher struct {
 	boot      *BootWatcher
 	log       errorLog
 	tx        transactionState
-	idle      reloadRetry
-	recovery  reloadRetry
-	rollback  reloadRetry
+	idle      idleState
 
 	workerPID, oldWorkers int
 	observedAt            *time.Time
@@ -243,10 +227,9 @@ func WatchWith(ctx context.Context, r Reloader, cfg WatchConfig) error {
 // iterate is one pass of the loop. It returns an error only when the context has ended.
 func (w *watcher) iterate(ctx context.Context) error {
 	w.heartbeat()
-	w.checkRestart()
-	// Apply also calls Recover. Do not bypass the recovery delay through
-	// another transaction or acknowledge a worker whose state is uncertain.
 	if !w.recoverInterrupted(ctx) {
+		// The files can match while the worker still serves the failed
+		// candidate. Do not acknowledge it or report a successful drain.
 		return ctx.Err()
 	}
 	w.observeHAProxy(ctx)
@@ -280,23 +263,19 @@ func (w *watcher) heartbeat() {
 // activation, so a running but unready HAProxy regains a current worker without the
 // operator's help.
 func (w *watcher) recoverInterrupted(ctx context.Context) bool {
-	if w.recovery.waiting("recover") {
-		return false
-	}
 	err := w.r.WithLock(ctx, func() error {
 		opCtx, cancel := context.WithTimeout(ctx, 2*Timeout)
 		defer cancel()
 		return w.r.Recover(opCtx)
 	})
-	// Missing startup files are normal before initialization. A missing
-	// CLI socket during an actual restore must still back off.
+	// Startup can precede the first config. A missing CLI socket during
+	// an actual restore is a failed reload, even if the file was restored.
 	var pathErr *os.PathError
-	if err == nil || (errors.As(err, &pathErr) && errors.Is(err, os.ErrNotExist) && (pathErr.Path == w.r.path("committed.cfg") || pathErr.Path == w.r.path("active.cfg"))) {
+	if err == nil || (errors.As(err, &pathErr) && errors.Is(err, os.ErrNotExist) &&
+		(pathErr.Path == w.r.path("committed.cfg") || pathErr.Path == w.r.path("active.cfg"))) {
 		w.log.clear("recover")
-		w.recovery = reloadRetry{}
 		return true
 	}
-	w.recovery.failed("recover", err.Error())
 	w.log.report("recover", err, "recovering interrupted reload")
 	return false
 }
@@ -313,16 +292,11 @@ func (w *watcher) observeHAProxy(ctx context.Context) {
 		w.processError = err.Error()
 		w.log.report("processes", err, "observing HAProxy workers")
 	}
-	w.checkRestart()
-}
-
-func (w *watcher) checkRestart() {
 	// Only a container restart justifies processing a transaction again. A new worker PID
 	// is what every reload produces, including a failed activation, and treating it as a
 	// restart re-runs that failing activation in a loop.
 	if w.boot.Restarted(w.r) {
 		w.tx.forget()
-		w.recovery, w.rollback, w.idle = reloadRetry{}, reloadRetry{}, reloadRetry{}
 		w.steady.last = ""
 	}
 }
@@ -331,14 +305,19 @@ func (w *watcher) checkRestart() {
 // example after a restart) and reports what the pod actually runs.
 func (w *watcher) convergeIdle(ctx context.Context, c candidate) {
 	id := c.transaction + ":" + c.hash
-	if !w.idle.waiting(id) {
+	if id != w.idle.failedID || !time.Now().Before(w.idle.retryAt) {
 		err := w.r.WithLock(ctx, func() error { return reconcileIdle(ctx, w.r, c) })
 		if err != nil && ctx.Err() == nil {
 			w.log.report("idle", err, "applying committed configuration")
-			w.idle.failed(id, err.Error())
+			w.idle.err = err.Error()
+			if id != w.idle.failedID {
+				w.idle.backoff = 0
+			}
+			w.idle.backoff = nextIdleBackoff(w.idle.backoff)
+			w.idle.failedID, w.idle.retryAt = id, time.Now().Add(w.idle.backoff)
 		} else {
 			w.log.clear("idle")
-			w.idle = reloadRetry{}
+			w.idle = idleState{}
 		}
 	}
 	w.observeHAProxy(ctx)
@@ -356,9 +335,6 @@ func (w *watcher) convergeIdle(ctx context.Context, c candidate) {
 // processTransaction acts on the candidate's phase once and reports the outcome.
 func (w *watcher) processTransaction(ctx context.Context, c candidate) {
 	phaseKey := c.transaction + ":" + c.phase
-	if w.rollback.waiting(phaseKey) {
-		return
-	}
 	if phaseKey == w.tx.retryPhase {
 		w.deliverPendingReport(ctx)
 		return
@@ -371,11 +347,6 @@ func (w *watcher) processTransaction(ctx context.Context, c candidate) {
 		return nil
 	}); err != nil && ctx.Err() == nil {
 		logf("haproxy-reloader: acquiring reload lock: %v", err)
-	}
-	if report != nil && report.Phase == "rollback-failed" {
-		w.rollback.failed(phaseKey, report.Message)
-	} else if report != nil {
-		w.rollback = reloadRetry{}
 	}
 	reportFailed := w.publish(ctx, report)
 	w.tx.settle(phaseKey, c.transaction, report, done, reportFailed)

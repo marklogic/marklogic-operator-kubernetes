@@ -4,7 +4,6 @@ package k8sutil
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -31,9 +30,18 @@ var NewDynamicManagementClient = func(opts mlmanage.ClientOptions) mlmanage.Clie
 	return mlmanage.NewClient(opts)
 }
 
+// DynamicPVCRestartCleanupFunc is retained for source compatibility with 1.3.1.
+//
+// Deprecated: Automatic cleanup of retained dynamic host data is disabled.
 type DynamicPVCRestartCleanupFunc func(oc *OperatorContext, pod *corev1.Pod) (bool, error)
 
-var DynamicPVCRestartCleanup DynamicPVCRestartCleanupFunc = defaultDynamicPVCRestartCleanup
+// DynamicPVCRestartCleanup is retained for source compatibility with 1.3.1.
+// Reconciliation never consults this variable, including when it is overridden.
+//
+// Deprecated: Preserve the PVC and contact Progress Support if registration is lost.
+var DynamicPVCRestartCleanup DynamicPVCRestartCleanupFunc = func(*OperatorContext, *corev1.Pod) (bool, error) {
+	return false, errors.New("automatic PVC cleanup is disabled. Preserve the PVC and contact Progress Support")
+}
 
 const (
 	dynamicPhasePending     = "Pending"
@@ -73,7 +81,6 @@ const (
 	minimumSupportedMarkLogicVersion = 12
 	dynamicJoinRetryBudget           = int32(3)
 	dynamicRemoveRetryBudget         = int32(3)
-	dynamicRestartCleanupRetryBudget = int32(3)
 	dynamicJoinRequeueSeconds        = 2
 	dynamicPodStartupTimeoutMessage  = "pod did not reach local readiness before startup timeout"
 )
@@ -419,7 +426,7 @@ func (oc *OperatorContext) reconcileDynamicLifecycle(groupClient mlmanage.Client
 		previousHosts = oc.MarklogicGroup.Status.Dynamic.Hosts
 	}
 	hostStatuses, localReadyReplicas, readyReplicas, joinCandidates := oc.buildDynamicHostStatuses(pods, members, previousHosts)
-	if step := oc.checkInterruptedPVCCleanup(pods, members, previousHosts, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas); step.Completed() {
+	if step := oc.checkPVCInitSafety(pods, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas); step.Completed() {
 		return step
 	}
 	hostStatuses = pruneRemovedHostStatuses(hostStatuses, pods, members)
@@ -988,6 +995,21 @@ func isDynamicRestartRecoveryExpectedHost(host marklogicv1.DynamicHostStatus) bo
 }
 
 func (oc *OperatorContext) reconcileDynamicRestartRecovery(groupClient mlmanage.Client, clusterName, groupName, tokenDuration string, desiredReplicas int32, pods []corev1.Pod, members []mlmanage.GroupHost, hostStatuses []marklogicv1.DynamicHostStatus, localReadyReplicas, readyReplicas int32, restartCandidates, joinCandidates []corev1.Pod) result.ReconcileResult {
+	// Only an ephemeral data directory may be reinitialized automatically.
+	if isDynamicPVCBacked(oc.MarklogicGroup) {
+		fresh, err := oc.independentPVCJoin(pods, restartCandidates, hostStatuses, joinCandidates, members)
+		message := pvcRecoveryMessage(restartCandidates[0].Name)
+		if err != nil {
+			message += fmt.Sprintf(" Cannot verify another PVC join: %v", err)
+		}
+		if err := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonClusterRestart, message, true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
+			return result.Error(err)
+		}
+		if fresh == nil {
+			return result.RequeueSoon(pvcRecoveryRecheckSeconds)
+		}
+		return oc.reconcileDynamicJoinCandidate(groupClient, clusterName, groupName, tokenDuration, desiredReplicas, pods, hostStatuses, localReadyReplicas, readyReplicas, *fresh, restartCandidates[0].Name)
+	}
 	for _, candidate := range restartCandidates {
 		if dynamicHostPendingInit(hostStatuses, candidate) != nil {
 			continue
@@ -1005,7 +1027,7 @@ func (oc *OperatorContext) reconcileDynamicRestartRecovery(groupClient mlmanage.
 	// The pre-dispatch checkpoint suppresses retries, including after a
 	// leader change. Only a recorded transport failure after possible
 	// dispatch may trigger recreation on a later, still-empty read.
-	if pending := dynamicHostPendingInit(hostStatuses, pod); pending != nil && !isDynamicPVCBacked(oc.MarklogicGroup) {
+	if pending := dynamicHostPendingInit(hostStatuses, pod); pending != nil {
 		if wait := time.Until(pending.RecheckAfter.Time); wait > 0 {
 			return result.RequeueSoon(int(math.Ceil(wait.Seconds())))
 		}
@@ -1014,67 +1036,16 @@ func (oc *OperatorContext) reconcileDynamicRestartRecovery(groupClient mlmanage.
 		}
 	}
 
-	if isDynamicPVCBacked(oc.MarklogicGroup) {
-		waiting := func() error {
-			return oc.setDynamicStatusDetailed(dynamicPhaseReconciling, dynamicReasonClusterRestart, fmt.Sprintf("waiting for retained pvc cleanup for %s", pod.Name), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses)
-		}
-		// Withdraw the previous membership even if an older CRD rejects
-		// the subsequent cleanup checkpoint.
-		status := oc.MarklogicGroup.Status.Dynamic
-		if status != nil {
-			if previous, ok := findDynamicHostStatusByPod(status.Hosts, pod.Name); ok &&
-				(isDynamicHostMembershipState(previous.State) || previous.State == dynamicHostStateFailed) {
-				if err := waiting(); err != nil {
-					return result.Error(err)
-				}
-			}
-		}
-		cleaned, cleanupErr := oc.reconcilePVCCleanup(groupClient, groupName, &pod, hostStatuses, waiting)
-		var preparation *dynamicInitPreparationError
-		if errors.As(cleanupErr, &preparation) {
-			return result.Error(oc.preservePVCCleanupRevocations(oc.MarklogicGroup, hostStatuses, preparation))
-		}
-		if errors.Is(cleanupErr, errPVCCleanupMemberReturned) {
-			return oc.discardPVCCleanup(pod.Name, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas, cleanupErr)
-		}
-		if cleanupErr != nil {
-			if errors.Is(cleanupErr, errPVCCleanupUnknownHost) || errors.Is(cleanupErr, errPVCCleanupReadDenied) {
-				fresh, err := oc.independentPVCJoin(pods, restartCandidates, status, hostStatuses, joinCandidates, members)
-				if err != nil {
-					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("cannot verify another PVC join: %w", err))
-				} else if fresh != nil {
-					// Preserve the old host's diagnostic and budget even while
-					// a completely independent Pod makes progress.
-					blocked := oc.handleDynamicRestartCleanupFailure(hostStatuses, pod.Name, hostFQDN, hostID, desiredReplicas, localReadyReplicas, readyReplicas, cleanupErr)
-					if _, err := blocked.Output(); err != nil {
-						return blocked
-					}
-					return oc.reconcileDynamicJoinCandidate(groupClient, clusterName, groupName, tokenDuration, desiredReplicas, pods, hostStatuses, localReadyReplicas, readyReplicas, *fresh, pod.Name)
-				}
-			}
-			return oc.handleDynamicRestartCleanupFailure(hostStatuses, pod.Name, hostFQDN, hostID, desiredReplicas, localReadyReplicas, readyReplicas, cleanupErr)
-		}
-		if !cleaned {
-			if err := waiting(); err != nil {
-				return result.Error(err)
-			}
-			return result.RequeueSoon(dynamicJoinRequeueSeconds)
-		}
-	}
-
 	currentAttempts := incrementDynamicHostAttempts(hostStatuses, pod.Name) + 1
 	hostStatuses = setDynamicHostStatus(hostStatuses, pod.Name, hostFQDN, dynamicHostStateRejoining, "rejoining host after restart membership loss", hostID, currentAttempts)
-	joinedHost, err := oc.joinDynamicPod(groupClient, clusterName, groupName, hostFQDN, tokenDuration, hostStatuses, oc.dynamicInitDispatch(groupClient, pod, hostFQDN, hostStatuses, func() error {
+	joinedHost, err := oc.joinDynamicPod(groupClient, clusterName, groupName, hostFQDN, tokenDuration, oc.dynamicInitDispatch(groupClient, pod, hostFQDN, hostStatuses, func() error {
 		return oc.setDynamicStatusDetailed(dynamicPhaseReconciling, dynamicReasonClusterRestart, fmt.Sprintf("rejoining %s after restart membership loss", pod.Name), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses)
 	}))
-	if errors.Is(err, errPVCCleanupMemberReturned) {
-		return oc.discardPVCCleanup(pod.Name, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas, err)
-	}
 	var preparationErr *dynamicInitPreparationError
 	if errors.As(err, &preparationErr) {
-		return result.Error(oc.preservePVCCleanupRevocations(oc.MarklogicGroup, hostStatuses, preparationErr))
+		return result.Error(preparationErr)
 	}
-	if err != nil && !isDynamicPVCBacked(oc.MarklogicGroup) && isDynamicHostInitError(err) && !isPermanentAuthError(err) {
+	if err != nil && isDynamicHostInitError(err) && !isPermanentAuthError(err) {
 		// A failed init may still have taken effect, so membership decides what happens next.
 		observed, listErr := groupClient.ListGroupHosts(oc.Ctx, groupName)
 		member, joined, verifyErr := verifiedGroupHostForPod(pod.Name, hostFQDN, observed)
@@ -1107,9 +1078,6 @@ func (oc *OperatorContext) reconcileDynamicRestartRecovery(groupClient mlmanage.
 	}
 	members, member, err := oc.refreshDynamicJoin(groupClient, groupName, hostFQDN, joinedHost, hostStatuses)
 	if err != nil {
-		if isDynamicPVCBacked(oc.MarklogicGroup) {
-			return oc.discardPVCCleanup(pod.Name, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas, err)
-		}
 		return oc.handleDynamicRestartJoinFailure(hostStatuses, pod.Name, hostFQDN, hostID, desiredReplicas, localReadyReplicas, readyReplicas, err)
 	}
 
@@ -1119,10 +1087,6 @@ func (oc *OperatorContext) reconcileDynamicRestartRecovery(groupClient mlmanage.
 	previous := hostStatuses
 	hostStatuses, localReadyReplicas, readyReplicas, _ = oc.buildDynamicHostStatuses(pods, members, previous)
 	hostStatuses = setDynamicHostStatus(hostStatuses, pod.Name, hostFQDN, dynamicHostStateRejoined, "", member.HostID, 0)
-	if step := oc.checkInterruptedPVCCleanup(pods, members, previous, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas); step.Completed() {
-		return step
-	}
-
 	remainingRestartCandidates := oc.dynamicRestartRecoveryCandidates(pods, members, hostStatuses)
 	if len(remainingRestartCandidates) == 0 && desiredReplicas <= readyReplicas {
 		phase := dynamicPhaseIdle
@@ -1282,47 +1246,11 @@ func (oc *OperatorContext) recreateStaleEmptyDirPod(pod *corev1.Pod, hostStatuse
 	return result.RequeueSoon(dynamicJoinRequeueSeconds)
 }
 
-func (oc *OperatorContext) handleDynamicRestartCleanupFailure(hostStatuses []marklogicv1.DynamicHostStatus, podName, hostFQDN, hostID string, desiredReplicas, localReadyReplicas, readyReplicas int32, cleanupErr error) result.ReconcileResult {
-	attempts := incrementDynamicHostAttempts(hostStatuses, podName) + 1
-	message := fmt.Sprintf("restart recovery pvc cleanup failed for %s: %v", podName, cleanupErr)
-	if apierrors.IsForbidden(cleanupErr) || errors.Is(cleanupErr, errPVCCleanupUnknownHost) {
-		// Access or membership may recover without a Kubernetes event.
-		// Do not turn an unknown former member into a first join by
-		// exhausting the retry budget and then replacing its Pod.
-		hostStatuses = setDynamicHostStatus(hostStatuses, podName, hostFQDN, dynamicHostStateRejoinPending, message, hostID, attempts-1)
-		if err := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonClusterRestart, message, true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
-			return result.Error(err)
-		}
-		return result.RequeueSoon(pvcRecoveryRecheckSeconds)
-	}
-
-	if attempts >= dynamicRestartCleanupRetryBudget {
-		hostStatuses = setDynamicHostStatus(hostStatuses, podName, hostFQDN, dynamicHostStateFailed, fmt.Sprintf("retry budget exhausted while cleaning retained pvc state for %s: %v", podName, cleanupErr), hostID, attempts)
-		if err := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonRetryBudgetExceeded, fmt.Sprintf("retry budget exhausted while cleaning retained pvc state for %s", podName), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
-			return result.Error(err)
-		}
-		return result.RequeueSoon(dynamicJoinRequeueSeconds)
-	}
-
-	hostStatuses = setDynamicHostStatus(hostStatuses, podName, hostFQDN, dynamicHostStateRejoinPending, message, hostID, attempts)
-	if err := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonClusterRestart, message, true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
-		return result.Error(err)
-	}
-	return result.RequeueSoon(dynamicJoinRequeueSeconds)
-}
-
 func (oc *OperatorContext) handleDynamicRestartJoinFailure(hostStatuses []marklogicv1.DynamicHostStatus, podName, hostFQDN, hostID string, desiredReplicas, localReadyReplicas, readyReplicas int32, joinErr error) result.ReconcileResult {
 	attempts := incrementDynamicHostAttempts(hostStatuses, podName)
 	message := fmt.Sprintf("restart recovery rejoin failed for %s: %v", podName, joinErr)
 
 	host, _ := findDynamicHostStatusByPod(hostStatuses, podName)
-	if host.PVCCleanup != nil && host.State == dynamicHostStateInitUncertain {
-		if err := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonClusterRestart, message, true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
-			return result.Error(err)
-		}
-		return result.RequeueSoon(dynamicJoinRequeueSeconds)
-	}
-
 	if isPermanentAuthError(joinErr) {
 		hostStatuses = setDynamicHostStatus(hostStatuses, podName, hostFQDN, dynamicHostStateFailed, message, hostID, attempts)
 		if err := oc.setDynamicStatusDetailed(dynamicPhaseFailed, dynamicReasonJoinFailed, message, true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
@@ -1406,7 +1334,7 @@ func (oc *OperatorContext) writeDynamicStatus(phase, reason, message string, boo
 		if hosts[i].PendingInit != nil && hosts[i].IdentityHistory == nil {
 			hosts[i].IdentityHistory = &marklogicv1.DynamicHostIdentityHistory{}
 		}
-		if (hosts[i].IdentityHistory != nil || hosts[i].PVCCleanup != nil) && len(statusOptions) == 0 {
+		if hosts[i].IdentityHistory != nil && len(statusOptions) == 0 {
 			statusOptions = append(statusOptions, client.FieldValidation(metav1.FieldValidationStrict))
 		}
 	}
@@ -1447,10 +1375,15 @@ func (oc *OperatorContext) writeDynamicStatus(phase, reason, message string, boo
 	oc.MarklogicGroup.Status.Dynamic = next
 	expectedDrain := drain.DeepCopy()
 	if err := oc.Client.Status().Patch(oc.Ctx, oc.MarklogicGroup, patch, statusOptions...); err != nil {
+		if !drainChanged && retryPVCStatusWrite(err) {
+			if holdErr := oc.preserveNewPVCHolds(observed, hosts); holdErr != nil {
+				return errors.Join(err, holdErr)
+			}
+		}
 		if len(statusOptions) != 0 {
 			err = dynamicCheckpointError(err)
 		}
-		return oc.preservePVCCleanupRevocations(observed, next.Hosts, err)
+		return err
 	}
 	if oc.MarklogicGroup.UID != observed.UID {
 		*oc.MarklogicGroup = *observed
@@ -1659,7 +1592,6 @@ func dynamicHostEquivalentWithoutTimestamp(left, right marklogicv1.DynamicHostSt
 		left.RemovalAttempts == right.RemovalAttempts &&
 		reflect.DeepEqual(left.PendingInit, right.PendingInit) &&
 		reflect.DeepEqual(left.IdentityHistory, right.IdentityHistory) &&
-		reflect.DeepEqual(left.PVCCleanup, right.PVCCleanup) &&
 		left.Hostname == right.Hostname &&
 		left.HostID == right.HostID &&
 		left.State == right.State &&
@@ -1972,7 +1904,7 @@ func (oc *OperatorContext) reconcileDynamicScaleUp(groupClient mlmanage.Client, 
 		previousHosts = oc.MarklogicGroup.Status.Dynamic.Hosts
 	}
 	hostStatuses, localReadyReplicas, readyReplicas, joinCandidates := oc.buildDynamicHostStatuses(pods, members, previousHosts)
-	if step := oc.checkInterruptedPVCCleanup(pods, members, previousHosts, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas); step.Completed() {
+	if step := oc.checkPVCInitSafety(pods, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas); step.Completed() {
 		return step
 	}
 	hostStatuses = markDynamicPodStartupTimeouts(oc.MarklogicGroup, pods, hostStatuses, members, time.Now())
@@ -2022,15 +1954,31 @@ func (oc *OperatorContext) reconcileDynamicScaleUp(groupClient mlmanage.Client, 
 }
 
 func (oc *OperatorContext) reconcileDynamicJoinCandidate(groupClient mlmanage.Client, clusterName, groupName, tokenDuration string, desiredReplicas int32, pods []corev1.Pod, hostStatuses []marklogicv1.DynamicHostStatus, localReadyReplicas, readyReplicas int32, pod corev1.Pod, blockedPVC string) result.ReconcileResult {
+	// Missing or ambiguous registrations may have no ready Pod eligible
+	// for restart recovery. Do not bypass the independent volume check.
+	if blockedPVC == "" && isDynamicPVCBacked(oc.MarklogicGroup) {
+		for _, h := range hostStatuses {
+			if h.State == dynamicHostStateRejoinPending && podOrdinal(h.PodName) < int(desiredReplicas) {
+				return oc.pausePVCRecovery(pvcRecoveryMessage(h.PodName), hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas)
+			}
+		}
+	}
 	hostFQDN := dynamicPodFQDN(oc.MarklogicGroup, pod.Name)
 	currentAttempts := incrementDynamicHostAttempts(hostStatuses, pod.Name)
 	hostStatuses = setPendingJoinStatus(hostStatuses, pod.Name, hostFQDN, dynamicHostStateJoining, "joining host with dynamic token", currentAttempts)
-	joinedHost, err := oc.joinDynamicPod(groupClient, clusterName, groupName, hostFQDN, tokenDuration, hostStatuses, oc.dynamicInitDispatch(groupClient, pod, hostFQDN, hostStatuses, func() error {
+	joinedHost, err := oc.joinDynamicPod(groupClient, clusterName, groupName, hostFQDN, tokenDuration, oc.dynamicInitDispatch(groupClient, pod, hostFQDN, hostStatuses, func() error {
 		return oc.setDynamicStatusDetailed(dynamicPhaseReconciling, "", fmt.Sprintf("joining %s into dynamic group", pod.Name), true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses)
 	}))
+	if errors.Is(err, errLegacyPVCWriter) {
+		// Record the observed overlap even if the writer disappears
+		// before the next pass. Its departure cannot authorize init.
+		message := legacyPVCWriterMessage(pod.Name)
+		hostStatuses = setDynamicHostStatus(hostStatuses, pod.Name, hostFQDN, dynamicHostStateRejoinPending, message, "", currentAttempts)
+		return oc.pausePVCRecovery(message, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas)
+	}
 	var preparationErr *dynamicInitPreparationError
 	if errors.As(err, &preparationErr) {
-		return result.Error(oc.preservePVCCleanupRevocations(oc.MarklogicGroup, hostStatuses, preparationErr))
+		return result.Error(preparationErr)
 	}
 	if err != nil {
 		step := oc.handleDynamicJoinFailure(hostStatuses, pod.Name, hostFQDN, desiredReplicas, localReadyReplicas, readyReplicas, err)
@@ -2044,7 +1992,9 @@ func (oc *OperatorContext) reconcileDynamicJoinCandidate(groupClient mlmanage.Cl
 	members, member, err := oc.refreshDynamicJoin(groupClient, groupName, hostFQDN, joinedHost, hostStatuses)
 	if err != nil {
 		if isDynamicPVCBacked(oc.MarklogicGroup) {
-			return oc.discardPVCCleanup(pod.Name, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas, err)
+			message := pvcRecoveryMessage(pod.Name)
+			hostStatuses = setDynamicHostStatus(hostStatuses, pod.Name, hostFQDN, dynamicHostStateRejoinPending, message, joinedHost.HostID, 0)
+			return oc.pausePVCRecovery(message, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas)
 		}
 		return oc.handleDynamicJoinFailure(hostStatuses, pod.Name, hostFQDN, desiredReplicas, localReadyReplicas, readyReplicas, err)
 	}
@@ -2055,15 +2005,12 @@ func (oc *OperatorContext) reconcileDynamicJoinCandidate(groupClient mlmanage.Cl
 	previous := hostStatuses
 	hostStatuses, localReadyReplicas, readyReplicas, _ = oc.buildDynamicHostStatuses(pods, members, previous)
 	hostStatuses = setDynamicHostStatus(hostStatuses, pod.Name, hostFQDN, dynamicHostStateJoined, "", member.HostID, 0)
-	if step := oc.checkInterruptedPVCCleanup(pods, members, previous, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas); step.Completed() {
+	if step := oc.checkPVCInitSafety(pods, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas); step.Completed() {
 		return step
 	}
 	if blockedPVC != "" {
 		if h, ok := findDynamicHostStatusByPod(hostStatuses, blockedPVC); ok && h.State == dynamicHostStateRejoinPending {
-			if err := oc.setDynamicStatusDetailed(dynamicPhaseDegraded, dynamicReasonClusterRestart, h.Message, true, true, true, desiredReplicas, localReadyReplicas, readyReplicas, hostStatuses); err != nil {
-				return result.Error(err)
-			}
-			return result.RequeueSoon(pvcRecoveryRecheckSeconds)
+			return oc.pausePVCRecovery(h.Message, hostStatuses, desiredReplicas, localReadyReplicas, readyReplicas)
 		}
 	}
 
@@ -2187,7 +2134,7 @@ func (oc *OperatorContext) handleDynamicRemoveFailure(hostStatuses []marklogicv1
 	return result.Done()
 }
 
-func (oc *OperatorContext) joinDynamicPod(groupClient mlmanage.Client, clusterName, groupName, hostFQDN, tokenDuration string, hosts []marklogicv1.DynamicHostStatus, dispatch func(string) error) (mlmanage.GroupHost, error) {
+func (oc *OperatorContext) joinDynamicPod(groupClient mlmanage.Client, clusterName, groupName, hostFQDN, tokenDuration string, dispatch func(string) error) (mlmanage.GroupHost, error) {
 	effectiveClusterName := clusterName
 	token, tokenHost, err := oc.requestDynamicTokenWithHostFallback(groupClient, effectiveClusterName, groupName, hostFQDN, tokenDuration)
 	if err != nil && isNoSuchClusterManagementError(err) {
@@ -2218,7 +2165,7 @@ func (oc *OperatorContext) joinDynamicPod(groupClient mlmanage.Client, clusterNa
 		return mlmanage.GroupHost{}, err
 	}
 
-	members, err := oc.listDynamicJoinMembers(groupClient, groupName, hostnameToPodName(hostFQDN), hosts)
+	members, err := groupClient.ListGroupHosts(oc.Ctx, groupName)
 	if err != nil {
 		return mlmanage.GroupHost{}, err
 	}
@@ -2238,13 +2185,12 @@ func (oc *OperatorContext) refreshDynamicJoin(groupClient mlmanage.Client, group
 	if pvc {
 		for i := range hosts {
 			if hosts[i].PodName == name {
-				hosts[i].PVCCleanup = nil
 				hosts[i].HostID = joined.HostID
 				break
 			}
 		}
 	}
-	members, err := oc.listDynamicJoinMembers(groupClient, groupName, name, hosts)
+	members, err := groupClient.ListGroupHosts(oc.Ctx, groupName)
 	if err != nil {
 		return nil, mlmanage.GroupHost{}, err
 	}
@@ -2401,6 +2347,7 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 				hostStatus.State = dynamicHostStatePending
 				hostStatus.Message = verifyErr.Error()
 			}
+			rememberPVCConflict(oc.MarklogicGroup, &hostStatus, pod.Name, members)
 			statuses = append(statuses, hostStatus)
 			statusSeen[pod.Name] = true
 			continue
@@ -2412,8 +2359,6 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			hostStatus.MemberPodUID = previousStatus.MemberPodUID
 			if emptyDir {
 				hostStatus.IdentityHistory = previousStatus.IdentityHistory.DeepCopy()
-			} else if !memberFound && previousStatus.PodUID == string(pod.UID) {
-				hostStatus.PVCCleanup = previousStatus.PVCCleanup.DeepCopy()
 			}
 			// A 1.3.x record may only identify the old instance by time.
 			// Preserve that evidence even when the first membership read is
@@ -2495,10 +2440,10 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 					replaceUnresolvedHostID(&hostStatus, previousStatus, member.HostID)
 				}
 			}
-			// A timed-out member is withheld from HAProxy. Keep the
-			// readiness shortfall so reconciliation explicitly retries
-			// while the owner or ID still needs confirmation.
-			if locallyReady && !identityHistoryFull(hostStatus) && !isDynamicPodStartupTimeoutFailure(hostStatus) {
+			// A PVC member can retain a failure even after it appears in
+			// the list. Neither it nor a timed-out Pod can serve traffic.
+			if locallyReady && !identityHistoryFull(hostStatus) && !isDynamicPodStartupTimeoutFailure(hostStatus) &&
+				(emptyDir || hostStatus.State != dynamicHostStateFailed) {
 				readyReplicas++
 			}
 		} else if staleEmptyDirMember {
@@ -2531,6 +2476,14 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			if clearedRemoval {
 				hostStatus.State = dynamicHostStateRejoinPending
 			}
+		} else if recoveringPVC {
+			// Replacing a Pod or exhausting a retry budget cannot make
+			// the retained volume a fresh host.
+			hostStatus.State = dynamicHostStateRejoinPending
+			hostStatus.Message = pvcRecoveryMessage(pod.Name)
+			if pendingPVCInit(previousStatus) {
+				hostStatus.State = dynamicHostStateInitUncertain
+			}
 		} else if !clearedRemoval && hasPrevious && previousStatus.State == dynamicHostStateFailed && previousStatus.Attempts >= dynamicJoinRetryBudget && !isNoSuchClusterFailureMessage(previousStatus.Message) && !dynamicPodReplaced(pod, previousStatus) {
 			hostStatus.State = dynamicHostStateFailed
 			if hostStatus.Message == "" {
@@ -2545,10 +2498,6 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			} else if pod.DeletionTimestamp == nil {
 				joinCandidates = append(joinCandidates, pod)
 			}
-		} else if recoveringPVC {
-			// A reset of readiness or a missing legacy ID cannot turn an
-			// existing PVC member into an ordinary first join.
-			hostStatus.State = dynamicHostStateRejoinPending
 		} else if !locallyReady {
 			hostStatus.State = dynamicHostStatePending
 			if recovering {
@@ -2597,6 +2546,7 @@ func (oc *OperatorContext) buildDynamicHostStatuses(pods []corev1.Pod, members [
 			if !hasPrevious {
 				previousStatus = marklogicv1.DynamicHostStatus{PodName: podName, State: dynamicHostStatePending, Message: err.Error()}
 			}
+			rememberPVCConflict(oc.MarklogicGroup, &previousStatus, podName, members)
 			statuses = append(statuses, previousStatus)
 			statusSeen[podName] = true
 			continue
@@ -2698,10 +2648,14 @@ func (oc *OperatorContext) dynamicInitDispatch(groupClient mlmanage.Client, pod 
 			}
 			joinClient = NewDynamicManagementClient(opts)
 		}
-		// A token request can outlive the observation that allowed it.
-		if host, ok := findDynamicHostStatusByPod(hosts, pod.Name); ok && host.PVCCleanup != nil {
-			if err := oc.verifyPVCCleanup(groupClient, resolvedMarkLogicGroupName(group), &pod, hosts); err != nil {
+		if isDynamicPVCBacked(group) {
+			// A legacy cleanup Pod can start while token acquisition is pending.
+			writers, err := oc.legacyPVCWriters()
+			if err != nil {
 				return &dynamicInitPreparationError{err}
+			}
+			if writers[dataDirPVCName+"-"+pod.Name] {
+				return &dynamicInitPreparationError{errLegacyPVCWriter}
 			}
 		}
 		// A PVC preserves membership, but a token must still go to the Pod
@@ -2761,7 +2715,7 @@ func (oc *OperatorContext) dynamicInitDispatch(groupClient mlmanage.Client, pod 
 			if emptyDir {
 				hosts[i].PendingInit = dynamicInitCheckpoint(pod, time.Now())
 			} else if !isTokenExpiredError(err) {
-				// Both first joins and recovery must now wait for membership.
+				// Wait for membership even if the server response was lost.
 				// A confirmed join replaces this provisional state below.
 				hosts[i].State = dynamicHostStateInitUncertain
 				hosts[i].Message = dynamicInitOutcomeUnknownMessage
@@ -3239,39 +3193,6 @@ func findDynamicHostStatusByPod(hosts []marklogicv1.DynamicHostStatus, podName s
 		}
 	}
 	return marklogicv1.DynamicHostStatus{}, false
-}
-
-func dynamicPVCRestartCleanupJobName(groupName, podName string) string {
-	base := fmt.Sprintf("%s-restart-clean-%s", groupName, podName)
-	name := strings.ToLower(base)
-	name = strings.ReplaceAll(name, ".", "-")
-	if len(name) <= 63 {
-		return name
-	}
-	suffix := dynamicPVCRestartCleanupJobSuffix(name, podName)
-	prefixLen := 63 - len(suffix)
-	if prefixLen <= 0 {
-		return name[:63]
-	}
-	prefix := strings.TrimSuffix(name[:prefixLen], "-")
-	if prefix == "" {
-		prefix = "cleanup"
-		if len(prefix)+len(suffix) > 63 {
-			prefix = prefix[:63-len(suffix)]
-		}
-	}
-	return prefix + suffix
-}
-
-func dynamicPVCRestartCleanupJobSuffix(name, podName string) string {
-	sum := sha256.Sum256([]byte(name))
-	hash := fmt.Sprintf("%x", sum[:4])
-
-	ordinal := podOrdinal(podName)
-	if ordinal >= 0 && ordinal != int(^uint(0)>>1) {
-		return fmt.Sprintf("-%d-%s", ordinal, hash)
-	}
-	return "-" + hash
 }
 
 func countLocalReadyPods(pods []corev1.Pod) int32 {

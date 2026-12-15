@@ -49,7 +49,6 @@ type HAProxyConfig struct {
 	// Validate effective paths before merging backends. An empty path
 	// and the root path would otherwise produce the same backend key.
 	pathTargets map[string]int
-	pathGroups  map[string]map[string]bool // exact spelling -> participating groups
 	pathError   error
 	// Excluded lists, per group, pod ordinals that must not receive traffic even though they
 	// are within the group's replica count, such as a dynamic host whose retirement is underway.
@@ -119,9 +118,18 @@ func routePrefix(path string) string {
 	return strings.TrimSuffix(path, "/")
 }
 
+// Keep nested paths and trailing slashes distinct. Dropping separators
+// would send requests for different groups to the same backend pool.
+func pathListenerKey(target int, path string) string {
+	path = strings.TrimPrefix(path, "/")
+	if strings.ContainsAny(path, "/~") {
+		return fmt.Sprintf("%d-%x-encoded", target, path)
+	}
+	return fmt.Sprintf("%d-%s-path", target, path)
+}
+
 func effectiveHAProxyListeners(cr *marklogicv1.MarklogicCluster) *HAProxyConfig {
-	config := &HAProxyConfig{pathTargets: make(map[string]int), pathGroups: make(map[string]map[string]bool)}
-	var paths []BackendConfig
+	config := &HAProxyConfig{pathTargets: make(map[string]int)}
 	frontendMap := make(map[string]FrontEndConfig)
 	backendMap := make(map[string][]BackendConfig)
 	tcpMap := make(map[string][]TCPConfig)
@@ -180,6 +188,7 @@ func effectiveHAProxyListeners(cr *marklogicv1.MarklogicCluster) *HAProxyConfig 
 				GroupName: group.Name, Port: int(appServer.Port), TargetPort: targetPort,
 				Path: appServer.Path, Replicas: replicas, IsPathBased: groupPathBased,
 			}
+			key := listenerKey(appServer.Port, appServer.TargetPort)
 			if groupPathBased {
 				if !haproxyPathPattern.MatchString(appServer.Path) {
 					return &HAProxyConfig{pathError: fmt.Errorf("spec.haproxy path-based listener for group %q requires a valid appServers[%d].path on port %d", group.Name, i, appServer.Port)}
@@ -190,21 +199,14 @@ func effectiveHAProxyListeners(cr *marklogicv1.MarklogicCluster) *HAProxyConfig 
 				}
 				config.IsPathBased = true
 				config.pathTargets[prefix] = targetPort
-				if config.pathGroups[appServer.Path] == nil {
-					config.pathGroups[appServer.Path] = make(map[string]bool)
-				}
-				config.pathGroups[appServer.Path][group.Name] = true
-				paths = append(paths, backend)
-				continue
+				key = pathListenerKey(targetPort, appServer.Path)
 			}
-
-			key := listenerKey(appServer.Port, appServer.TargetPort)
 			if seen[key] {
 				continue
 			}
 			seen[key] = true
 			backend.BackendName = "marklogic-" + key + "-backend"
-			if _, exists := frontendMap[key]; !exists {
+			if _, exists := frontendMap[key]; !groupPathBased && !exists {
 				frontendMap[key] = FrontEndConfig{
 					FrontendName: "marklogic-" + key + "-frontend",
 					PortName:     appServer.Name,
@@ -219,28 +221,6 @@ func effectiveHAProxyListeners(cr *marklogicv1.MarklogicCluster) *HAProxyConfig 
 	config.FrontEndConfigMap = frontendMap
 	config.BackendConfigMap = backendMap
 	config.TCPConfigMap = tcpMap
-
-	// Resolve public paths only once all groups' direct listeners are known.
-	published := config.sharedIngressPaths(cr.Spec.HAProxy)
-	seen := make(map[[2]string]bool)
-	for _, backend := range paths {
-		backend.Path = config.backendPath(backend.Path, published)
-		// Keep simple paths readable. Encode nested paths without losing
-		// separators and keep '~' out of HAProxy identifiers.
-		path := strings.TrimPrefix(backend.Path, "/")
-		key := fmt.Sprintf("%d-%s-path", backend.TargetPort, path)
-		if strings.ContainsAny(path, "/~") {
-			key = fmt.Sprintf("%d-%x-encoded", backend.TargetPort, path)
-		}
-		// Equivalent prefixes must not emit the same Pod twice.
-		id := [2]string{backend.GroupName, key}
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		backend.BackendName = "marklogic-" + key + "-backend"
-		backendMap[key] = append(backendMap[key], backend)
-	}
 	return config
 }
 

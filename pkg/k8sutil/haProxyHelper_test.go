@@ -138,8 +138,9 @@ func TestNestedRoutesKeepDistinctBackendsAndPreferSpecificPaths(t *testing.T) {
 // Replace only the listener and Kubernetes endpoints with local test addresses.
 func testNestedPathTraffic(t *testing.T, binary string, root bool) {
 	cr := nestedPathCluster(t)
-	cr.Spec.HAProxy.AppServers[0].Path = "/team/"
-	cr.Spec.HAProxy.AppServers = append(cr.Spec.HAProxy.AppServers, marklogicv1.AppServers{Port: 8002, Path: "/team/manage/"})
+	// Declare subtrees without a trailing slash. The literal group path
+	// below must stay distinct even when it is published on another host.
+	cr.Spec.HAProxy.AppServers = append(cr.Spec.HAProxy.AppServers, marklogicv1.AppServers{Port: 8002, Path: "/team/manage"})
 	if root {
 		cr.Spec.HAProxy.AppServers = append(cr.Spec.HAProxy.AppServers, marklogicv1.AppServers{Port: 8084, TargetPort: 8000, Path: "/"})
 	}

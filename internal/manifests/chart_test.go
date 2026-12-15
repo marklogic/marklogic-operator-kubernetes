@@ -51,13 +51,13 @@ func renderManager(t *testing.T, wantError string, values ...string) (corev1.Con
 	return corev1.Container{}, nil
 }
 
-func TestManagerImageAndReloaderDefault(t *testing.T) {
+func TestStringManagerImageAndReloaderDefault(t *testing.T) {
 	const repo = "registry.example:5000/operator"
 	for _, tc := range []struct{ tag, override string }{
 		{"12345", ""}, {"0", ""}, {"12345", "mirror.example/reloader:pin"},
 	} {
 		args := []string{"--set", "controllerManager.manager.image.repository=" + repo,
-			"--set", "controllerManager.manager.image.tag=" + tc.tag}
+			"--set-string", "controllerManager.manager.image.tag=" + tc.tag}
 		if tc.override != "" {
 			args = append(args, "--is-upgrade", "--set", "controllerManager.manager.haproxyReloaderImage="+tc.override)
 		}

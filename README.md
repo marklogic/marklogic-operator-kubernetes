@@ -86,10 +86,13 @@ preserved. Review the following before upgrading, because some existing pods are
   See [dynamic host identity recovery](docs/dynamic-enode-hpa-technical.md#dynamic-host-identity-recovery).
 * **Plan for lost PVC-backed dynamic host registrations.** During ordinary
   scale-down, a registered host can reattach its retained PVC without cleanup.
-  If MarkLogic loses the registration, the default 1.4.0 roles do not allow
-  the operator to run the required cleanup Job. Automatic rejoin is blocked.
-  Check for outstanding Jobs before upgrading. Tracking a recovery requires
-  the new Group CRD field `status.dynamic.hosts[].pvcCleanup`. See
+  When 1.4.0 detects a missing registration, it pauses automatic rejoin
+  and leaves the data intact, even with additional Job permissions.
+  Before upgrading, check for outstanding cleanup Jobs and Pods. Match each
+  retained data PVC to its previous host and check current membership.
+  If a previously used volume has no corresponding host history or the
+  registration is missing, preserve the PVC and contact Progress Support
+  before upgrading. See
   [PVC restart recovery limits](docs/spec/Dynamic%20Host.md#pvc-backed-restart-recovery-handling).
 * **Verify management TLS before upgrading.** When TLS on default app servers uses
   `tls.caSecretName`, 1.4.0 verifies the server chain against the Secret's `cacert.pem`
@@ -102,16 +105,9 @@ preserved. Review the following before upgrading, because some existing pods are
   init container requires an RSA server certificate and matching private key.
   Put the root CA and any issuing intermediate CAs in `cacert.pem`. The init
   container reads only the first certificate from `tls.crt` for chain validation.
-  From this source tree, check each named certificate using public PEM files only.
-
-  ```sh
-  go run ./hack/check-management-cert dnode-0.dnode.prod.svc.cluster.local cacert.pem tls.crt
-  ```
-
-  Use your actual group, namespace and cluster domain. Reissue mismatched certificates,
-  install the required chain and verify what the live ports serve before upgrading.
-  This check cannot validate the private key or confirm which certificate a running
-  server presents. The existing self-signed mode without a configured CA still
+  Check the certificate chain, key pair and Pod FQDN for the target group,
+  namespace and cluster domain. Verify what the live ports serve before
+  upgrading. The existing self-signed mode without a configured CA still
   encrypts traffic without verifying the server identity. Keep the CA configured
   for authenticated TLS.
 * **Check the saved operator scope.** Chart 1.4.0 rejects a nonempty
@@ -122,6 +118,9 @@ preserved. Review the following before upgrading, because some existing pods are
 * **Check both image tags.** Reusing old Helm values can keep the manager and HAProxy
   installer on 1.3.x. Verify `controllerManager.manager.image.tag` and any
   `controllerManager.manager.haproxyReloaderImage` override in the rendered Deployment.
+  Quote numeric-looking image tags in values files. On the command line, use
+  `--set-string controllerManager.manager.image.tag=12345`. Helm can otherwise
+  interpret the tag as a number and render a different or invalid image.
 * **Review the HAProxy Service ports.** The Service now publishes the configured TCP
   and group-specific listeners. If you changed the Service to NodePort or LoadBalancer,
   review external access rules before upgrading. A port-based app server with
@@ -277,12 +276,9 @@ pod's entry in the `marklogic-haproxy-reload-status` ConfigMap. Reports include 
 identity and fresh, verified process observations; a missing or stale report is not
 proof that connections have finished.
 
-**Path-based routing.** Public prefixes match whole path segments. `/team` and
-`/team/` both match `/team/child` and exclude `/teamx`. The root prefix
-`/` keeps the original request path. More specific paths take precedence
-over their parent paths. When several paths share a console, admin or
-management port, the selected backend sets its corresponding path header.
-TCP listeners that span
+**Path-based routing.** Use `/team` for a subtree. It matches `/team` and
+`/team/child` and excludes `/teamx`. The root path `/` keeps the original
+request path. More specific paths take precedence. TCP listeners that span
 multiple groups resolve each Pod through its own group Service.
 
 **Ingress and group overrides.** Each cluster-level app path must have a
@@ -290,18 +286,18 @@ matching HTTP listener after group overrides. A nonempty group `appServers`
 list replaces the inherited list. A path listener must match the path and
 target port. A direct listener must match the public port and target port.
 If both match exactly, the cluster routing mode selects the listener.
-When a path matches only after adding or removing a trailing slash, an
-existing direct listener keeps the rule.
+A trailing slash alone cannot move a direct rule to the shared listener.
+
+Ingress treats `/team` and `/team/` as the same Prefix. HAProxy keeps the
+configured group paths and their backend pools separate. A listener for
+`/team/` alone does not handle `/team` or `/team/child`. These requests
+can reach a less specific route or return HTTP 503. Use the same spelling
+without a trailing slash on both the cluster and the group for a subtree.
 
 A group-only app does not automatically get an Ingress rule. On a shared
 frontend, a public `/team` prefix can still reach a group route such as
-`/team/b`. For compatibility, a group-only `/team/b/` under that prefix
-keeps its existing match on `/team/b/`. It does not take over requests for
-`/team/b` or `/team/b/child`. HAProxy selects a backend by path across the
-shared frontend. To serve the whole subtree, publish the child prefix
-explicitly on every host with an overlapping Prefix or Exact rule. Otherwise
-the existing match is retained across hosts. Paths that differ only by a
-trailing slash keep separate backend pools when their groups differ.
+`/team/b`. HAProxy selects a backend by path across that frontend. Adding
+a host to Ingress does not isolate that host's group routes.
 Disabling Ingress management can leave the previous rules in place. Verify
 the live Ingress and Service before treating a path as withdrawn.
 Keep internal routes outside public prefixes and check access controls
