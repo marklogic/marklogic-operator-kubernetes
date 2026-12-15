@@ -1141,7 +1141,7 @@ func restartRecoveryPass(t *testing.T, h *drainHarness) {
 		return
 	}
 	if candidates := oc.dynamicRestartRecoveryCandidates(pods, members, hosts); len(candidates) > 0 {
-		oc.reconcileDynamicRestartRecovery(h.ml, "ml", "dynamic", "PT15M", 1, pods, members, hosts, localReady, ready, candidates)
+		oc.reconcileDynamicRestartRecovery(h.ml, "ml", "dynamic", "PT15M", 1, pods, members, hosts, localReady, ready, candidates, nil)
 		return
 	}
 	if err := oc.setDynamicStatusDetailed(dynamicPhaseReconciling, "", "test pass", true, true, true, 1, localReady, ready, hosts); err != nil {

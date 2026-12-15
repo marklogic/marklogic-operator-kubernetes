@@ -27,6 +27,9 @@ import (
 var errPVCCleanupRequired = errors.New("no cleanup submitted for this recovery")
 var errPVCCleanupUnknownHost = errors.New("missing previous host ID, verify retained PVC membership before recovery")
 var errPVCCleanupMemberReturned = errors.New("membership returned during PVC recovery")
+var errPVCCleanupReadDenied = errors.New("access denied reading PVC cleanup Job")
+
+const pvcRecoveryRecheckSeconds = 30
 
 func pvcCleanupOwnedBy(object, parent metav1.Object, kind schema.GroupVersionKind) bool {
 	owner := metav1.GetControllerOf(object)
@@ -55,12 +58,70 @@ func (oc *OperatorContext) listDynamicJoinMembers(groupClient mlmanage.Client, g
 	return members, nil
 }
 
-// After a status conflict, a first join can still be at its pre-init
-// checkpoint. Require a membership observation before treating the retained
-// volume as either a new host or a target for cleanup.
+// A failed result write can leave just the pre-init checkpoint. Job
+// collection (or the absence of a Job for a first join) does not resolve it.
+func pendingPVCInit(host marklogicv1.DynamicHostStatus) bool {
+	if receipt := host.PVCCleanup; receipt != nil {
+		return receipt.JobUID != "" && !receipt.Interrupted &&
+			(host.State == dynamicHostStateRejoining || host.State == dynamicHostStateInitUncertain)
+	}
+	return host.PodUID != "" && host.MemberPodUID == host.PodUID &&
+		(host.State == dynamicHostStateJoining || host.State == dynamicHostStateInitUncertain)
+}
+
 func requiresPVCRecovery(host marklogicv1.DynamicHostStatus) bool {
-	return isDynamicRestartRecoveryExpectedHost(host) ||
-		(host.State == dynamicHostStateJoining && host.PodUID != "" && host.MemberPodUID == host.PodUID)
+	return isDynamicRestartRecoveryExpectedHost(host) || pendingPVCInit(host)
+}
+
+// A single registration that cannot start cleanup must not starve a new
+// ordinal. Only use an existing first-join candidate, never another recovery
+// or a Pod with an outstanding Job or an uncertain dispatch.
+func (oc *OperatorContext) independentPVCJoin(blocked *corev1.Pod, previous *marklogicv1.DynamicGroupStatus, hosts []marklogicv1.DynamicHostStatus, candidates []corev1.Pod, members []mlmanage.GroupHost) (*corev1.Pod, error) {
+	if previous == nil || oc.APIReader == nil || len(candidates) == 0 {
+		return nil, nil
+	}
+	fresh := &candidates[0]
+	for _, h := range previous.Hosts {
+		if h.PVCCleanup != nil || h.PendingInit != nil || h.State == dynamicHostStateJoining || h.State == dynamicHostStateRejoining || h.State == dynamicHostStateInitUncertain {
+			return nil, nil
+		}
+		if h.PodName == fresh.Name && (h.State != dynamicHostStatePending || h.PodUID != string(fresh.UID) || h.HostID != "" || h.MemberPodUID != "") {
+			return nil, nil
+		}
+	}
+	for _, h := range hosts {
+		if h.PodName != blocked.Name && h.State != dynamicHostStatePending && !isDynamicHostMembershipState(h.State) {
+			return nil, nil
+		}
+	}
+	old, ok := findDynamicHostStatusByPod(hosts, blocked.Name)
+	if !ok || old.State != dynamicHostStateRejoinPending || old.PVCCleanup != nil {
+		return nil, nil
+	}
+	for _, m := range members {
+		if old.HostID != "" && strings.TrimSpace(m.HostID) == strings.TrimSpace(old.HostID) {
+			return nil, nil
+		}
+	}
+	next, ok := findDynamicHostStatusByPod(hosts, fresh.Name)
+	if !ok || next.State != dynamicHostStatePending || next.HostID != "" || next.MemberPodUID != "" || next.PodUID != string(fresh.UID) {
+		return nil, nil
+	}
+	// Check both live mounts and bindings. A different ordinal by itself
+	// does not prove the new Pod is independent of the retained data.
+	retained, err := oc.livePVCCleanupTarget(blocked, old)
+	if err != nil {
+		return nil, err
+	}
+	joining, err := oc.livePVCCleanupTarget(fresh, next)
+	if err != nil {
+		return nil, err
+	}
+	if retained.StatefulSetUID != joining.StatefulSetUID || retained.ClaimUID == joining.ClaimUID ||
+		retained.VolumeUID == joining.VolumeUID || retained.VolumeName == joining.VolumeName {
+		return nil, fmt.Errorf("cannot verify independent data volumes for %s and %s", blocked.Name, fresh.Name)
+	}
+	return fresh, nil
 }
 
 // Even a single confirmed reappearance ends this recovery. A later empty
@@ -87,11 +148,12 @@ func (oc *OperatorContext) discardPVCCleanup(name string, hosts []marklogicv1.Dy
 	return result.RequeueSoon(dynamicJoinRequeueSeconds)
 }
 
-// A metadata write can race the first observation of returning membership.
-// Retry only the revocation, never the stale group status or an action.
-func (oc *OperatorContext) revokePVCCleanupOnConflict(before *marklogicv1.MarklogicGroup, next []marklogicv1.DynamicHostStatus) error {
+// Returning membership can be observed before another Pod's preparation
+// fails or a status write is lost. Persist only the revocations, never the
+// stale group status or an action. The caller must still see the failure.
+func (oc *OperatorContext) preservePVCCleanupRevocations(before *marklogicv1.MarklogicGroup, next []marklogicv1.DynamicHostStatus, cause error) error {
 	if before.UID == "" || before.Status.Dynamic == nil || oc.APIReader == nil || !isDynamicPVCBacked(before) {
-		return nil
+		return cause
 	}
 	var revoked []marklogicv1.DynamicHostStatus
 	for _, old := range before.Status.Dynamic.Hosts {
@@ -103,9 +165,12 @@ func (oc *OperatorContext) revokePVCCleanupOnConflict(before *marklogicv1.Marklo
 		}
 	}
 	if len(revoked) == 0 {
-		return nil
+		return cause
 	}
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	retryable := func(err error) bool {
+		return apierrors.IsConflict(err) || apierrors.IsServiceUnavailable(err) || apierrors.IsTimeout(err)
+	}
+	err := retry.OnError(retry.DefaultRetry, retryable, func() error {
 		current := &marklogicv1.MarklogicGroup{}
 		if err := oc.APIReader.Get(oc.Ctx, client.ObjectKeyFromObject(before), current); err != nil {
 			return err
@@ -128,8 +193,12 @@ func (oc *OperatorContext) revokePVCCleanupOnConflict(before *marklogicv1.Marklo
 			return nil
 		}
 		patch := client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
-		return oc.Client.Status().Patch(oc.Ctx, current, patch, client.FieldValidation(metav1.FieldValidationStrict))
+		return dynamicCheckpointError(oc.Client.Status().Patch(oc.Ctx, current, patch, client.FieldValidation(metav1.FieldValidationStrict)))
 	})
+	if err != nil {
+		return errors.Join(cause, fmt.Errorf("could not revoke prior PVC cleanup: %w", err))
+	}
+	return cause
 }
 
 // A pending Job can outlive the observation that justified it. Keep its
@@ -140,7 +209,8 @@ func (oc *OperatorContext) checkInterruptedPVCCleanup(pods []corev1.Pod, members
 	}
 	var message string
 	for _, host := range previous {
-		if host.PVCCleanup == nil {
+		pending := pendingPVCInit(host)
+		if host.PVCCleanup == nil && !pending {
 			continue
 		}
 		i := slices.IndexFunc(next, func(h marklogicv1.DynamicHostStatus) bool { return h.PodName == host.PodName })
@@ -149,11 +219,7 @@ func (oc *OperatorContext) checkInterruptedPVCCleanup(pods []corev1.Pod, members
 		}
 		pod := findDynamicPodByName(pods, host.PodName)
 		_, found, err := verifiedGroupHostForPod(host.PodName, dynamicPodFQDN(oc.MarklogicGroup, host.PodName), members)
-		// A rejoining checkpoint is written immediately before init. If
-		// the result write failed, the request may have reached the server.
-		// Job collection cannot prove that it is safe to clean the PVC again.
-		if host.PVCCleanup.JobUID != "" && !host.PVCCleanup.Interrupted &&
-			(host.State == dynamicHostStateRejoining || host.State == dynamicHostStateInitUncertain) {
+		if pending {
 			if !found {
 				next[i] = *host.DeepCopy()
 				next[i].State = dynamicHostStateInitUncertain
@@ -243,6 +309,9 @@ func defaultDynamicPVCRestartCleanup(oc *OperatorContext, pod *corev1.Pod) (bool
 		return false, errPVCCleanupRequired
 	}
 	if err != nil {
+		if apierrors.IsForbidden(err) && binding == nil {
+			return false, fmt.Errorf("%w %s: %w", errPVCCleanupReadDenied, key.Name, err)
+		}
 		return false, fmt.Errorf("reading PVC cleanup Job %s: %w", key.Name, err)
 	}
 	if !pvcCleanupOwnedBy(job, group, marklogicv1.GroupVersion.WithKind("MarklogicGroup")) || job.UID == "" || len(job.OwnerReferences) != 1 {

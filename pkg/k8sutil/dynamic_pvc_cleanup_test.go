@@ -4,8 +4,10 @@ package k8sutil
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -63,15 +65,7 @@ func newPVCRestartTest(t *testing.T) *pvcRecoveryTest {
 	sts.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{generatePVCTemplate(g.Spec.Persistence)}
 	sts.Spec.Selector = &metav1.LabelSelector{MatchLabels: getSelectorLabelsByComponent("dynamic", true)}
 	f.must(h.client.Update(t.Context(), sts))
-	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: drainTestNamespace, Name: "datadir-dynamic-0",
-		UID: "claim-uid", Labels: getSelectorLabelsByComponent("dynamic", true)},
-		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "test-volume"}, Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound}}
-	f.must(h.client.Create(t.Context(), claim))
-	volume := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: claim.Spec.VolumeName, UID: "volume-uid"},
-		Spec:   corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{Name: claim.Name, Namespace: claim.Namespace, UID: claim.UID}},
-		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound}}
-	f.must(h.client.Create(t.Context(), volume))
-	f.attach()
+	f.provision("dynamic-0", "")
 	h.ml.members = nil
 	h.ml.requestTokenFn = func(_, _, _, _ string) (string, error) {
 		f.tokens++
@@ -141,27 +135,44 @@ func newPVCRestartTest(t *testing.T) *pvcRecoveryTest {
 	return f
 }
 
-func (f *pvcRecoveryTest) attach() {
+func (f *pvcRecoveryTest) provision(podName, suffix string) {
+	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: drainTestNamespace, Name: "datadir-" + podName,
+		UID: types.UID("claim-uid" + suffix), Labels: getSelectorLabelsByComponent("dynamic", true)},
+		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "test-volume" + suffix}, Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound}}
+	f.must(f.client.Create(f.t.Context(), claim))
+	volume := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: claim.Spec.VolumeName, UID: types.UID("volume-uid" + suffix)},
+		Spec:   corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{Name: claim.Name, Namespace: claim.Namespace, UID: claim.UID}},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound}}
+	f.must(f.client.Create(f.t.Context(), volume))
+	f.attachTo(podName)
+}
+
+func (f *pvcRecoveryTest) attach() { f.attachTo("dynamic-0") }
+
+func (f *pvcRecoveryTest) attachTo(podName string) {
 	p := &corev1.Pod{}
-	f.get("dynamic-0", p)
+	f.get(podName, p)
 	sts := &appsv1.StatefulSet{}
 	f.get("dynamic", sts)
 	p.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}
-	p.Spec.Volumes = []corev1.Volume{{Name: "datadir", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "datadir-dynamic-0"}}}}
+	p.Spec.Volumes = []corev1.Volume{{Name: "datadir", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "datadir-" + podName}}}}
 	p.Spec.Containers = []corev1.Container{{Name: "marklogic-server", VolumeMounts: []corev1.VolumeMount{{Name: "datadir", MountPath: "/var/opt/MarkLogic"}}}}
 	f.must(f.client.Update(f.t.Context(), p))
 }
 
-func (f *pvcRecoveryTest) job() *batchv1.Job {
+func (f *pvcRecoveryTest) job() *batchv1.Job { return f.jobFor("dynamic-0") }
+
+func (f *pvcRecoveryTest) jobFor(podName string) *batchv1.Job {
 	f.t.Helper()
 	j := &batchv1.Job{}
-	f.must(f.read.Get(f.t.Context(), client.ObjectKey{Namespace: drainTestNamespace, Name: dynamicPVCRestartCleanupJobName("dynamic", "dynamic-0")}, j))
+	f.must(f.read.Get(f.t.Context(), client.ObjectKey{Namespace: drainTestNamespace, Name: dynamicPVCRestartCleanupJobName("dynamic", podName)}, j))
 	return j
 }
 
-func (f *pvcRecoveryTest) complete() {
+func (f *pvcRecoveryTest) complete() { f.completeJob(f.job()) }
+
+func (f *pvcRecoveryTest) completeJob(j *batchv1.Job) {
 	f.t.Helper()
-	j := f.job()
 	j.Status = batchv1.JobStatus{Succeeded: 1, Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}}
 	f.must(f.client.Status().Update(f.t.Context(), j))
 }
@@ -840,6 +851,62 @@ func TestPVCRecoveryWithoutIDKeepsMembershipEvidence(t *testing.T) {
 	}
 }
 
+// A 1.3.1 status may have no UID or ID. Seeing only the member name
+// during startup must not turn retained data into a new host on timeout.
+func TestPVCRecoveryNameOnlyDuringTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, memberName string
+		replace, stillListed    bool
+	}{
+		{"short name", dynamicHostStateJoined, "dynamic-0", false, false},
+		{"full name", dynamicHostStateRejoined, drainPodFQDN("dynamic-0"), false, false},
+		{"retained on replacement", dynamicHostStateRetained, "dynamic-0", true, false},
+		{"registered on reattach", dynamicHostStateRetained, drainPodFQDN("dynamic-0"), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPVCRestartTest(t)
+			setDynamicHostRecords(t, f.drainHarness, marklogicv1.DynamicHostStatus{PodName: "dynamic-0", State: tc.state})
+			p := &corev1.Pod{}
+			f.get("dynamic-0", p)
+			p.CreationTimestamp = metav1.NewTime(time.Now().Add(-DynamicPodStartupTimeout - time.Hour))
+			f.must(f.client.Update(t.Context(), p))
+			p.Status.Conditions = nil
+			f.must(f.client.Status().Update(t.Context(), p))
+			f.ml.members = []mlmanage.GroupHost{{Name: tc.memberName, Online: true}}
+			f.step(0, 0, 0)
+			if d := f.group().Status.Dynamic; d.Reason != dynamicReasonPodStartupTimeout || d.ReadyReplicas != 0 {
+				t.Fatalf("startup failure not reported: %+v", d)
+			}
+			if tc.replace {
+				recreateDynamicPodForTest(t, f.drainHarness, "replacement", true, true)
+				f.attach()
+			} else {
+				makeDynamicPodReadyForTest(t, f.drainHarness)
+			}
+			if tc.stillListed {
+				f.step(0, 0, 0)
+				if d := f.group().Status.Dynamic; d.ReadyReplicas != 1 || !routableDynamicMember(d.Hosts[0]) {
+					t.Fatalf("registered PVC member failed to return: %+v", d)
+				}
+			}
+			f.ml.members = nil
+			for range 3 {
+				wait := f.step(0, 0, 0)
+				if d := f.group().Status.Dynamic; wait <= 0 || d.ReadyReplicas != 0 || routableDynamicMember(d.Hosts[0]) {
+					t.Fatalf("missing identity must block rejoin: %+v", d)
+				}
+			}
+			f.ml.members = []mlmanage.GroupHost{{Name: tc.memberName, HostID: "123", Online: true}}
+			f.step(0, 0, 0)
+			if d := f.group().Status.Dynamic; d.ReadyReplicas != 1 || !routableDynamicMember(d.Hosts[0]) {
+				t.Fatalf("confirmed identity failed to recover: %+v", d)
+			}
+			f.ml.members = nil
+			f.step(1, 0, 0)
+		})
+	}
+}
+
 func TestPVCRecoveryFirstJoinWitnessSurvivesRefresh(t *testing.T) {
 	for _, mode := range []string{"absent", "unreadable", "duplicate", "write conflict"} {
 		t.Run(mode, func(t *testing.T) {
@@ -1015,6 +1082,390 @@ func TestPVCRecoveryRevocationConflict(t *testing.T) {
 				f.step(1, 2, 1)
 			}
 		})
+	}
+}
+
+// The lower ordinal can fail its final checks after observing a peer.
+// Only a peer actually seen in the membership list loses its old receipt.
+func TestPVCRecoveryRevokesPeerOnPreparationFailure(t *testing.T) {
+	for _, mode := range []string{"metadata", "not ready", "changed Job", "read error", "last Pod read", "before token"} {
+		for _, returns := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/returns=%t", mode, returns), func(t *testing.T) {
+				f := newPVCRestartTest(t)
+				low := mlmanage.GroupHost{Name: "dynamic-0", HostID: "1000", Online: true}
+				high := f.addPeer()
+				f.provision(high.Name, "-1")
+				f.ml.members = []mlmanage.GroupHost{low, high}
+				f.step(0, 0, 0)
+				f.ml.members = []mlmanage.GroupHost{low}
+				f.step(1, 0, 0)
+				f.ml.members = nil
+				f.step(2, 0, 0)
+				f.complete()
+				original := f.jobFor(high.Name)
+				f.completeJob(original)
+
+				start := f.reads
+				f.onMembership = func(n int) error {
+					f.ml.members = nil
+					if returns && (mode == "before token" && n == start+2 || mode != "before token" && f.tokens == 1) {
+						f.ml.members = []mlmanage.GroupHost{high}
+					}
+					return nil
+				}
+				f.onToken = func() {
+					if mode == "metadata" {
+						g := f.group()
+						g.Labels = map[string]string{"event": "keep"}
+						f.must(f.client.Update(t.Context(), g))
+					}
+					podReads := 0
+					f.onRead = func(o client.Object) error {
+						switch obj := o.(type) {
+						case *corev1.Pod:
+							podReads++
+							if mode == "not ready" {
+								obj.Status.Conditions = nil
+							}
+							if mode == "last Pod read" && podReads == 2 {
+								return apierrors.NewServiceUnavailable("Pod unavailable")
+							}
+						case *batchv1.Job:
+							switch mode {
+							case "changed Job":
+								obj.UID = "other"
+							case "read error", "before token":
+								return apierrors.NewServiceUnavailable("Job unavailable")
+							}
+						}
+						return nil
+					}
+				}
+				_, err := f.reconcile()
+				f.onMembership, f.onToken, f.onRead = nil, nil, nil
+				g := f.group()
+				if err == nil || f.tokens != 1 || f.joins != 0 || f.creates != 2 || f.reads != start+3 {
+					t.Fatalf("expected failure after the final membership read: %v", err)
+				}
+				if mode == "metadata" && (!apierrors.IsConflict(err) || g.Labels["event"] != "keep") {
+					t.Fatalf("lost metadata or original conflict: %v", err)
+				}
+				h, _ := findDynamicHostStatusByPod(g.Status.Dynamic.Hosts, high.Name)
+				if h.PVCCleanup == nil || h.PVCCleanup.JobUID != string(original.UID) || h.PVCCleanup.Interrupted != returns {
+					t.Fatalf("incorrect peer receipt: %+v", h.PVCCleanup)
+				}
+				f.ml.members = []mlmanage.GroupHost{low}
+				f.ml.joinFn = func(host, _ string) error {
+					if host != drainPodFQDN(high.Name) {
+						t.Fatalf("unexpected init for %s", host)
+					}
+					f.joins++
+					f.ml.members = []mlmanage.GroupHost{low, high}
+					return nil
+				}
+				if returns {
+					for range 3 {
+						f.step(2, 1, 0)
+					}
+					f.must(f.client.Delete(t.Context(), original))
+					f.step(3, 1, 0)
+					current := f.jobFor(high.Name)
+					if current.UID == original.UID {
+						t.Fatal("missing fresh peer receipt")
+					}
+					f.completeJob(current)
+				}
+				f.step(f.creates, 2, 1)
+				if d := f.group().Status.Dynamic; d.ReadyReplicas != 2 || d.Phase != dynamicPhaseIdle {
+					t.Fatalf("failed to recover with a valid receipt: %+v", d)
+				}
+			})
+		}
+	}
+}
+
+func TestPVCRecoveryRevocationWriteFailure(t *testing.T) {
+	for _, mode := range []string{"entry", "before token", "after token", "saved", "new receipt", "no return", "unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPVCRestartTest(t)
+			f.step(1, 0, 0)
+			f.complete()
+			appear := func() { f.ml.members = []mlmanage.GroupHost{{Name: "dynamic-0", HostID: "1000"}} }
+			tokens := 0
+			switch mode {
+			case "entry":
+				appear()
+			case "before token":
+				start := f.reads
+				f.onMembership = func(n int) error {
+					if n == start+2 {
+						appear()
+					}
+					return nil
+				}
+			default:
+				tokens = 1
+				if mode != "no return" {
+					f.onToken = appear
+				}
+			}
+			writes := 0
+			unavailable := apierrors.NewServiceUnavailable("original status failure")
+			f.client = interceptor.NewClient(f.client, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				writes++
+				if writes > 1 && mode != "unavailable" {
+					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+				}
+				switch mode {
+				case "saved":
+					f.must(c.SubResource(sub).Patch(ctx, obj, patch, opts...))
+				case "new receipt":
+					g := f.group()
+					g.Status.Dynamic.Hosts[0].PVCCleanup.JobUID = "new"
+					f.must(c.Status().Update(ctx, g))
+				}
+				return unavailable
+			}})
+			_, err := f.reconcile()
+			f.ml.members, f.onMembership, f.onToken = nil, nil, nil
+			if !errors.Is(err, unavailable) || f.creates != 1 || f.tokens != tokens || f.joins != 0 {
+				t.Fatalf("expected original write failure before init: %v", err)
+			}
+			binding := f.group().Status.Dynamic.Hosts[0].PVCCleanup
+			switch mode {
+			case "no return":
+				if writes != 1 || binding == nil || binding.Interrupted {
+					t.Fatal("unrelated write failure consumed a valid Job")
+				}
+				f.step(1, 2, 1)
+				return
+			case "unavailable":
+				if writes < 2 || writes > 6 {
+					t.Fatalf("expected a bounded revocation attempt, got %d patches", writes)
+				}
+				return
+			case "new receipt":
+				if writes != 1 || binding == nil || binding.JobUID != "new" || binding.Interrupted {
+					t.Fatal("changed the new receipt")
+				}
+			case "saved":
+				if writes != 1 || binding != nil {
+					t.Fatal("replayed a successful revocation after the response was lost")
+				}
+			default:
+				if writes != 2 || binding == nil || !binding.Interrupted {
+					t.Fatalf("missed revocation after failed status write: %+v", binding)
+				}
+			}
+			for range 3 {
+				f.step(1, tokens, 0)
+			}
+		})
+	}
+}
+
+func TestPVCRecoveryAllowsIndependentFirstJoin(t *testing.T) {
+	for _, oldIndex := range []int{0, 1} {
+		for _, mode := range []string{"forbidden", "unknown ID", "token retry", "token denied", "both old", "active Job", "uncertain init", "first init pending", "wrong mount", "read error"} {
+			t.Run(fmt.Sprintf("old=%d/%s", oldIndex, mode), func(t *testing.T) {
+				f := newPVCRestartTest(t)
+				members := []mlmanage.GroupHost{{Name: "dynamic-0", HostID: "1000", Online: true}, f.addPeer()}
+				f.provision("dynamic-1", "-1")
+				old, fresh := members[oldIndex], members[1-oldIndex]
+				f.ml.members = members
+				f.step(0, 0, 0)
+				hosts := f.group().Status.Dynamic.Hosts
+				h := hosts[oldIndex]
+				if mode == "unknown ID" || mode == "first init pending" {
+					h.HostID = ""
+				}
+				if mode == "first init pending" {
+					h.State = dynamicHostStateJoining
+				}
+				if mode != "both old" {
+					setDynamicHostRecords(t, f.drainHarness, h)
+				}
+				f.ml.members = nil
+				jobs := 0
+				if mode == "active Job" || mode == "uncertain init" {
+					f.step(1, 0, 0)
+					jobs++
+					if mode == "uncertain init" {
+						f.completeJob(f.jobFor(old.Name))
+						h, _ = findDynamicHostStatusByPod(f.group().Status.Dynamic.Hosts, old.Name)
+						h.State = dynamicHostStateRejoining
+						setDynamicHostRecords(t, f.drainHarness, h)
+					}
+				}
+				if mode == "wrong mount" {
+					p := &corev1.Pod{}
+					f.get(fresh.Name, p)
+					p.Spec.Volumes[0].PersistentVolumeClaim.ClaimName = "datadir-" + old.Name
+					f.must(f.client.Update(t.Context(), p))
+				}
+				f.onRead = func(o client.Object) error {
+					if _, ok := o.(*batchv1.Job); !ok {
+						return nil
+					}
+					if mode == "unknown ID" {
+						t.Fatal("attempted to read a Job without an old ID")
+					}
+					if mode == "read error" {
+						return apierrors.NewServiceUnavailable("unavailable")
+					}
+					return apierrors.NewForbidden(batchv1.Resource("jobs"), "cleanup", errors.New("denied"))
+				}
+				f.ml.requestTokenFn = func(_, _, host, _ string) (string, error) {
+					if host != drainPodFQDN(fresh.Name) {
+						t.Fatalf("token for old member %s", host)
+					}
+					f.tokens++
+					if mode == "token retry" && f.tokens == 1 {
+						return "", context.DeadlineExceeded
+					}
+					if mode == "token denied" {
+						return "", errors.New("token request returned status 403")
+					}
+					return "fresh", nil
+				}
+				f.ml.joinFn = func(host, token string) error {
+					if host != drainPodFQDN(fresh.Name) || token != "fresh" {
+						t.Fatalf("wrong init target %s", host)
+					}
+					f.joins++
+					f.ml.members = append(f.ml.members, fresh)
+					return nil
+				}
+				progress := mode == "forbidden" || mode == "unknown ID" || mode == "token retry"
+				for round := range 3 {
+					wait, err := f.reconcile()
+					f.must(err)
+					d := f.group().Status.Dynamic
+					blocked, ok := findDynamicHostStatusByPod(d.Hosts, old.Name)
+					if !ok || routableDynamicMember(blocked) || blocked.HostID != h.HostID || f.creates != jobs {
+						t.Fatalf("changed blocked member: %+v", blocked)
+					}
+					if mode == "token denied" && wait != 30*time.Second {
+						t.Fatalf("lost blocked member recheck after peer rejection: %v", wait)
+					}
+					if progress && (mode != "token retry" || round != 0) && (wait != 30*time.Second || blocked.Attempts != 0 || blocked.Message == "" || d.Phase != dynamicPhaseDegraded) {
+						t.Fatalf("lost recovery status or recheck: %v %+v", wait, d)
+					}
+				}
+				d := f.group().Status.Dynamic
+				peer, ok := findDynamicHostStatusByPod(d.Hosts, fresh.Name)
+				if mode == "token denied" {
+					if !ok || f.tokens == 0 || f.joins != 0 || routableDynamicMember(peer) {
+						t.Fatalf("failed peer exposed or not attempted: %+v", d)
+					}
+					return
+				}
+				want := 0
+				if progress {
+					want = 1
+				}
+				wantTokens := want
+				if mode == "token retry" {
+					wantTokens++
+				}
+				if !ok || f.tokens != wantTokens || f.joins != want || d.ReadyReplicas != int32(want) || routableDynamicMember(peer) != progress {
+					t.Fatalf("tokens=%d joins=%d expected=%d status=%+v", f.tokens, f.joins, want, d)
+				}
+				if mode == "first init pending" {
+					f.ml.members = []mlmanage.GroupHost{old}
+					f.step(0, 1, 1)
+				} else if progress {
+					f.ml.members = members
+					f.step(0, wantTokens, 1)
+				}
+				if progress || mode == "first init pending" {
+					if d := f.group().Status.Dynamic; d.Phase != dynamicPhaseIdle || d.ReadyReplicas != 2 {
+						t.Fatalf("restored old member did not converge: %+v", d)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPVCRecoveryFirstInitOutcome(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		for _, tc := range []struct {
+			name      string
+			err       error
+			immediate bool
+			rejected  bool
+		}{
+			{"lost response", context.DeadlineExceeded, true, false},
+			{"EOF", io.EOF, true, false},
+			{"delayed member", context.DeadlineExceeded, false, false},
+			{"accepted but not listed", nil, false, false},
+			{"not sent", &tls.CertificateVerificationError{Err: errors.New("untrusted")}, false, true},
+			{"refused", errors.New("/admin/v1/init returned status 403"), false, true},
+		} {
+			t.Run(fmt.Sprintf("blocked=%t/%s", blocked, tc.name), func(t *testing.T) {
+				f := newPVCRestartTest(t)
+				member := mlmanage.GroupHost{Name: "dynamic-0", HostID: "1000", Online: true}
+				if blocked {
+					member = f.addPeer()
+					f.provision(member.Name, "-1")
+					f.ml.members = nil
+					f.onRead = func(o client.Object) error {
+						if _, ok := o.(*batchv1.Job); ok {
+							return apierrors.NewForbidden(batchv1.Resource("jobs"), "cleanup", errors.New("denied"))
+						}
+						return nil
+					}
+				} else {
+					setDynamicHostRecords(t, f.drainHarness)
+				}
+				f.ml.joinFn = func(host, _ string) error {
+					if host != drainPodFQDN(member.Name) {
+						t.Fatalf("unexpected init target %s", host)
+					}
+					f.joins++
+					if tc.immediate {
+						f.ml.members = []mlmanage.GroupHost{member}
+					}
+					return tc.err
+				}
+				wait := f.step(0, 1, 1)
+				h, ok := findDynamicHostStatusByPod(f.group().Status.Dynamic.Hosts, member.Name)
+				if !ok || routableDynamicMember(h) || h.PVCCleanup != nil {
+					t.Fatalf("unconfirmed member: %+v", h)
+				}
+				if tc.rejected {
+					if h.State != dynamicHostStateFailed || h.MemberPodUID != "" {
+						t.Fatalf("definitive failure mistaken for possible dispatch: %+v", h)
+					}
+					return
+				}
+				if wait <= 0 || h.State != dynamicHostStateInitUncertain || h.PodUID == "" || h.MemberPodUID != h.PodUID {
+					t.Fatalf("missing first init checkpoint: wait=%s host=%+v", wait, h)
+				}
+				if !tc.immediate {
+					for range 3 {
+						if f.step(0, 1, 1) <= 0 || f.group().Status.Dynamic.ReadyReplicas != 0 {
+							t.Fatal("stopped checking an unresolved first init")
+						}
+					}
+					f.ml.members = []mlmanage.GroupHost{member}
+				}
+				f.step(0, 1, 1)
+				d := f.group().Status.Dynamic
+				joined, ok := findDynamicHostStatusByPod(d.Hosts, member.Name)
+				if !ok || joined.HostID != member.HostID || !routableDynamicMember(joined) || d.ReadyReplicas != 1 {
+					t.Fatalf("confirmed member not routed: %+v", d)
+				}
+				if blocked {
+					f.ml.members = append(f.ml.members, mlmanage.GroupHost{Name: "dynamic-0", HostID: "1000", Online: true})
+					f.step(0, 1, 1)
+				}
+				if d := f.group().Status.Dynamic; d.Phase != dynamicPhaseIdle || d.ReadyReplicas != d.DesiredReplicas {
+					t.Fatalf("did not converge after confirmation: %+v", d)
+				}
+			})
+		}
 	}
 }
 
