@@ -1855,6 +1855,186 @@ func TestPVCRecoveryIndependentOfTwoBlockedHosts(t *testing.T) {
 	}
 }
 
+func TestPVCRecoveryExhaustedFirstJoinDoesNotBlockSibling(t *testing.T) {
+	for missing := 0; missing <= 2; missing++ {
+		for _, timeouts := range []int{0, 2, 3} {
+			t.Run(fmt.Sprintf("missing=%d/timeouts=%d", missing, timeouts), func(t *testing.T) {
+				f, old := newPVCScaleUp(t, missing)
+				requests, joins := [2]int{}, [2]int{}
+				index := func(host string) int {
+					switch host {
+					case drainPodFQDN("dynamic-2"):
+						return 0
+					case drainPodFQDN("dynamic-3"):
+						return 1
+					}
+					t.Fatalf("attempted to initialize an old member %s", host)
+					return -1
+				}
+				f.ml.requestTokenFn = func(_, _, host, _ string) (string, error) {
+					i := index(host)
+					requests[i]++
+					if i == 0 && requests[i] <= timeouts {
+						return "", errors.New("token request timeout")
+					}
+					return "fixture", nil
+				}
+				f.ml.joinFn = func(host, _ string) error {
+					i := index(host)
+					joins[i]++
+					f.ml.members = append(f.ml.members, mlmanage.GroupHost{Name: host, HostID: fmt.Sprint(1002 + i), Online: true})
+					return nil
+				}
+
+				exhausted := timeouts == int(dynamicJoinRetryBudget)
+				for step := range 10 {
+					if step == 7 {
+						f.ml.members = append(f.ml.members, old[:missing]...)
+					}
+					wait, err := f.reconcile()
+					f.must(err)
+					d := f.group().Status.Dynamic
+					if f.creates != 0 {
+						t.Fatal("submitted a cleanup")
+					}
+					for i, member := range old {
+						h, ok := findDynamicHostStatusByPod(d.Hosts, member.Name)
+						blocked := i < missing && step < 7
+						if !ok || h.HostID != member.HostID || h.Attempts != 0 || routableDynamicMember(h) == blocked ||
+							(blocked && (h.State != dynamicHostStateRejoinPending || h.Message == "")) {
+							t.Fatalf("lost old registration or recovery diagnostic: %+v", h)
+						}
+					}
+					if step < 4 {
+						continue
+					}
+					first, _ := findDynamicHostStatusByPod(d.Hosts, "dynamic-2")
+					second, _ := findDynamicHostStatusByPod(d.Hosts, "dynamic-3")
+					wantReady := int32(4)
+					if exhausted {
+						wantReady--
+						if first.State != dynamicHostStateFailed || first.Attempts != dynamicJoinRetryBudget ||
+							first.Message == "" || routableDynamicMember(first) || requests[0] != timeouts || joins[0] != 0 {
+							t.Fatalf("retried exhausted first join: %+v requests=%v joins=%v", first, requests, joins)
+						}
+					} else if !routableDynamicMember(first) || requests[0] != timeouts+1 || joins[0] != 1 {
+						t.Fatalf("lost first join: %+v requests=%v joins=%v", first, requests, joins)
+					}
+					if missing > 0 && step < 7 {
+						wantReady -= int32(missing)
+						if wait != pvcRecoveryRecheckSeconds*time.Second || d.Phase != dynamicPhaseDegraded {
+							t.Fatalf("lost recovery recheck: phase=%s wait=%v", d.Phase, wait)
+						}
+					}
+					if requests[1] != 1 || joins[1] != 1 || !routableDynamicMember(second) || d.ReadyReplicas != wantReady {
+						t.Fatalf("independent host blocked: requests=%v joins=%v ready=%d/%d host=%+v", requests, joins, d.ReadyReplicas, wantReady, second)
+					}
+				}
+			})
+		}
+	}
+}
+
+func newPVCScaleUp(t *testing.T, missing int) (*pvcRecoveryTest, []mlmanage.GroupHost) {
+	t.Helper()
+	f := newPVCRestartTest(t)
+	old := []mlmanage.GroupHost{{Name: "dynamic-0", HostID: "1000", Online: true}, f.addPeer()}
+	f.provision("dynamic-1", "-1")
+	f.ml.members = old
+	f.step(0, 0, 0)
+	f.ml.members = old[missing:]
+	f.onRead = func(obj client.Object) error {
+		if _, ok := obj.(*batchv1.Job); ok {
+			return apierrors.NewForbidden(batchv1.Resource("jobs"), "cleanup", errors.New("denied"))
+		}
+		return nil
+	}
+	f.step(0, 0, 0)
+	f.setDesired(4)
+	sts := &appsv1.StatefulSet{}
+	f.get("dynamic", sts)
+	*sts.Spec.Replicas = 4
+	f.must(f.client.Update(t.Context(), sts))
+	for _, suffix := range []string{"-2", "-3"} {
+		pod := readyDynamicPod("dynamic" + suffix)
+		f.must(f.client.Create(t.Context(), pod))
+		f.provision(pod.Name, suffix)
+	}
+	return f, old
+}
+
+func TestPVCRecoveryExhaustedSiblingSafety(t *testing.T) {
+	for _, mode := range []string{"lost response", "shared volume", "unreadable volume", "new Pod UID", "wrong mount", "ambiguous member", "previous owner"} {
+		t.Run(mode, func(t *testing.T) {
+			f, _ := newPVCScaleUp(t, 1)
+			f.ml.requestTokenFn = func(_, _, host, _ string) (string, error) {
+				if host != drainPodFQDN("dynamic-2") {
+					t.Fatalf("unsafe token request for %s", host)
+				}
+				f.tokens++
+				if mode == "lost response" {
+					return "fixture", nil
+				}
+				return "", errors.New("token request timeout")
+			}
+			f.ml.joinFn = func(_, _ string) error {
+				f.joins++
+				return io.EOF
+			}
+			requests, inits := 3, 0
+			if mode == "lost response" {
+				requests, inits = 1, 1
+			}
+			for i := range requests {
+				f.step(0, i+1, inits)
+			}
+			switch mode {
+			case "shared volume", "unreadable volume", "new Pod UID":
+				read := f.onRead
+				f.onRead = func(o client.Object) error {
+					if p, ok := o.(*corev1.Pod); ok && p.Name == "dynamic-2" && mode == "new Pod UID" {
+						p.UID = "replacement"
+					}
+					if v, ok := o.(*corev1.PersistentVolume); ok && v.Name == "test-volume-2" {
+						if mode == "unreadable volume" {
+							return apierrors.NewServiceUnavailable("cannot verify the volume")
+						}
+						if mode == "shared volume" {
+							v.UID = "volume-uid-3"
+						}
+					}
+					return read(o)
+				}
+			case "wrong mount":
+				p := &corev1.Pod{}
+				f.get("dynamic-2", p)
+				p.Spec.Volumes[0].PersistentVolumeClaim.ClaimName = "datadir-dynamic-3"
+				f.must(f.client.Update(t.Context(), p))
+			case "ambiguous member":
+				f.ml.members = append(f.ml.members, mlmanage.GroupHost{Name: "dynamic-2.other.namespace", HostID: "other"})
+			case "previous owner":
+				rows := f.group().Status.Dynamic.Hosts
+				for i := range rows {
+					if rows[i].PodName == "dynamic-2" {
+						rows[i].MemberPodUID = "earlier-pod"
+					}
+				}
+				setDynamicHostRecords(t, f.drainHarness, rows...)
+			}
+			for range 4 {
+				if f.step(0, requests, inits) <= 0 {
+					t.Fatal("lost recheck")
+				}
+				d := f.group().Status.Dynamic
+				h, ok := findDynamicHostStatusByPod(d.Hosts, "dynamic-2")
+				if !ok || d.ReadyReplicas != 1 || routableDynamicMember(h) || pendingPVCInit(h) != (inits == 1) {
+					t.Fatalf("lost failed or uncertain sibling: %+v", d)
+				}
+			}
+		})
+	}
+}
+
 func TestPVCRecoveryUsesCurrentCountsOnMemberReturn(t *testing.T) {
 	for _, stage := range []string{"before token", "after token"} {
 		t.Run(stage, func(t *testing.T) {

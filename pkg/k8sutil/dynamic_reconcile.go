@@ -1039,7 +1039,7 @@ func (oc *OperatorContext) reconcileDynamicRestartRecovery(groupClient mlmanage.
 		}
 		if cleanupErr != nil {
 			if errors.Is(cleanupErr, errPVCCleanupUnknownHost) || errors.Is(cleanupErr, errPVCCleanupReadDenied) {
-				fresh, err := oc.independentPVCJoin(restartCandidates, status, hostStatuses, joinCandidates, members)
+				fresh, err := oc.independentPVCJoin(pods, restartCandidates, status, hostStatuses, joinCandidates, members)
 				if err != nil {
 					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("cannot verify another PVC join: %w", err))
 				} else if fresh != nil {

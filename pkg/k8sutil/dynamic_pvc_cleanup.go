@@ -143,7 +143,7 @@ func (oc *OperatorContext) clearRejectedPVCInit(pod corev1.Pod, previousOwner st
 
 // Only pass a new ordinal when every missing registration is accounted
 // for and none can start cleanup or has a possibly accepted dispatch.
-func (oc *OperatorContext) independentPVCJoin(blocked []corev1.Pod, previous *marklogicv1.DynamicGroupStatus, hosts []marklogicv1.DynamicHostStatus, candidates []corev1.Pod, members []mlmanage.GroupHost) (*corev1.Pod, error) {
+func (oc *OperatorContext) independentPVCJoin(pods, blocked []corev1.Pod, previous *marklogicv1.DynamicGroupStatus, hosts []marklogicv1.DynamicHostStatus, candidates []corev1.Pod, members []mlmanage.GroupHost) (*corev1.Pod, error) {
 	if previous == nil || oc.APIReader == nil || len(blocked) == 0 || len(candidates) == 0 {
 		return nil, nil
 	}
@@ -157,8 +157,24 @@ func (oc *OperatorContext) independentPVCJoin(blocked []corev1.Pod, previous *ma
 		}
 	}
 	missing := make(map[string]marklogicv1.DynamicHostStatus, len(blocked))
+	blocked = slices.Clip(blocked)
 	for _, h := range hosts {
-		if h.State == dynamicHostStateRejoinPending && h.PVCCleanup == nil {
+		if h.State == dynamicHostStateFailed {
+			// An exhausted first join can yield to a sibling. Keep its
+			// failure intact and include its volume in the checks below.
+			prior, ok := findDynamicHostStatusByPod(previous.Hosts, h.PodName)
+			pod := findDynamicPodByName(pods, h.PodName)
+			if !ok || pod == nil || !dynamicHostEquivalentWithoutTimestamp(prior, h) ||
+				h.Attempts < dynamicJoinRetryBudget || h.HostID != "" || h.MemberPodUID != "" ||
+				h.RemovalAttempts != 0 || h.IdentityHistory != nil {
+				return nil, nil
+			}
+			if _, found, err := verifiedGroupHostForPod(h.PodName, dynamicPodFQDN(oc.MarklogicGroup, h.PodName), members); found || err != nil {
+				return nil, nil
+			}
+			blocked = append(blocked, *pod)
+			missing[h.PodName] = h
+		} else if h.State == dynamicHostStateRejoinPending && h.PVCCleanup == nil {
 			missing[h.PodName] = h
 		} else if h.State != dynamicHostStatePending && !isDynamicHostMembershipState(h.State) {
 			return nil, nil
