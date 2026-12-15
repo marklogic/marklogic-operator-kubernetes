@@ -108,6 +108,7 @@ func TestObjectStorageRejectsUnverifiedBootstrap(t *testing.T) {
 			h.seedBothSecrets()
 			ctx := context.Background()
 			group, svc := bootstrapFixture(h.cluster())
+			h.seedBootstrapWorkload(group)
 			if scenario == "foreign group" {
 				group.OwnerReferences[0].UID = "foreign"
 			}

@@ -177,6 +177,11 @@ func TestClusterHandlerHappyPathAppliesObjectStorageAfterGroups(t *testing.T) {
 		t.Fatalf("creating bootstrap Service: %v", err)
 	}
 	res, err = h.context().ReconsileMarklogicClusterHandler()
+	if err != nil || res.RequeueAfter != objectStorageBootstrapRetry || h.creds.probes != 0 {
+		t.Fatalf("Service alone must not authorize bootstrap access, got %+v, %v", res, err)
+	}
+	h.seedBootstrapWorkload(group)
+	res, err = h.context().ReconsileMarklogicClusterHandler()
 	if err != nil || res.RequeueAfter != 0 || h.creds.probes != 1 || len(h.creds.aws) != 1 {
 		t.Fatalf("expected one application after bootstrap, got %+v, %v", res, err)
 	}

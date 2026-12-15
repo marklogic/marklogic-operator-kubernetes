@@ -24,6 +24,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -345,6 +346,45 @@ var _ = Describe("MarklogicCluster object storage schema", func() {
 	})
 })
 
+// envtest runs the operator, but has no StatefulSet controller or kubelet.
+// Supply only the missing ordinal and its status after the real owners exist.
+func createObjectStorageBootstrapPod(ctx context.Context, cluster *marklogicv1.MarklogicCluster, provider string) {
+	GinkgoHelper()
+	key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Spec.MarkLogicGroups[0].Name}
+	sts := &appsv1.StatefulSet{}
+	Eventually(func(g Gomega) {
+		group := &marklogicv1.MarklogicGroup{}
+		g.Expect(k8sClient.Get(ctx, key, group)).To(Succeed())
+		g.Expect(metav1.IsControlledBy(group, cluster)).To(BeTrue())
+		g.Expect(group.DeletionTimestamp).To(BeNil())
+		svc := &corev1.Service{}
+		g.Expect(k8sClient.Get(ctx, key, svc)).To(Succeed())
+		g.Expect(metav1.IsControlledBy(svc, group)).To(BeTrue())
+		g.Expect(svc.DeletionTimestamp).To(BeNil())
+		g.Expect(svc.Spec.ClusterIP).To(Equal(corev1.ClusterIPNone))
+		g.Expect(k8sClient.Get(ctx, key, sts)).To(Succeed())
+		g.Expect(metav1.IsControlledBy(sts, group)).To(BeTrue())
+		g.Expect(sts.DeletionTimestamp).To(BeNil())
+		g.Expect(sts.Spec.ServiceName).To(Equal(svc.Name))
+	}, 45*time.Second, 250*time.Millisecond).Should(Succeed())
+	Expect(objectStorageStub.count(provider)).To(BeZero())
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: key.Name + "-0", Namespace: key.Namespace, Labels: sts.Spec.Template.Labels,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))},
+		},
+		Spec: corev1.PodSpec{
+			Hostname: key.Name + "-0", Subdomain: sts.Spec.ServiceName,
+			Containers: []corev1.Container{{Name: "marklogic-server", Image: cluster.Spec.Image}},
+		},
+	}
+	Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.PodIP = "192.0.2.10"
+	Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+}
+
 var _ = Describe("MarklogicCluster object storage reconciliation", func() {
 	ctx := context.Background()
 
@@ -387,6 +427,7 @@ var _ = Describe("MarklogicCluster object storage reconciliation", func() {
 
 		// Remove only the fixture. Recovery must not require a Secret edit.
 		Expect(k8sClient.Delete(ctx, blocker, client.Preconditions{UID: &blocker.UID})).To(Succeed())
+		createObjectStorageBootstrapPod(ctx, cluster, "azure")
 		Eventually(func(g Gomega) {
 			current := &marklogicv1.MarklogicCluster{}
 			g.Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
@@ -439,19 +480,8 @@ var _ = Describe("MarklogicCluster object storage reconciliation", func() {
 		// SecretNotFound can be reported before the group controller creates
 		// the bootstrap Service. Isolate the Secret event from that startup
 		// race, and verify that the real controllers established ownership.
-		By("waiting for the owned bootstrap group and headless Service")
-		bootstrapKey := types.NamespacedName{Namespace: ns, Name: cluster.Spec.MarkLogicGroups[0].Name}
-		Eventually(func(g Gomega) {
-			group := &marklogicv1.MarklogicGroup{}
-			g.Expect(k8sClient.Get(ctx, bootstrapKey, group)).To(Succeed())
-			g.Expect(metav1.IsControlledBy(group, cluster)).To(BeTrue())
-			g.Expect(group.DeletionTimestamp).To(BeNil())
-			svc := &corev1.Service{}
-			g.Expect(k8sClient.Get(ctx, bootstrapKey, svc)).To(Succeed())
-			g.Expect(metav1.IsControlledBy(svc, group)).To(BeTrue())
-			g.Expect(svc.DeletionTimestamp).To(BeNil())
-			g.Expect(svc.Spec.ClusterIP).To(Equal(corev1.ClusterIPNone))
-		}, timeout, poll).Should(Succeed())
+		By("waiting for the owned bootstrap group, headless Service and StatefulSet")
+		createObjectStorageBootstrapPod(ctx, cluster, "aws")
 		Expect(objectStorageStub.count("aws")).To(BeZero())
 
 		By("applying when the Secret is created")
