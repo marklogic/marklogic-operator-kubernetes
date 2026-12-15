@@ -578,11 +578,22 @@ with no token (or an empty one). Other valid fixture combinations still run the
 lifecycle but explicitly skip token clearing. Each `absent_key` / `empty_value`
 variant first re-applies the temporary credentials and privately checks the
 stored token, then applies static credentials and checks that it is absent or
-empty. The verifier uses a separate generated user with `manage` plus the
-`credentials-get-aws` privilege. Authentication and request bodies travel over
-exec stdin; bounded responses stay in memory. No credential GET body is logged,
-and the harness never deletes provider credentials. Unknown JSON response
-shapes fail the test instead of being interpreted as an empty token.
+empty. The Operator omits `session-token` from the PUT payload when the
+Secret's `sessionToken` key is absent or its value is empty.
+
+For the [AWS credential GET](https://docs.marklogic.com/REST/GET/manage/v2/credentials/properties),
+the test keeps the `type=aws` response filter. MarkLogic 12 checks both
+provider read privileges before filtering the response. The temporary
+verifier's single generated role inherits only `manage` and grants three
+execute privileges (`manage-admin`, `credentials-get-aws`, `credentials-get-azure`).
+The verifier can read both providers' credentials. Use it only on an isolated,
+disposable cluster with dedicated test credentials. It never inherits the
+built-in `manage-admin` role or falls back to the bootstrap identity.
+Cleanup removes the user before its role.
+
+Authentication and request bodies travel over exec stdin. Bounded responses
+stay in memory. The harness never logs credential GET bodies or deletes
+provider credentials. Unknown JSON response shapes fail the test.
 
 ```sh
 E2E_OBJECT_STORAGE_FIXTURE=/absolute/private/object-storage.json \

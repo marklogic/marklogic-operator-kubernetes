@@ -10,6 +10,28 @@ import (
 	"testing"
 )
 
+func TestCredentialVerifierRoleForAWSReadback(t *testing.T) {
+	var role map[string]json.RawMessage
+	if err := json.Unmarshal(credentialVerifierRoleBody("test-reader"), &role); err != nil {
+		t.Fatal("invalid verifier role JSON")
+	}
+	if len(role) != 3 || string(role["role-name"]) != `"test-reader"` || string(role["role"]) != `["manage"]` {
+		t.Fatal("verifier must inherit only the manage role")
+	}
+	want := map[string]bool{"manage-admin": true, "credentials-get-aws": true, "credentials-get-azure": true}
+	var grants []map[string]string
+	if err := json.Unmarshal(role["privilege"], &grants); err != nil || len(grants) != len(want) {
+		t.Fatal("expected exactly three verifier execute privileges")
+	}
+	for _, grant := range grants {
+		name := grant["privilege-name"]
+		if len(grant) != 3 || !want[name] || grant["kind"] != "execute" || grant["action"] != "http://marklogic.com/xdmp/privileges/"+name {
+			t.Fatal("unexpected or duplicate verifier privilege")
+		}
+		delete(want, name)
+	}
+}
+
 func TestTokenReadbackRejectsAmbiguousResponses(t *testing.T) {
 	for _, body := range []string{
 		``, `null`, `[]`, `{}`, `{"type":"aws"}`, `{"type":"azure","access-key":"a","secret-key":"s"}`,
@@ -65,8 +87,8 @@ func TestCredentialOutputIsBoundedThroughIOCopy(t *testing.T) {
 }
 
 func TestCredentialHTTPResponseErrorsAreSanitized(t *testing.T) {
-	for _, output := range []string{"SECRET-body\n401", "SECRET-body\n500", "SECRET-body\n000", "SECRET-body\nxx1", "SECRET-body", "SECRET-body\n200\n"} {
-		if _, err := credentialResponse([]byte(output), 200); err == nil {
+	for _, output := range []string{"SECRET-body\n401", "SECRET-body\n403", "SECRET-body\n500", "SECRET-body\n000", "SECRET-body\nxx1", "SECRET-body", "SECRET-body\n200\n"} {
+		if data, err := credentialResponse([]byte(output), 200); err == nil || data != nil {
 			t.Fatal("failed or malformed response accepted")
 		} else if strings.Contains(err.Error(), "SECRET-body") {
 			t.Fatal("HTTP error leaked response body")
