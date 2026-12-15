@@ -38,7 +38,7 @@ type MarklogicGroupSpec struct {
 	Annotations map[string]string `json:"annotations,omitempty"`
 	// +kubebuilder:default:="cluster.local"
 	ClusterDomain string `json:"clusterDomain,omitempty"`
-	// +kubebuilder:default:="progressofficial/marklogic-db:12.1.0-ubi9-rootless-2.3.1"
+	// +kubebuilder:default:="progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0"
 	// +kubebuilder:validation:MaxLength=256
 	Image string `json:"image"`
 	// +kubebuilder:default:="IfNotPresent"
