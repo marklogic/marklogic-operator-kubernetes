@@ -593,19 +593,24 @@ func TestPVCRecoveryDoesNotExposePendingCleanup(t *testing.T) {
 	}
 }
 
-func TestPVCRecoveryInterruptedCleanupRefreshesOtherMembers(t *testing.T) {
-	f := newPVCRestartTest(t)
+func (f *pvcRecoveryTest) addPeer() mlmanage.GroupHost {
 	f.setDesired(2)
 	sts := &appsv1.StatefulSet{}
 	f.get("dynamic", sts)
 	*sts.Spec.Replicas = 2
-	f.must(f.client.Update(t.Context(), sts))
+	f.must(f.client.Update(f.t.Context(), sts))
 	peer := readyDynamicPod("dynamic-1")
 	peer.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}
-	f.must(f.client.Create(t.Context(), peer))
+	f.must(f.client.Create(f.t.Context(), peer))
+	member := mlmanage.GroupHost{Name: peer.Name, HostID: "1001", Online: true}
+	f.ml.members = []mlmanage.GroupHost{member}
+	return member
+}
+
+func TestPVCRecoveryInterruptedCleanupRefreshesOtherMembers(t *testing.T) {
+	f := newPVCRestartTest(t)
+	m1 := f.addPeer()
 	m0 := mlmanage.GroupHost{Name: "dynamic-0", HostID: "1000", Online: true}
-	m1 := mlmanage.GroupHost{Name: "dynamic-1", HostID: "1001", Online: true}
-	f.ml.members = []mlmanage.GroupHost{m1}
 	f.step(1, 0, 0)
 	for _, present := range []bool{false, true, false} {
 		f.ml.members = []mlmanage.GroupHost{m0}
@@ -616,9 +621,436 @@ func TestPVCRecoveryInterruptedCleanupRefreshesOtherMembers(t *testing.T) {
 		}
 		f.step(1, 0, 0)
 		d := f.group().Status.Dynamic
-		h, found := findDynamicHostStatusByPod(d.Hosts, peer.Name)
+		h, found := findDynamicHostStatusByPod(d.Hosts, m1.Name)
 		if !found || routableDynamicMember(h) != present || d.ReadyReplicas != want {
 			t.Fatalf("stale sibling readiness during cleanup: present=%t state=%s ready=%d", present, h.State, d.ReadyReplicas)
 		}
+	}
+}
+
+// The first confirmed list after init consumes the Job even when a later
+// observation or the final status write fails. The next pass uses a fresh
+// controller context, as it would after a leadership change.
+func TestPVCRecoveryConsumesJobOnFirstConfirmedJoin(t *testing.T) {
+	for _, id := range []string{"1000", "2000"} {
+		for _, mode := range []string{"stable", "absent", "unreadable", "duplicate", "write conflict"} {
+			t.Run(id+"/"+mode, func(t *testing.T) {
+				f := newPVCRestartTest(t)
+				peer := f.addPeer()
+				f.step(1, 0, 0)
+				f.complete()
+				target := mlmanage.GroupHost{Name: "dynamic-0", HostID: id, Online: true}
+				reads := 0
+				f.onMembership = func(_ int) error {
+					if f.joins == 0 {
+						return nil
+					}
+					reads++
+					f.ml.members = []mlmanage.GroupHost{peer, target}
+					if reads == 2 {
+						switch mode {
+						case "absent":
+							f.ml.members = []mlmanage.GroupHost{peer}
+						case "unreadable":
+							return errors.New("context deadline exceeded")
+						case "duplicate":
+							f.ml.members = append(f.ml.members, target)
+						case "write conflict":
+							changed := f.group()
+							changed.Labels = map[string]string{"event": "after-init"}
+							f.must(f.client.Update(t.Context(), changed))
+						}
+					}
+					return nil
+				}
+				_, err := f.reconcile()
+				if reads != 2 || (mode == "write conflict" && !apierrors.IsConflict(err)) || (mode != "write conflict" && err != nil) {
+					t.Fatalf("unexpected post-init result: reads=%d err=%v", reads, err)
+				}
+				f.failNext, f.onMembership = nil, nil
+				check := func(present bool) {
+					t.Helper()
+					status := f.group().Status.Dynamic
+					h, found := findDynamicHostStatusByPod(status.Hosts, target.Name)
+					other, ok := findDynamicHostStatusByPod(status.Hosts, peer.Name)
+					wantReady := int32(1)
+					if present {
+						wantReady++
+					}
+					if !found || !ok || !routableDynamicMember(other) || routableDynamicMember(h) != present ||
+						status.ReadyReplicas != wantReady || status.LocalReadyReplicas != 2 {
+						t.Fatalf("inconsistent membership: %+v", status)
+					}
+					if mode != "write conflict" && (h.HostID != id || h.PVCCleanup != nil) {
+						t.Fatalf("lost confirmed identity or retained stale authority: %+v", h)
+					}
+				}
+				check(mode == "stable")
+				f.ml.members = []mlmanage.GroupHost{peer}
+				for range 3 {
+					if wait := f.step(1, 1, 1); wait <= 0 {
+						t.Fatal("missing membership recheck")
+					}
+					check(false)
+				}
+				f.must(f.client.Delete(t.Context(), f.job()))
+				f.step(2, 1, 1)
+				f.complete()
+				f.onMembership = func(_ int) error {
+					if f.joins == 2 {
+						f.ml.members = []mlmanage.GroupHost{target, peer}
+					}
+					return nil
+				}
+				f.step(2, 2, 2)
+				check(true)
+			})
+		}
+	}
+}
+
+// An independent recovery can start at a higher ordinal first. Rebuilding
+// all rows after another init must not drop that live Job's binding.
+func TestPVCRecoveryRechecksOtherCleanup(t *testing.T) {
+	for _, mode := range []string{"first join", "rejoin", "submit only", "before token only", "after token only", "first confirmation only"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPVCRestartTest(t)
+			peer := f.addPeer()
+			peerHost := marklogicv1.DynamicHostStatus{
+				PodName: peer.Name, Hostname: drainPodFQDN(peer.Name), PodUID: "dynamic-1-uid", MemberPodUID: "dynamic-1-uid",
+				HostID: peer.HostID, State: dynamicHostStateRejoinPending,
+				PVCCleanup: &marklogicv1.DynamicHostPVCCleanup{JobUID: "job-1", StatefulSetUID: "sts-uid", ClaimUID: "peer", VolumeName: "peer-volume", VolumeUID: "peer-uid"},
+			}
+			g := f.group()
+			job := dynamicPVCCleanupJob(g, peerHost)
+			job.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(g, marklogicv1.GroupVersion.WithKind("MarklogicGroup"))}
+			f.must(f.client.Create(t.Context(), job))
+			// In the one-read cases the peer has already disappeared
+			// again by the time we rebuild all rows for the group.
+			beforeJoin, afterJoin := 0, 0
+			f.onMembership = func(_ int) error {
+				f.ml.members = nil
+				if f.joins == 0 {
+					beforeJoin++
+					if (mode == "submit only" && beforeJoin == 2) ||
+						(mode == "before token only" && beforeJoin == 4) ||
+						(mode == "after token only" && f.tokens == 1) {
+						f.ml.members = []mlmanage.GroupHost{peer}
+					}
+					return nil
+				}
+				afterJoin++
+				f.ml.members = []mlmanage.GroupHost{{Name: "dynamic-0", HostID: "1000", Online: true}}
+				if mode == "first join" || mode == "rejoin" || (mode == "first confirmation only" && afterJoin == 1) {
+					f.ml.members = append(f.ml.members, peer)
+				}
+				return nil
+			}
+			wantLocal := int32(2)
+			if mode != "first join" {
+				setDynamicHostRecords(t, f.drainHarness, g.Status.Dynamic.Hosts[0], peerHost)
+				f.step(2, 0, 0)
+				f.complete()
+			} else {
+				// A ready recovery candidate takes precedence over a
+				// first join. The active Job can outlive Pod readiness.
+				p := &corev1.Pod{}
+				f.get(peer.Name, p)
+				p.Status.Conditions = nil
+				f.must(f.client.Status().Update(t.Context(), p))
+				wantLocal = 1
+				setDynamicHostRecords(t, f.drainHarness, peerHost)
+			}
+			jobs := f.creates
+			for range 2 {
+				f.step(jobs, 1, 1)
+				d := f.group().Status.Dynamic
+				high, ok := findDynamicHostStatusByPod(d.Hosts, peer.Name)
+				low, found := findDynamicHostStatusByPod(d.Hosts, "dynamic-0")
+				if !found || !ok || !routableDynamicMember(low) || routableDynamicMember(high) ||
+					d.ReadyReplicas != 1 || d.LocalReadyReplicas != wantLocal || high.PVCCleanup == nil || !high.PVCCleanup.Interrupted || high.PVCCleanup.JobUID != string(job.UID) {
+					t.Fatalf("unfinished peer recovery lost: %+v", d)
+				}
+			}
+			job.Status = batchv1.JobStatus{Succeeded: 1, Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}}
+			f.must(f.client.Status().Update(t.Context(), job))
+			f.step(jobs, 1, 1)
+			high, ok := findDynamicHostStatusByPod(f.group().Status.Dynamic.Hosts, peer.Name)
+			if !ok || high.PVCCleanup != nil {
+				t.Fatal("late result must be discarded")
+			}
+		})
+	}
+}
+
+func TestPVCRecoveryWithoutIDKeepsMembershipEvidence(t *testing.T) {
+	for _, mode := range []string{"legacy timeout", "legacy timeout replacement", "legacy ambiguity", "UID ambiguity", "UID timeout", "first join"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPVCRestartTest(t)
+			h := f.group().Status.Dynamic.Hosts[0]
+			h.HostID = ""
+			if strings.HasPrefix(mode, "legacy") {
+				h.PodUID, h.MemberPodUID = "", ""
+			}
+			if mode == "first join" {
+				h = marklogicv1.DynamicHostStatus{PodName: h.PodName, State: dynamicHostStatePending}
+			}
+			setDynamicHostRecords(t, f.drainHarness, h)
+			if strings.Contains(mode, "ambiguity") {
+				f.ml.members = []mlmanage.GroupHost{{Name: h.PodName}, {Name: drainPodFQDN(h.PodName)}}
+				f.step(0, 0, 0)
+				f.ml.members = nil
+			} else {
+				p := &corev1.Pod{}
+				f.get(h.PodName, p)
+				p.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+				f.must(f.client.Update(t.Context(), p))
+				p.Status.Conditions = nil
+				f.must(f.client.Status().Update(t.Context(), p))
+				f.step(0, 0, 0)
+				if status := f.group().Status.Dynamic; status.Reason != dynamicReasonPodStartupTimeout && mode != "UID timeout" {
+					t.Fatalf("expected startup timeout: %+v", status)
+				}
+				if strings.HasSuffix(mode, "replacement") {
+					recreateDynamicPodForTest(t, f.drainHarness, "later", true, true)
+					f.attach()
+				} else {
+					makeDynamicPodReadyForTest(t, f.drainHarness)
+				}
+			}
+			if mode == "first join" {
+				f.step(0, 1, 1)
+				return
+			}
+			for range 3 {
+				f.step(0, 0, 0)
+				d := f.group().Status.Dynamic
+				if d.ReadyReplicas != 0 || routableDynamicMember(d.Hosts[0]) {
+					t.Fatal("unconfirmed member exposed")
+				}
+			}
+			f.ml.members = []mlmanage.GroupHost{{Name: h.PodName, HostID: "123", Online: true}}
+			f.step(0, 0, 0)
+			if d := f.group().Status.Dynamic; d.ReadyReplicas != 1 || !routableDynamicMember(d.Hosts[0]) {
+				t.Fatalf("confirmed identity failed to recover: %+v", d)
+			}
+			f.ml.members = nil
+			f.step(1, 0, 0)
+		})
+	}
+}
+
+func TestPVCRecoveryFirstJoinWitnessSurvivesRefresh(t *testing.T) {
+	for _, mode := range []string{"absent", "unreadable", "duplicate", "write conflict"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPVCRestartTest(t)
+			setDynamicHostRecords(t, f.drainHarness)
+			reads := 0
+			f.onMembership = func(_ int) error {
+				if f.joins == 0 {
+					return nil
+				}
+				reads++
+				if reads == 2 {
+					switch mode {
+					case "absent":
+						f.ml.members = nil
+					case "unreadable":
+						return errors.New("context deadline exceeded")
+					case "duplicate":
+						f.ml.members = append(f.ml.members, f.ml.members[0])
+					case "write conflict":
+						g := f.group()
+						g.Labels = map[string]string{"event": "first-join"}
+						f.must(f.client.Update(t.Context(), g))
+					}
+				}
+				return nil
+			}
+			_, err := f.reconcile()
+			if reads != 2 || (mode == "write conflict" && !apierrors.IsConflict(err)) || (mode != "write conflict" && err != nil) {
+				t.Fatalf("unexpected first join: reads=%d err=%v", reads, err)
+			}
+			if d := f.group().Status.Dynamic; d.ReadyReplicas != 0 || routableDynamicMember(d.Hosts[0]) {
+				t.Fatalf("unconfirmed member became routable: %+v", d)
+			}
+			f.onMembership, f.ml.members = nil, nil
+			if mode == "write conflict" {
+				// The new controller has a dispatch checkpoint but no
+				// confirmed ID. Wait for evidence before touching the PVC.
+				f.step(0, 1, 1)
+				f.ml.members = []mlmanage.GroupHost{{Name: "dynamic-0", HostID: "1000", Online: true}}
+				f.step(0, 1, 1)
+				f.ml.members = nil
+			}
+			f.step(1, 1, 1)
+			f.complete()
+			f.step(1, 2, 2)
+			if f.group().Status.Dynamic.ReadyReplicas != 1 {
+				t.Fatal("cleaned host failed to return")
+			}
+		})
+	}
+}
+
+func TestPVCRecoveryDispatchFence(t *testing.T) {
+	for _, mode := range []string{"lost reply", "list error", "absent", "conflict", "expired token"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPVCRestartTest(t)
+			f.step(1, 0, 0)
+			f.complete()
+			f.ml.joinFn = func(_, _ string) error {
+				f.joins++
+				switch mode {
+				case "conflict":
+					g := f.group()
+					g.Labels = map[string]string{"event": "during-init"}
+					f.must(f.client.Update(t.Context(), g))
+					fallthrough
+				case "lost reply":
+					return errors.New("context deadline exceeded")
+				case "list error":
+					f.onMembership = func(int) error { return errors.New("membership unavailable") }
+				case "expired token":
+					if f.joins == 1 {
+						return errors.New("/admin/v1/init returned status 400: token expired")
+					}
+					f.ml.members = []mlmanage.GroupHost{{Name: "dynamic-0", HostID: "2000"}}
+				}
+				return nil
+			}
+			if mode == "expired token" {
+				f.step(1, 2, 2)
+				if f.group().Status.Dynamic.ReadyReplicas != 1 {
+					t.Fatal("explicit token rejection prevented a safe retry")
+				}
+				return
+			}
+			_, err := f.reconcile()
+			if (mode == "conflict" && !apierrors.IsConflict(err)) || (mode != "conflict" && err != nil) {
+				t.Fatalf("unexpected status error: %v", err)
+			}
+			f.onMembership = nil
+			f.step(1, 1, 1)
+			f.must(f.client.Delete(t.Context(), f.job()))
+			for range 4 {
+				wait := f.step(1, 1, 1)
+				d := f.group().Status.Dynamic
+				if wait <= 0 || d.ReadyReplicas != 0 || d.Hosts[0].State != dynamicHostStateInitUncertain || d.Hosts[0].PVCCleanup == nil {
+					t.Fatalf("lost pending init: %+v", d)
+				}
+			}
+			f.ml.members = []mlmanage.GroupHost{{Name: "dynamic-0", HostID: "2000", Online: true}}
+			f.step(1, 1, 1)
+			if d := f.group().Status.Dynamic; d.ReadyReplicas != 1 || d.Hosts[0].PVCCleanup != nil {
+				t.Fatalf("confirmed membership failed to converge: %+v", d)
+			}
+		})
+	}
+}
+
+func TestPVCRecoveryRevocationConflict(t *testing.T) {
+	for _, mode := range []string{"entry", "before token", "after token", "replacement Group", "replacement Job", "new dispatch", "before init"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPVCRestartTest(t)
+			f.step(1, 0, 0)
+			f.complete()
+			inject := func() {
+				g := f.group()
+				if mode != "before init" {
+					f.ml.members = []mlmanage.GroupHost{{Name: "dynamic-0", HostID: "1000"}}
+				}
+				switch mode {
+				case "replacement Group":
+					f.onRead = func(o client.Object) error {
+						if current, ok := o.(*marklogicv1.MarklogicGroup); ok {
+							current.UID = "new"
+						}
+						return nil
+					}
+					fallthrough
+				case "entry", "before token", "after token", "before init":
+					g.Labels = map[string]string{"event": "preserve"}
+					f.must(f.client.Update(t.Context(), g))
+				case "replacement Job":
+					g.Status.Dynamic.Hosts[0].PVCCleanup.JobUID = "different"
+					f.must(f.client.Status().Update(t.Context(), g))
+				case "new dispatch":
+					g.Status.Dynamic.Hosts[0].State = dynamicHostStateRejoining
+					f.must(f.client.Status().Update(t.Context(), g))
+				}
+			}
+			start := f.reads
+			wantTokens := 0
+			if mode == "after token" || mode == "before init" {
+				wantTokens = 1
+				f.onToken = inject
+			} else {
+				f.onMembership = func(n int) error {
+					if n == start+1 && mode != "before token" || n == start+2 && mode == "before token" {
+						inject()
+					}
+					return nil
+				}
+			}
+			_, err := f.reconcile()
+			if !apierrors.IsConflict(err) || f.joins != 0 || f.tokens != wantTokens || f.creates != 1 {
+				t.Fatalf("unexpected conflict result: %v tokens=%d joins=%d", err, f.tokens, f.joins)
+			}
+			f.onMembership, f.onToken, f.onRead, f.ml.members = nil, nil, nil, nil
+			g := f.group()
+			h := g.Status.Dynamic.Hosts[0]
+			revoke := mode == "entry" || mode == "before token" || mode == "after token"
+			if h.PVCCleanup == nil || h.PVCCleanup.Interrupted != revoke {
+				t.Fatalf("unexpected revocation: %+v", h)
+			}
+			if revoke {
+				if g.Labels["event"] != "preserve" {
+					t.Fatal("metadata was overwritten")
+				}
+				for range 3 {
+					f.step(1, wantTokens, 0)
+				}
+			} else if mode == "before init" {
+				f.step(1, 2, 1)
+			}
+		})
+	}
+}
+
+func TestPVCRecoveryUsesCurrentCountsOnMemberReturn(t *testing.T) {
+	for _, stage := range []string{"before token", "after token"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newPVCRestartTest(t)
+			peer := f.addPeer()
+			f.step(1, 0, 0)
+			f.complete()
+			f.setDesired(3)
+			f.ml.members = nil
+			p := &corev1.Pod{}
+			f.get(peer.Name, p)
+			p.Status.Conditions = nil
+			f.must(f.client.Status().Update(t.Context(), p))
+			reappear := func() { f.ml.members = []mlmanage.GroupHost{{Name: "dynamic-0", HostID: "1000"}} }
+			wantTokens := 0
+			if stage == "before token" {
+				start := f.reads
+				f.onMembership = func(n int) error {
+					if n == start+2 {
+						reappear()
+					}
+					return nil
+				}
+			} else {
+				f.onToken = reappear
+				wantTokens = 1
+			}
+			f.step(1, wantTokens, 0)
+			d := f.group().Status.Dynamic
+			if d.DesiredReplicas != 3 || d.LocalReadyReplicas != 1 || d.ReadyReplicas != 0 || len(d.Hosts) != 2 ||
+				routableDynamicMember(d.Hosts[0]) || routableDynamicMember(d.Hosts[1]) {
+				t.Fatalf("stale counts after revocation: %+v", d)
+			}
+		})
 	}
 }

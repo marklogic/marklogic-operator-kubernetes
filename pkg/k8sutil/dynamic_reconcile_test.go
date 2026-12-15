@@ -1704,7 +1704,7 @@ func TestRestartRecoveryPreservesLeftoverOwnershipAfterRemovalFails(t *testing.T
 }
 
 func joinDynamicPodForTest(oc *OperatorContext, management mlmanage.Client, cluster, group, fqdn string) (mlmanage.GroupHost, error) {
-	return oc.joinDynamicPod(management, cluster, group, fqdn, "PT15M", func(token string) error {
+	return oc.joinDynamicPod(management, cluster, group, fqdn, "PT15M", nil, func(token string) error {
 		return management.JoinDynamicHost(oc.Ctx, fqdn, "", token)
 	})
 }

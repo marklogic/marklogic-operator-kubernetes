@@ -607,15 +607,25 @@ Required handling in this design:
 The operator verifies the current Pod, its owner and data mount, both sides of
 the PVC binding and the missing membership before submitting a cleanup Job.
 Only the completed Job recorded for this recovery can authorize a token.
+A failed token request before init can be retried. After a possible init,
+the controller waits for membership confirmation even if the Job has been
+collected. If the result remains unknown, check membership and the retained
+volume before intervening. The controller does not issue another init or
+repeat cleanup based solely on the Job disappearing.
 A previous Job can occupy the name until Kubernetes collects it. The operator
 waits without deleting or adopting it. If the target or submission receipt
 cannot be verified, inspect the Group status and the original Job before
 attempting recovery. Do not remove a checkpoint to force another cleanup.
 
-**Operational limits.** The default roles do not grant access to Jobs.
-If Kubernetes denies a Job request, recovery reports the error and rechecks
-access later. Check the Group CRD and the operator's permissions before
-planning recovery. A queued Job can start after conditions change, and the
+**Operational limits in 1.4.0.** The default native and Helm roles do not
+grant access to Jobs. When registration is lost, the operator cannot
+automatically clean the retained data or rejoin the host under those roles.
+It reports the denied request and rechecks access. Ordinary scale-down and
+reattachment with a valid registration do not require a cleanup Job.
+
+Check the Group CRD and outstanding Jobs before upgrading. A Job from an
+earlier version without a matching checkpoint cannot prove that the current
+recovery completed. A queued Job can start after conditions change, and the
 server Pod may still be using the volume. A terminal Job's retention period
 does not limit its queue time. Do not enable cleanup through additional
 permissions without first ensuring the workload is quiescent and the volume
