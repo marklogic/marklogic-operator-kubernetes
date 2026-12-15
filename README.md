@@ -76,8 +76,8 @@ kubectl get crd -n marklogic-operator-system | grep 'marklogic'
 preserved. Review the following before upgrading, because some existing pods are restarted:
 
 * **HAProxy pods roll once.** Every HAProxy Deployment gains the hot-reload init container and
-  sidecar (see [HAProxy configuration hot reload](#haproxy-configuration-hot-reload)). Existing
-  connections on each replaced pod are dropped, so plan for downtime as described there. With the
+  sidecar (see [HAProxy configuration hot reload](#haproxy-configuration-hot-reload)). Some
+  connections on each replaced pod are cut, so plan for downtime as described there. With the
   Helm chart, the init container image uses a fixed reloader tag (`haproxyReloaderTag`), so later
   operator upgrades do not roll HAProxy unless a release changes the reloader; kustomize and OLM
   installs still roll HAProxy on every operator image change unless `HAPROXY_RELOADER_IMAGE` is
@@ -163,20 +163,22 @@ Kubernetes rolls every HAProxy pod once when the operator is upgraded. What to e
   are created. With up to three replicas, an old pod keeps accepting new connections until its
   replacement is Ready. With four or more replicas, an old pod can be removed while its
   replacement is still starting, so serving capacity can briefly drop.
-* **Existing connections are dropped.** The HAProxy pods have no connection draining. When
-  Kubernetes stops an old pod, HAProxy closes every connection still open on it right away; the
-  30-second termination grace period does not keep them open. Requests in flight on that pod and
-  long-lived connections (for example the TCP ports) are cut and must be retried by the client. A
-  request that the client retries may run twice on MarkLogic, because MarkLogic keeps processing
-  the original request after the connection is cut; make such requests safe to repeat or avoid
-  running them during the upgrade.
+* **Some existing connections are cut.** With the default HAProxy image, when Kubernetes stops an
+  old pod, the pod stops receiving new connections once it is removed from the Service endpoints.
+  Requests already in flight can finish, and HTTP keep-alive connections are closed after their
+  current response, so clients reconnect to another pod. TCP connections (for example the TCP
+  ports) stay open until the client closes them or the 30-second termination grace period ends, and
+  then they are cut. Requests that run longer than the grace period are cut too, and must be
+  retried by the client. A request that the client retries may run twice on MarkLogic, because
+  MarkLogic keeps processing the original request after the connection is cut; make such requests
+  safe to repeat or avoid running them during the upgrade.
 * **A few new requests can fail.** While the new pods take over, a small number of new requests can
   fail with a connection error, usually only around the moment each pod is replaced. The number
   depends on your traffic and environment, so clients should retry idempotent requests.
-* **Single replica.** With one HAProxy replica, the replacement pod must be Ready before the old
-  pod stops, so new connections keep being served. All connections through the one pod are
-  dropped at the same moment, though, so every client is affected at once. Use at least two
-  replicas (`spec.haproxy.replicas`) and run the upgrade in a maintenance window.
+* **Single replica.** With one HAProxy replica, Kubernetes by default starts the replacement pod
+  first and stops the old pod only after the replacement is Ready, so new connections keep being
+  served. Every client connected to the one pod is affected at the same time, though. Use at least
+  two replicas (`spec.haproxy.replicas`) and run the upgrade in a maintenance window.
 * **Pull failures stall, not break.** If the new pods cannot pull the reloader image, the rollout
   stalls and the pods that have not been replaced yet keep serving until you fix the image or the
   pull secret.
