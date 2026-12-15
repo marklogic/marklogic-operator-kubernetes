@@ -637,7 +637,7 @@ func (s *scenario) deleteSecret(t *testing.T, name string) {
 
 func assertSameSuccess(t *testing.T, a, b *ml.ObjectStorageProviderStatus) {
 	t.Helper()
-	if a == nil || b == nil || a.AuthType != b.AuthType || a.AppliedFingerprint != b.AppliedFingerprint || !reflect.DeepEqual(a.AppliedSecret, b.AppliedSecret) || !reflect.DeepEqual(a.LastAppliedTime, b.LastAppliedTime) {
+	if a == nil || b == nil || a.AuthType != b.AuthType || a.AppliedFingerprint != b.AppliedFingerprint || !reflect.DeepEqual(a.AppliedSecret, b.AppliedSecret) || !a.LastAppliedTime.Equal(b.LastAppliedTime) {
 		t.Fatal("last-success record changed unexpectedly (values suppressed)")
 	}
 }

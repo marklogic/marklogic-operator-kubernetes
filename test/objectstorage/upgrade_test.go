@@ -4,6 +4,7 @@ package objectstorage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -161,10 +162,70 @@ func TestUpgradeLegacyRecoveryKeepsPublishedFingerprintAndCurrentMarkers(t *test
 	}
 }
 
+func TestUpgradeStorageRoundTripPreservesCheckpoints(t *testing.T) {
+	eligible := false
+	entry := &ml.ObjectStorageProviderStatus{
+		Phase: ml.ObjectStoragePhasePending, Reason: ml.ObjectStorageReasonBootstrapNotReady,
+		LastAppliedTime: &metav1.Time{Time: time.Unix(1, 0).UTC()}, DetachEligible: &eligible,
+		AppliedFingerprint: "synthetic", AppliedSecret: &ml.ObjectStorageSecretRef{Name: "probe-aws", UID: "uid", ResourceVersion: "7"},
+	}
+	want := &ml.MarklogicCluster{}
+	want.Spec.ObjectStorage = (&scenario{name: "probe"}).upgradeStorageConfig()
+	want.Status.ObjectStorage = &ml.ObjectStorageStatus{AWS: entry, Azure: entry.DeepCopy()}
+	want.Status.ObjectStorage.Azure.AppliedSecret.Name = "probe-azure"
+	data, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := &ml.MarklogicCluster{}
+	if err := json.Unmarshal(data, got); err != nil {
+		t.Fatal(err)
+	}
+	matches := func(c *ml.MarklogicCluster) bool {
+		return matchesUpgradeStorage(want.Spec.ObjectStorage, want.Status.ObjectStorage, c)
+	}
+	if !matches(got) {
+		t.Fatal("unchanged JSON roundtrip rejected")
+	}
+	stamp := got.Status.ObjectStorage.Azure.LastAppliedTime
+	stamp.Time = stamp.In(time.FixedZone("UTC+01", 3600))
+	if !matches(got) {
+		t.Fatal("same instant in a different time zone rejected")
+	}
+	for name, change := range map[string]func(*ml.MarklogicCluster){
+		"spec":          func(c *ml.MarklogicCluster) { c.Spec.ObjectStorage.AWS.Region = "changed" },
+		"provider":      func(c *ml.MarklogicCluster) { c.Status.ObjectStorage.Azure = nil },
+		"missing-time":  func(c *ml.MarklogicCluster) { c.Status.ObjectStorage.AWS.LastAppliedTime = nil },
+		"changed-time":  func(c *ml.MarklogicCluster) { c.Status.ObjectStorage.Azure.LastAppliedTime.Time = time.Unix(1, 1) },
+		"missing-false": func(c *ml.MarklogicCluster) { c.Status.ObjectStorage.Azure.DetachEligible = nil },
+		"changed-flag":  func(c *ml.MarklogicCluster) { *c.Status.ObjectStorage.AWS.DetachEligible = true },
+		"secret":        func(c *ml.MarklogicCluster) { c.Status.ObjectStorage.AWS.AppliedSecret.UID = "replaced" },
+		"fingerprint":   func(c *ml.MarklogicCluster) { c.Status.ObjectStorage.Azure.AppliedFingerprint = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := got.DeepCopy()
+			change(changed)
+			if matches(changed) {
+				t.Fatal("changed or pruned field accepted")
+			}
+		})
+	}
+}
+
 func TestUpgradeAppliedContinuationAllowsOnlyCheckpointedEncodingChange(t *testing.T) {
 	before := &ml.ObjectStorageProviderStatus{AuthType: "secret", AppliedFingerprint: "opaque-published-source", LastAppliedTime: &metav1.Time{Time: time.Unix(10, 0)}, AppliedSecret: &ml.ObjectStorageSecretRef{Name: "aws", UID: "uid", ResourceVersion: "7"}, ObservedSecret: &ml.ObjectStorageSecretRef{Name: "aws", UID: "uid", ResourceVersion: "7"}}
 	if err := upgradeAppliedContinuation(before, before.DeepCopy()); err != nil {
 		t.Fatal(err)
+	}
+	same := before.DeepCopy()
+	same.LastAppliedTime.Time = before.LastAppliedTime.In(time.FixedZone("UTC+01", 3600))
+	assertSameSuccess(t, before, same)
+	if err := upgradeAppliedContinuation(before, same); err != nil {
+		t.Fatal(err)
+	}
+	same.AppliedFingerprint = "opaque-published-candidate"
+	if upgradeAppliedContinuation(before, same) == nil {
+		t.Fatal("a time zone change cannot establish a fresh success")
 	}
 	migrated := before.DeepCopy()
 	migrated.AppliedFingerprint = "opaque-published-candidate"
