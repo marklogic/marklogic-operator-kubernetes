@@ -286,6 +286,12 @@ Once the cluster CR and reconciliation context are available, attempt core clust
 
 Object storage is not a prerequisite for group scaling. Its status persistence errors may stop the object storage operation and request a retry, but must not prevent independent steps from running. An unrelated core-step failure alone must not defer a PUT whose bootstrap prerequisites are satisfied.
 
+Before authenticating for a required PUT, verify that the bootstrap group belongs to the
+current cluster and that its headless Service belongs to that group and selects its database
+Pods. Missing, terminating or conflicting resources leave the provider in
+`Pending/BootstrapNotReady` and trigger a retry. This check runs after Secret evaluation
+and does not block eligible detachment or unchanged-input handling.
+
 Combine outcomes from all attempted steps, including the result and error from core cluster reconciliation. Retain all errors rather than replace them with the object storage result. When any error exists, return the combined error and use controller-runtime's error backoff; a `RequeueAfter` returned alongside an error is not honored by the runtime. With no error, honor any immediate requeue request, otherwise select the earliest positive retry delay across all steps and providers. An object storage `Continue` must not erase a core-step retry, and an object storage retry must not turn a core-step error into success.
 
 1.  **Resolve desired bindings.** Read the declared providers and handle changed or removed bindings under Credential Lifecycle.

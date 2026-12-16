@@ -422,9 +422,14 @@ func TestVolumeAttributesClassHelmifyRBAC(t *testing.T) {
 					if namespaced {
 						args = append(args, "--set", "scope.type=namespace", "--set", "metrics.secure=false", "--set", "scope.watchNamespaces[0]=data-ns", "--set", "scope.watchNamespaces[1]=other-ns")
 					}
-					output, err := exec.Command("helm", args...).CombinedOutput()
+					// Helm may print kubeconfig warnings to stderr on a successful render.
+					// Only stdout contains the manifests to decode.
+					cmd := exec.Command("helm", args...)
+					var diagnostics bytes.Buffer
+					cmd.Stderr = &diagnostics
+					output, err := cmd.Output()
 					if err != nil {
-						t.Fatalf("rendering namespaced=%t failed: %v\n%s", namespaced, err, output)
+						t.Fatalf("rendering namespaced=%t failed: %v\n%s", namespaced, err, diagnostics.String())
 					}
 					assertVolumeAttributesClassRBAC(t, output, namespaced)
 				}

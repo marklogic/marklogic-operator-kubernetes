@@ -4,6 +4,7 @@ package k8sutil
 
 import (
 	"embed"
+	"maps"
 	"strings"
 
 	"github.com/cisco-open/k8s-objectmatcher/patch"
@@ -24,7 +25,8 @@ func (oc *OperatorContext) ReconcileConfigMap() result.ReconcileResult {
 
 	logger.Info("Reconciling MarkLogic ConfigMap")
 	labels := oc.GetOperatorLabels(cr.Spec.Name)
-	annotations := oc.GetOperatorAnnotations()
+	annotations := maps.Clone(oc.GetOperatorAnnotations())
+	delete(annotations, patch.LastAppliedConfig)
 	configMapName := cr.Spec.Name + "-scripts"
 	objectMeta := generateObjectMeta(configMapName, cr.Namespace, labels, annotations)
 	nsName := types.NamespacedName{Name: objectMeta.Name, Namespace: objectMeta.Namespace}
@@ -45,7 +47,9 @@ func (oc *OperatorContext) ReconcileConfigMap() result.ReconcileResult {
 			return result.Error(err)
 		}
 	} else {
-		// ConfigMap exists, check if it needs to be updated
+		if err := oc.verifyGroupResource(configmap, "ConfigMap"); err != nil {
+			return result.Error(err)
+		}
 		desiredConfigMap := oc.generateConfigMapDef(objectMeta, marklogicServerAsOwner(cr))
 		if err := oc.updateConfigMapIfNeeded(configmap, desiredConfigMap, "MarkLogic ConfigMap"); err != nil {
 			return result.Error(err)
@@ -55,7 +59,8 @@ func (oc *OperatorContext) ReconcileConfigMap() result.ReconcileResult {
 	return result.Continue()
 }
 
-// configMap for fluent bit
+func fluentBitConfigName(group string) string { return group + "-fluent-bit" }
+
 func (oc *OperatorContext) ReconcileFluentBitConfigMap() result.ReconcileResult {
 	logger := oc.ReqLogger
 	client := oc.Client
@@ -64,7 +69,7 @@ func (oc *OperatorContext) ReconcileFluentBitConfigMap() result.ReconcileResult 
 	logger.Info("Reconciling Fluent Bit ConfigMap")
 	labels := getFluentBitLabels(cr.Spec.Name)
 	annotations := map[string]string{}
-	configMapName := "fluent-bit"
+	configMapName := fluentBitConfigName(cr.Spec.Name)
 	objectMeta := generateObjectMeta(configMapName, cr.Namespace, labels, annotations)
 	nsName := types.NamespacedName{Name: objectMeta.Name, Namespace: objectMeta.Namespace}
 	configmap := &corev1.ConfigMap{}
@@ -84,7 +89,9 @@ func (oc *OperatorContext) ReconcileFluentBitConfigMap() result.ReconcileResult 
 			return result.Error(err)
 		}
 	} else {
-		// ConfigMap exists, check if it needs to be updated
+		if err := oc.verifyGroupResource(configmap, "ConfigMap"); err != nil {
+			return result.Error(err)
+		}
 		desiredConfigMap := oc.generateFluentBitDef(objectMeta, marklogicServerAsOwner(cr))
 		if err := oc.updateConfigMapIfNeeded(configmap, desiredConfigMap, "Fluent Bit ConfigMap"); err != nil {
 			return result.Error(err)
@@ -94,34 +101,19 @@ func (oc *OperatorContext) ReconcileFluentBitConfigMap() result.ReconcileResult 
 	return result.Continue()
 }
 
-// updateConfigMapIfNeeded updates a ConfigMap if the desired state differs from current state
+// Compare the managed data directly. A last-applied snapshot of the live
+// ConfigMap would duplicate log output settings and include its changing version.
 func (oc *OperatorContext) updateConfigMapIfNeeded(current, desired *corev1.ConfigMap, name string) error {
-	logger := oc.ReqLogger
-	client := oc.Client
-
-	patchDiff, err := patch.DefaultPatchMaker.Calculate(current, desired,
-		patch.IgnoreStatusFields(),
-		patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
-		patch.IgnoreField("kind"))
-	if err != nil {
-		logger.Error(err, "Error calculating patch for "+name)
+	_, legacy := current.Annotations[patch.LastAppliedConfig]
+	if maps.Equal(current.Data, desired.Data) && !legacy {
+		return nil
+	}
+	current.Data = desired.Data
+	delete(current.Annotations, patch.LastAppliedConfig)
+	if err := oc.Client.Update(oc.Ctx, current); err != nil {
+		oc.ReqLogger.Error(err, name+" update failed")
 		return err
 	}
-
-	if !patchDiff.IsEmpty() {
-		logger.Info(name + " data has changed, updating it")
-		current.Data = desired.Data
-		if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(current); err != nil {
-			logger.Error(err, "Failed to set last applied annotation for "+name)
-		}
-		err = client.Update(oc.Ctx, current)
-		if err != nil {
-			logger.Error(err, name+" update failed")
-			return err
-		}
-		logger.Info(name + " update is successful")
-	}
-
 	return nil
 }
 
@@ -313,7 +305,7 @@ pipeline:
 
   outputs:`
 	// Handle user-defined outputs from LogCollection.Outputs
-	if strings.TrimSpace(oc.MarklogicGroup.Spec.LogCollection.Outputs) != "" {
+	if outputs := strings.TrimSpace(oc.MarklogicGroup.Spec.LogCollection.Outputs); outputs != "" && outputs != "stdout" {
 		fluentBitData["fluent-bit.yaml"] += "\n" + normalizeYAMLIndentation(oc.MarklogicGroup.Spec.LogCollection.Outputs, 4, 6)
 	} else {
 		// Default stdout output if none specified

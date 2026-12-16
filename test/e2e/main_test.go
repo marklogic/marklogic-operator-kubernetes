@@ -15,6 +15,7 @@ import (
 	"time"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
+	testutils "github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -31,6 +32,7 @@ import (
 	"sigs.k8s.io/e2e-framework/pkg/env"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/envfuncs"
+	"sigs.k8s.io/e2e-framework/pkg/features"
 	"sigs.k8s.io/e2e-framework/pkg/utils"
 )
 
@@ -46,13 +48,18 @@ var (
 	useExistingOperator     = strings.EqualFold(os.Getenv("E2E_USE_EXISTING_OPERATOR"), "true")
 	topLevelParallelEnabled = !strings.EqualFold(envOrDefault("E2E_TOP_LEVEL_PARALLEL", "true"), "false")
 
+	// Logging namespaces (ml-cluster-test, loki and grafana) are owned by
+	// their creating test and must never be pre-deleted by name.
 	staleE2ENamespaces = []string{
 		"ml-dynamic-host",
 		"ml-dynamic-drain-pvc",
 		"ml-dynamic-drain-emptydir",
+		"ml-dynamic-drain-retry-pvc",
+		"ml-dynamic-drain-retry-emptydir",
+		"ml-dynamic-drain-cancel-pvc",
+		"ml-dynamic-drain-cancel-emptydir",
 		"ml-dynamic-drain-hpa-pvc",
 		"ml-dynamic-drain-hpa-emptydir",
-		"ml-cluster-test",
 		"ednode",
 		"tls-self-signed",
 		"marklogic-tlsnamed",
@@ -73,21 +80,10 @@ var (
 		"istio-resilience-test",
 		"istio-multinode-test",
 		"non-istio-test",
-		"loki",
-		"grafana",
 	}
 )
 
-const (
-	// Keep CRD cleanup fast in local/CI e2e loops: do a short grace wait first,
-	// then escalate quickly to finalizer cleanup when termination is stuck.
-	// On minikube, CRD terminating/finalizer transitions can take noticeably
-	// longer after force-delete, especially when suites run back-to-back.
-	crdCleanupInitialWaitAttempts      = 30
-	crdCleanupInitialWaitInterval      = 2 * time.Second
-	crdCleanupPostFinalizeWaitAttempts = 90
-	crdCleanupPostFinalizeWaitInterval = 2 * time.Second
-)
+func isEKS() bool { return os.Getenv("E2E_RUNTIME") == "eks" }
 
 func envOrDefault(key, fallback string) string {
 	if value := os.Getenv(key); value != "" {
@@ -168,7 +164,7 @@ func printTestSummary() {
 	fmt.Println("╔══════════════════════════════════════════════════════════════╗")
 	fmt.Println("║              E2E (CLUSTER-SCOPED) TEST SUITE SUMMARY         ║")
 	fmt.Println("╠══════════════════════════════════════════════════════════════╣")
-	fmt.Printf("║  Total   : %-50d║\n", total)
+	fmt.Printf("║  Top-level tests: %-42d║\n", total)
 	fmt.Printf("║  Passed  : %-50d║\n", passed)
 	fmt.Printf("║  Skipped : %-50d║\n", len(skipped))
 	fmt.Printf("║  Failed  : %-50d║\n", len(failed))
@@ -183,6 +179,7 @@ func printTestSummary() {
 		}
 	}
 	fmt.Println("╚══════════════════════════════════════════════════════════════╝")
+	testutils.PrintSkippedChecks()
 	fmt.Println()
 }
 
@@ -216,13 +213,20 @@ func TestMain(m *testing.M) {
 	log.Printf("Operator namespace: %s", operatorNamespace)
 	log.Printf("Reuse existing operator install: %v", useExistingOperator)
 
-	// Use Environment.Setup to configure pre-test setup
+	eks := isEKS()
+	var install testutils.EKSClusterInstall
+	var deployStarted, cleanupFailed bool
+
+	// Finish also runs on failed setup. Never clean up a rejected installation.
 	testEnv.Setup(
 		// Delete namespace if it exists from previous run
 		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
 			if useExistingOperator {
 				log.Printf("Reusing existing operator namespace: %s", operatorNamespace)
 				return ctx, nil
+			}
+			if eks {
+				return ctx, install.Start(ctx, cfg.Client().Resources().GetControllerRuntimeClient(), operatorNamespace)
 			}
 			log.Printf("Ensuring clean namespace: %s", operatorNamespace)
 			client := cfg.Client()
@@ -271,18 +275,16 @@ func TestMain(m *testing.M) {
 				return ctx, fmt.Errorf("error checking if namespace exists: %w", err)
 			}
 
-			return ctx, nil
-		},
-		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-			if useExistingOperator {
-				return ctx, nil
-			}
 			return envfuncs.CreateNamespace(operatorNamespace)(ctx, cfg)
 		},
 
 		// Ensure stale namespaces from interrupted prior runs do not cause
 		// namespace-already-exists conflicts in individual tests.
 		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
+			// The EKS boundary already refused stale namespaces under the Jenkins lock.
+			if eks {
+				return ctx, nil
+			}
 			if err := cleanupStaleE2ENamespaces(ctx, cfg, staleE2ENamespaces); err != nil {
 				return ctx, err
 			}
@@ -401,9 +403,9 @@ func TestMain(m *testing.M) {
 			}
 			log.Println("Building source components...")
 
-			log.Println("Cleaning stale MarkLogic custom resources before deploy...")
-			if err := forceDeleteMarkLogicCustomResources(); err != nil {
-				return ctx, fmt.Errorf("failed to clean stale MarkLogic custom resources before deploy: %w", err)
+			log.Println("Checking MarkLogic CRDs before deploy...")
+			if err := testutils.WaitForEmptyMarkLogicCRDs(ctx, cfg.Client().Resources().GetControllerRuntimeClient(), 3*time.Minute); err != nil {
+				return ctx, err
 			}
 
 			c := utils.RunCommand("controller-gen --version")
@@ -418,7 +420,12 @@ func TestMain(m *testing.M) {
 			// deletes the namespace between our creation and the deploy step.
 			client := cfg.Client()
 			var deployErr error
-			for attempt := 1; attempt <= 5; attempt++ {
+			if eks {
+				if err := install.Deploy(ctx, client.Resources().GetControllerRuntimeClient()); err != nil {
+					return ctx, fmt.Errorf("EKS operator deploy: %w", err)
+				}
+			}
+			for attempt := 1; !eks && attempt <= 5; attempt++ {
 				// Ensure the operator namespace is Active before attempting deploy.
 				// If it disappeared or is Terminating (concurrent cleanup), wait and recreate.
 				for i := 0; i < 60; i++ {
@@ -443,6 +450,7 @@ func TestMain(m *testing.M) {
 					break // namespace is Active
 				}
 
+				deployStarted = true
 				p = utils.RunCommand(`make deploy`)
 				log.Printf("Output of make deploy (attempt %d): %s", attempt, p.Result())
 				if p.Err() == nil {
@@ -484,6 +492,12 @@ func TestMain(m *testing.M) {
 				return ctx, err
 			}
 
+			if isEKS() {
+				if err := testutils.CheckEKSOperatorImage(ctx, client, operatorNamespace, dockerImage); err != nil {
+					return ctx, err
+				}
+			}
+
 			p = utils.RunCommand(`kubectl get nodes`)
 			log.Printf("Kubernetes Nodes: %s", p.Result())
 
@@ -495,7 +509,7 @@ func TestMain(m *testing.M) {
 	testEnv.Finish(
 		// Clean up Istio ambient label from operator namespace
 		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-			if useExistingOperator {
+			if useExistingOperator || eks {
 				return ctx, nil
 			}
 			if !isIstioAmbientEnabled() {
@@ -527,152 +541,41 @@ func TestMain(m *testing.M) {
 			if useExistingOperator {
 				return ctx, nil
 			}
-			log.Println("Finishing tests, cleaning cluster ...")
-			if err := forceDeleteMarkLogicCustomResources(); err != nil {
-				log.Printf("Warning: failed to force-delete MarkLogic custom resources during cleanup: %v", err)
+			log.Println("Finishing tests, checking cluster before teardown ...")
+			c := cfg.Client().Resources().GetControllerRuntimeClient()
+			cleanup := func() error {
+				if eks {
+					return install.Cleanup(ctx, c)
+				}
+				if !deployStarted {
+					return nil
+				}
+				if err := testutils.WaitForEmptyMarkLogicCRDs(ctx, c, 3*time.Minute); err != nil {
+					return err
+				}
+				cmd := exec.CommandContext(ctx, "make", "undeploy", "ignore-not-found=true")
+				if out, err := cmd.CombinedOutput(); err != nil {
+					return fmt.Errorf("undeploy failed: %w: %s", err, strings.TrimSpace(string(out)))
+				}
+				return nil
 			}
-			utils.RunCommand(`bash -c "kustomize build config/default | kubectl delete -f -"`)
+			if err := cleanup(); err != nil {
+				// e2e-framework only logs Finish errors. Propagate them to gotestsum.
+				log.Printf("Cluster teardown failed: %v", err)
+				cleanupFailed = true
+				return ctx, err
+			}
 			return ctx, nil
-		},
-		// The operator namespace is removed only when this suite installed the operator; the
-		// upgrade test reuses an existing install and still needs it for workload cleanup.
-		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-			if useExistingOperator {
-				return ctx, nil
-			}
-			return envfuncs.DeleteNamespace(operatorNamespace)(ctx, cfg)
 		},
 	)
 
 	// Use Environment.Run to launch the test
 	exitCode := testEnv.Run(m)
+	if cleanupFailed {
+		exitCode = 1
+	}
 	printTestSummary()
 	os.Exit(exitCode)
-}
-
-// forceDeleteMarkLogicCustomResources removes stale MarkLogic custom resources
-// (and strips finalizers when needed) so CRD deletion does not get stuck in
-// Terminating between e2e runs.
-func forceDeleteMarkLogicCustomResources() error {
-	kinds := []string{
-		"marklogicgroups.marklogic.progress.com",
-		"marklogicclusters.marklogic.progress.com",
-	}
-
-	for _, kind := range kinds {
-		check := utils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s get crd %s --ignore-not-found", kind))
-		if check.Err() != nil {
-			continue
-		}
-
-		// Use jsonpath to get "namespace/name" pairs so we can patch+delete with the
-		// correct namespace. Plain `-o name` with `-A` omits namespace information and
-		// causes kubectl patch/delete to target the wrong namespace.
-		objects := utils.RunCommand(fmt.Sprintf(
-			`kubectl --request-timeout=20s get %s -A --ignore-not-found -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}'`,
-			kind))
-		if objects.Err() != nil {
-			continue
-		}
-
-		for _, nsName := range strings.Fields(objects.Result()) {
-			nsName = strings.TrimSpace(nsName)
-			if nsName == "" || !strings.Contains(nsName, "/") {
-				continue
-			}
-			parts := strings.SplitN(nsName, "/", 2)
-			ns, name := parts[0], parts[1]
-			utils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s patch %s %s -n %s --type=merge -p '{\"metadata\":{\"finalizers\":[]}}'", kind, name, ns))
-			utils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s delete %s %s -n %s --ignore-not-found --wait=false", kind, name, ns))
-		}
-	}
-
-	if err := waitForCRDTerminationToClear(kinds, crdCleanupInitialWaitAttempts, crdCleanupInitialWaitInterval); err == nil {
-		return nil
-	}
-
-	log.Printf("CRD termination is still pending after initial wait, forcing CRD finalizer cleanup")
-	for _, kind := range kinds {
-		status := utils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s get crd %s --ignore-not-found -o jsonpath='{.metadata.deletionTimestamp}'", kind))
-		if status.Err() != nil {
-			return fmt.Errorf("failed to query %s CRD termination status: %w: %s", kind, status.Err(), status.Result())
-		}
-		if strings.TrimSpace(status.Result()) == "" {
-			continue
-		}
-		// Re-clear any CR instances that might still have finalizers (e.g. from a
-		// concurrent test run that left resources in a different namespace).
-		objects := utils.RunCommand(fmt.Sprintf(
-			`kubectl --request-timeout=20s get %s -A --ignore-not-found -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}'`,
-			kind))
-		if objects.Err() == nil {
-			for _, nsName := range strings.Fields(objects.Result()) {
-				nsName = strings.TrimSpace(nsName)
-				if nsName == "" || !strings.Contains(nsName, "/") {
-					continue
-				}
-				parts := strings.SplitN(nsName, "/", 2)
-				ns, name := parts[0], parts[1]
-				utils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s patch %s %s -n %s --type=merge -p '{\"metadata\":{\"finalizers\":[]}}'", kind, name, ns))
-				utils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s delete %s %s -n %s --ignore-not-found --wait=false", kind, name, ns))
-			}
-		}
-		patch := utils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s patch crd %s --type=merge -p '{\"metadata\":{\"finalizers\":[]}}'", kind))
-		if patch.Err() != nil {
-			log.Printf("Warning: failed to clear finalizers on CRD %s: %v: %s", kind, patch.Err(), patch.Result())
-		}
-	}
-
-	// Give Kubernetes up to 30 s to complete the deletion after finalizer removal.
-	if err := waitForCRDTerminationToClear(kinds, crdCleanupPostFinalizeWaitAttempts, crdCleanupPostFinalizeWaitInterval); err == nil {
-		return nil
-	}
-
-	// Last resort: force-delete with grace-period=0 to bypass the normal GC cycle.
-	log.Printf("CRD still terminating after finalizer cleanup; force-deleting remaining CRDs")
-	for _, kind := range kinds {
-		status := utils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s get crd %s --ignore-not-found -o jsonpath='{.metadata.deletionTimestamp}'", kind))
-		if status.Err() != nil || strings.TrimSpace(status.Result()) == "" {
-			continue
-		}
-		forceDelete := utils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s delete crd %s --ignore-not-found --force --grace-period=0 --wait=false", kind))
-		if forceDelete.Err() != nil {
-			log.Printf("Warning: force-delete of CRD %s failed: %v: %s", kind, forceDelete.Err(), forceDelete.Result())
-		} else {
-			log.Printf("Force-deleted CRD %s", kind)
-		}
-	}
-
-	if err := waitForCRDTerminationToClear(kinds, crdCleanupPostFinalizeWaitAttempts, crdCleanupPostFinalizeWaitInterval); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func waitForCRDTerminationToClear(crds []string, attempts int, interval time.Duration) error {
-	terminating := make([]string, 0)
-
-	for i := 0; i < attempts; i++ {
-		terminating = terminating[:0]
-		for _, crd := range crds {
-			status := utils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s get crd %s --ignore-not-found -o jsonpath='{.metadata.deletionTimestamp}'", crd))
-			if status.Err() != nil {
-				return fmt.Errorf("failed to query %s CRD termination status: %w: %s", crd, status.Err(), status.Result())
-			}
-			if strings.TrimSpace(status.Result()) != "" {
-				terminating = append(terminating, crd)
-			}
-		}
-
-		if len(terminating) == 0 {
-			return nil
-		}
-
-		time.Sleep(interval)
-	}
-
-	return fmt.Errorf("timeout waiting for CRD terminating state to clear: %s", strings.Join(terminating, ", "))
 }
 
 func waitForNamespaceDeletionByName(ctx context.Context, client klient.Client, nsName string, timeout time.Duration) error {
@@ -756,6 +659,44 @@ func forceDeleteNamespacedTestResources(ctx context.Context, cfg *envconf.Config
 	return errors.Join(failures...)
 }
 
+// EKS tests own only a namespace they created. CreateTestFixture captures
+// its UID and registers one cleanup even when a later setup step fails.
+func createFixtureNamespace(ctx context.Context, t *testing.T, c klient.Client, name string) {
+	t.Helper()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: namespaceLabels()}}
+	if !isEKS() {
+		// Preserve local TLS and HAProxy setup on a reused profile.
+		_ = c.Resources(name).Create(ctx, ns)
+		return
+	}
+	if err := testutils.CreateTestFixture(ctx, t, c.Resources().GetControllerRuntimeClient(), ns); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func createFreshFixtureNamespace(ctx context.Context, t *testing.T, cfg *envconf.Config, name string) {
+	t.Helper()
+	if isEKS() {
+		createFixtureNamespace(ctx, t, cfg.Client(), name)
+		return
+	}
+	if err := ensureFreshNamespace(ctx, cfg, name); err != nil {
+		t.Fatalf("Failed to reset namespace %s: %v", name, err)
+	}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: namespaceLabels()}}
+	if err := cfg.Client().Resources().Create(ctx, ns); err != nil {
+		t.Fatalf("Failed to create namespace: %v", err)
+	}
+}
+
+// Local profiles can reuse fixtures. On EKS, CreateTestFixture already
+// registered UID-checked cleanup and a second, name-only teardown is unsafe.
+func localFixtureTeardown(feature *features.FeatureBuilder, teardown features.Func) {
+	if !isEKS() {
+		feature.Teardown(teardown)
+	}
+}
+
 func ensureFreshNamespace(ctx context.Context, cfg *envconf.Config, nsName string) error {
 	client := cfg.Client()
 	ns := &corev1.Namespace{}
@@ -765,6 +706,9 @@ func ensureFreshNamespace(ctx context.Context, cfg *envconf.Config, nsName strin
 	}
 	if err != nil {
 		return fmt.Errorf("failed to query namespace %s: %w", nsName, err)
+	}
+	if isEKS() {
+		return fmt.Errorf("refusing to reset existing EKS namespace %s", nsName)
 	}
 
 	log.Printf("Ensuring stale namespace is removed: %s", nsName)

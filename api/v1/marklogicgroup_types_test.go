@@ -135,6 +135,79 @@ func TestHelmifyPostProcessRestoresDynamicCRDSpecs(t *testing.T) {
 	}
 }
 
+func TestDynamicIdentityHistorySchemas(t *testing.T) {
+	var legacy DynamicHostStatus
+	if err := json.Unmarshal([]byte(`{"podName":"dynamic-0","hostId":"original","state":"joined","lastUpdated":"2023-11-14T22:13:20Z"}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.IdentityHistory != nil {
+		t.Fatal("1.3.1 status acquired synthetic identity history")
+	}
+	tracked := legacy
+	tracked.IdentityHistory = &DynamicHostIdentityHistory{Observed: map[string]string{"id.before-dispatch": ""}}
+	for _, id := range "abcdefghijklmno" {
+		tracked.IdentityHistory.Observed[string(id)] = "uid-" + string(id)
+	}
+	overflow := tracked.DeepCopy()
+	overflow.IdentityHistory.Exhausted = true
+	overflow.IdentityHistory.Observed["extra"] = "next"
+	if tracked.IdentityHistory.Exhausted || len(tracked.IdentityHistory.Observed) != 16 {
+		t.Fatal("deep copy shared the checkpoint or its ID map")
+	}
+	var native apiextensionsv1.JSONSchemaProps
+	for i, path := range []string{
+		"../../config/crd/bases/marklogic.progress.com_marklogicgroups.yaml",
+		"../../charts/marklogic-operator-kubernetes/templates/marklogicgroup-crd.yaml",
+	} {
+		crd := readStorageCRD(t, path)
+		status := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"]
+		host := status.Properties["dynamic"].Properties["hosts"].Items.Schema
+		history := host.Properties["identityHistory"]
+		if i == 0 {
+			native = history
+		} else if !reflect.DeepEqual(native, history) {
+			t.Fatal("native and Helm identity history schemas differ")
+		}
+		var internal apiextensions.JSONSchemaProps
+		if err := apiextensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(host, &internal, nil); err != nil {
+			t.Fatal(err)
+		}
+		structural, err := schema.NewStructural(&internal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		validator, _, err := validation.NewSchemaValidator(&internal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		full := tracked.DeepCopy()
+		full.IdentityHistory.Exhausted = true
+		for _, row := range []*DynamicHostStatus{&legacy, &tracked, full, overflow} {
+			data, err := json.Marshal(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var obj map[string]any
+			if err := json.Unmarshal(data, &obj); err != nil {
+				t.Fatal(err)
+			}
+			failures := validation.ValidateCustomResource(field.NewPath("host"), obj, validator)
+			if (len(failures) != 0) != (row == overflow) {
+				t.Fatalf("unexpected validation of %s by %s: %v", data, path, failures)
+			}
+			pruning.Prune(obj, structural, false)
+			after, err := json.Marshal(obj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var persisted DynamicHostStatus
+			if err := json.Unmarshal(after, &persisted); err != nil || !reflect.DeepEqual(*row, persisted) {
+				t.Fatalf("identity checkpoint lost on round trip through %s: %s -> %s (%v)", path, data, after, err)
+			}
+		}
+	}
+}
+
 func TestDynamicDrainCheckpointSchemas(t *testing.T) {
 	var native apiextensionsv1.JSONSchemaProps
 	for index, path := range []string{

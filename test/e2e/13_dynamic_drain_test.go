@@ -31,37 +31,26 @@ func runDynamicDrain(t *testing.T, persistent bool) {
 	if persistent {
 		mode = "pvc"
 	}
-	var s *drainScenario
-	t.Cleanup(func() {
-		if s != nil {
-			s.t = t
-			if t.Failed() {
-				s.diagnostics()
-			}
-			s.cleanup(t)
-		}
-	})
-	feature := features.New("Dynamic drain "+mode).WithLabel("type", "dynamic-drain").
-		Setup(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			s = newDrainScenario(ctx, t, cfg, mode, persistent)
+	// Each operation gets its own group UID and event budget. Sharing one
+	// group can exhaust client-go's event burst before cancellation starts.
+	scenario := func(prefix string, run func(*drainScenario)) features.Func {
+		return func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+			s := newDrainScenario(ctx, t, cfg, prefix+mode, persistent)
+			t.Cleanup(func() {
+				if t.Failed() {
+					s.diagnostics()
+				}
+				s.cleanup(t)
+			})
 			s.setup()
+			run(s)
 			return ctx
-		}).
-		Assess("Busy requests and queued tasks drain before exact pod retirement", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			s.ctx, s.t = ctx, t
-			s.busyRetirement()
-			return ctx
-		}).
-		Assess("Timeout stays blocked until an explicit one-use retry", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			s.ctx, s.t = ctx, t
-			s.timeoutRetry()
-			return ctx
-		}).
-		Assess("Pre-commit cancellation restores the original healthy host", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			s.ctx, s.t = ctx, t
-			s.cancellation()
-			return ctx
-		})
+		}
+	}
+	feature := features.New("Dynamic drain "+mode).WithLabel("type", "dynamic-drain").
+		Assess("Busy requests and queued tasks drain before exact pod retirement", scenario("", (*drainScenario).busyRetirement)).
+		Assess("Timeout stays blocked until an explicit one-use retry", scenario("retry-", (*drainScenario).timeoutRetry)).
+		Assess("Pre-commit cancellation restores the original healthy host", scenario("cancel-", (*drainScenario).cancellation))
 	testEnv.Test(t, feature.Feature())
 }
 
@@ -369,9 +358,6 @@ func (s *drainScenario) assertOperation(record *ml.DynamicDrainStatus, before dr
 	}
 }
 
-// eventSpamFilterBurst is the client-go event spam filter burst size per source and involved object.
-const eventSpamFilterBurst = 25
-
 func (s *drainScenario) assertEvents(before drainBaseline, operation string, reasons ...string) {
 	s.eventually(fmt.Sprintf("events for operation %s", operation), func() (bool, error) {
 		events, err := s.kube.CoreV1().Events(s.ns).List(s.ctx, metav1.ListOptions{})
@@ -379,12 +365,10 @@ func (s *drainScenario) assertEvents(before drainBaseline, operation string, rea
 			return false, err
 		}
 		found := make(map[string]bool)
-		groupEvents := 0
 		for _, event := range events.Items {
 			if event.InvolvedObject.UID != before.group.UID {
 				continue
 			}
-			groupEvents++
 			if strings.Contains(event.Message, "operation "+operation+" ") &&
 				strings.Contains(event.Message, "("+string(before.pod.UID)+")") {
 				found[event.Reason] = true
@@ -392,13 +376,7 @@ func (s *drainScenario) assertEvents(before drainBaseline, operation string, rea
 		}
 		for _, reason := range reasons {
 			if !found[reason] {
-				// client-go drops events beyond a per-object burst of 25 (refilled slowly), which the
-				// earlier scenarios of this fixture can exhaust; a missing event is then not a failure.
-				if groupEvents >= eventSpamFilterBurst {
-					s.t.Logf("event %s not found among %d stored events of the group; the client-side event rate limit is likely exhausted", reason, groupEvents)
-					continue
-				}
-				return false, nil
+				return false, fmt.Errorf("missing event %s for pod %s", reason, before.pod.UID)
 			}
 		}
 		return true, nil

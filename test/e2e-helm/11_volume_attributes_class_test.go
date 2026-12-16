@@ -9,10 +9,10 @@ import (
 )
 
 func TestVolumeAttributesClassNamespaceScoped(t *testing.T) {
+	trackTest(t)
 	if !strings.EqualFold(os.Getenv("E2E_VAC_ENABLED"), "true") {
 		t.Skip("set E2E_VAC_ENABLED=true on an isolated VAC-capable CSI cluster")
 	}
-	trackTest(t)
 	const namespace = "ml-ns-vac"
 	watched := false
 	for _, candidate := range strings.Split(watchedNamespaces, ",") {

@@ -166,8 +166,6 @@ func (oc *OperatorContext) ReconcileStatefulset() (reconcile.Result, error) {
 			patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
 			patch.IgnoreField("kind"))
 	}
-	logger.Info("Patch Diff:", "Diff", patchDiff.String())
-	logger.Info("statefulSetDef Spec:", "Spec", statefulSetDef.Spec.Replicas)
 	if err != nil {
 		logger.Error(err, "Error calculating patch")
 		return result.Error(err).Output()
@@ -198,7 +196,7 @@ func (oc *OperatorContext) ReconcileStatefulset() (reconcile.Result, error) {
 		if err != nil {
 			logger.Error(err, "Error getting pods for statefulset")
 		}
-		logger.Info("Pods in statefulSet: ", "Pods", pods.Items)
+		logger.Info("Pods in statefulSet", "count", len(pods.Items))
 	}
 
 	patchClient := client.MergeFrom(oc.MarklogicGroup.DeepCopy())
@@ -474,9 +472,8 @@ func (oc *OperatorContext) scaleUpPVCsAlreadyPrepared(cr *marklogicv1.MarklogicG
 
 // holdDynamicStatefulSetReplicas keeps a dynamic group's live replica count. Only the planned
 // scale-in state machine reduces it, one drained and retired host at a time, for both emptyDir
-// and PVC-backed groups. A scale-up is also held while an operation's retirement may have been
-// sent or is committed, so the retired pod is deleted before capacity is restored through the
-// regular join path.
+// and PVC-backed groups. A selected target must remain the highest ordinal until
+// cancellation or retirement completes, even if the desired count increases.
 func holdDynamicStatefulSetReplicas(cr *marklogicv1.MarklogicGroup, currentSts *appsv1.StatefulSet) bool {
 	if cr == nil || currentSts == nil || !cr.Spec.IsDynamic || cr.Spec.Replicas == nil || currentSts.Spec.Replicas == nil {
 		return false
@@ -490,6 +487,12 @@ func holdDynamicStatefulSetReplicas(cr *marklogicv1.MarklogicGroup, currentSts *
 	}
 	if drain == nil || dynamicDrainTerminal(drain.Phase) || drain.Target.StatefulSetUID != string(currentSts.UID) {
 		return false
+	}
+	// This pass runs before the lifecycle observes Pod deletion. Even
+	// during cancellation the selected ordinal can first appear or start
+	// terminating, so keep it in place while the operation verifies it.
+	if drain.UnplannedTermination || (drain.Target.PodName != "" && *cr.Spec.Replicas > *currentSts.Spec.Replicas) {
+		return true
 	}
 	checkpoint := drain.Checkpoint
 	if checkpoint == nil {
@@ -529,6 +532,9 @@ func (oc *OperatorContext) GetStatefulSet(namespace string, stateful string) (*a
 	err := oc.Client.Get(oc.Ctx, client.ObjectKey{Namespace: namespace, Name: stateful}, statefulInfo)
 	if err != nil {
 		logger.Info("MarkLogic statefulSet get action failed")
+		return nil, err
+	}
+	if err := oc.verifyGroupResource(statefulInfo, "StatefulSet"); err != nil {
 		return nil, err
 	}
 	logger.Info("MarkLogic statefulSet get action was successful")
@@ -794,9 +800,6 @@ func generateContainerParams(cr *marklogicv1.MarklogicGroup) containerParameters
 	if cr.Spec.HugePages.Enabled {
 		containerParams.HugePages = cr.Spec.HugePages
 	}
-	if cr.Spec.LogCollection.Enabled {
-		containerParams.LogCollection = cr.Spec.LogCollection
-	}
 
 	return containerParams
 }
@@ -864,7 +867,7 @@ func generateVolumes(stsName string, containerParams containerParameters) []core
 			VolumeSource: corev1.VolumeSource{
 				ConfigMap: &corev1.ConfigMapVolumeSource{
 					LocalObjectReference: corev1.LocalObjectReference{
-						Name: "fluent-bit",
+						Name: fluentBitConfigName(stsName),
 					},
 				},
 			},

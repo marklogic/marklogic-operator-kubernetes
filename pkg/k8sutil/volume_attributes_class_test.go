@@ -2672,12 +2672,40 @@ func TestVolumeAttributesClassProgressStall(t *testing.T) {
 }
 
 func TestVolumeAttributesClassClusterProgress(t *testing.T) {
+	autoscaled := func(seed, live int32) func(*marklogicv1.MarklogicCluster, *marklogicv1.MarklogicGroup) {
+		return func(c *marklogicv1.MarklogicCluster, g *marklogicv1.MarklogicGroup) {
+			entry := c.Spec.MarkLogicGroups[0]
+			entry.Persistence = c.Spec.Persistence.DeepCopy()
+			entry.IsDynamic, entry.Dynamic, entry.Replicas = true, autoscalingConfig(), &seed
+			g.Spec.IsDynamic, g.Spec.Dynamic, g.Spec.Replicas = true, autoscalingConfig(), &live
+		}
+	}
 	for _, test := range []struct {
 		name   string
 		mutate func(*marklogicv1.MarklogicCluster, *marklogicv1.MarklogicGroup)
 		state  marklogicv1.VolumeAttributesClassState
 		reason string
 	}{
+		{name: "autoscaled down", mutate: autoscaled(2, 1), state: marklogicv1.VolumeAttributesClassCompleted, reason: "VACApplied"},
+		{name: "autoscaled up incomplete evidence", mutate: autoscaled(1, 3), state: marklogicv1.VolumeAttributesClassUnknown, reason: "ChildStatusStale"},
+		{name: "autoscaled to zero", mutate: func(c *marklogicv1.MarklogicCluster, g *marklogicv1.MarklogicGroup) {
+			autoscaled(1, 0)(c, g)
+			progress := g.Status.Storage.VolumeAttributesClass
+			progress.PVCs, progress.State, progress.Reason = nil, marklogicv1.VolumeAttributesClassUnknown, "NoActivePVCs"
+			g.Status.Conditions[0].Status = metav1.ConditionUnknown
+		}, state: marklogicv1.VolumeAttributesClassUnknown, reason: "NoActivePVCs"},
+		{name: "autoscaling handover", mutate: func(c *marklogicv1.MarklogicCluster, g *marklogicv1.MarklogicGroup) {
+			autoscaled(1, 1)(c, g)
+			g.Spec.Dynamic = nil
+		}, state: marklogicv1.VolumeAttributesClassUnknown, reason: "ChildSpecNotConverged"},
+		{name: "autoscaling changed class", mutate: func(c *marklogicv1.MarklogicCluster, g *marklogicv1.MarklogicGroup) {
+			autoscaled(2, 1)(c, g)
+			c.Spec.MarkLogicGroups[0].Persistence.VolumeAttributesClassName = pointerToVACStorageClass("new")
+		}, state: marklogicv1.VolumeAttributesClassUnknown, reason: "ChildSpecNotConverged"},
+		{name: "manual replicas differ", mutate: func(c *marklogicv1.MarklogicCluster, g *marklogicv1.MarklogicGroup) {
+			autoscaled(2, 1)(c, g)
+			c.Spec.MarkLogicGroups[0].Dynamic, g.Spec.Dynamic = nil, nil
+		}, state: marklogicv1.VolumeAttributesClassUnknown, reason: "ChildSpecNotConverged"},
 		{name: "applied", state: marklogicv1.VolumeAttributesClassCompleted, reason: "VACApplied"},
 		{name: "missing group", mutate: func(_ *marklogicv1.MarklogicCluster, group *marklogicv1.MarklogicGroup) {
 			group.Name = "not-the-managed-group"
@@ -2746,6 +2774,7 @@ func TestVolumeAttributesClassClusterProgress(t *testing.T) {
 			if before != saved.ResourceVersion {
 				t.Fatal("unchanged cluster aggregation must not write status")
 			}
+			cluster.Spec.MarkLogicGroups[0].Persistence = nil
 			cluster.Spec.Persistence = &marklogicv1.Persistence{Enabled: false, Size: "20Gi"}
 			cluster.Spec.AdditionalVolumeClaimTemplates = nil
 			cluster.ResourceVersion = saved.ResourceVersion
@@ -2807,6 +2836,19 @@ func TestVolumeAttributesClassProgressEdgeCases(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			operator, _, _, claim := liveVolumeAttributesClassFixture(t)
 			test.mutate(operator, claim)
+			if test.reason == "VACUnsupported" || test.reason == "VACNotFound" {
+				next, err := operator.ReconcileVolumeAttributesClasses()
+				if err != nil || next.RequeueAfter != 30*time.Second {
+					t.Fatalf("expected scheduled fallback, got %+v, %v", next, err)
+				}
+				saved := &corev1.PersistentVolumeClaim{}
+				if err := operator.Client.Get(operator.Ctx, client.ObjectKeyFromObject(claim), saved); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(saved.Spec, claim.Spec) {
+					t.Fatal("fallback modified bound claim")
+				}
+			}
 			if _, err := operator.observeVolumeAttributesClasses(nil); err != nil {
 				t.Fatal(err)
 			}
@@ -2817,6 +2859,21 @@ func TestVolumeAttributesClassProgressEdgeCases(t *testing.T) {
 			status := saved.Status.Storage.VolumeAttributesClass
 			if status.State != test.state || status.Reason != test.reason {
 				t.Fatalf("status = %+v", status)
+			}
+			if test.reason == "VACNotFound" {
+				profile := &storagev1.VolumeAttributesClass{ObjectMeta: metav1.ObjectMeta{Name: "premium"}, DriverName: "ebs.csi.aws.com", Parameters: map[string]string{"profile": "premium"}}
+				if err := operator.Client.Create(operator.Ctx, profile); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := operator.ReconcileVolumeAttributesClasses(); err != nil {
+					t.Fatal(err)
+				}
+				if err := operator.Client.Get(operator.Ctx, client.ObjectKeyFromObject(claim), claim); err != nil {
+					t.Fatal(err)
+				}
+				if claim.Spec.VolumeAttributesClassName == nil || *claim.Spec.VolumeAttributesClassName != "premium" {
+					t.Fatal("restored VAC was not applied on the next reconcile")
+				}
 			}
 			if test.reason == "ProviderCooldown" && !strings.Contains(status.PVCs[0].Message, "retry after cooldown") {
 				t.Fatal("provider error details must be retained")

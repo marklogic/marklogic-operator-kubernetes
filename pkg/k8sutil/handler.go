@@ -62,7 +62,7 @@ func (oc *OperatorContext) reconcileMarklogicGroup(resizeWait *reconcile.Result)
 		return result.Output()
 	}
 
-	if oc.MarklogicGroup.Spec.LogCollection.Enabled {
+	if logs := oc.MarklogicGroup.Spec.LogCollection; logs != nil && logs.Enabled {
 		if result := oc.ReconcileFluentBitConfigMap(); result.Completed() {
 			return result.Output()
 		}
@@ -129,7 +129,9 @@ func (cc *ClusterContext) reconcileClusterCore(outcome *reconcileOutcome) {
 	if cc.MarklogicCluster.Spec.HAProxy != nil && cc.MarklogicCluster.Spec.HAProxy.Enabled {
 		if step := cc.ReconcileHAProxy(); step.Completed() {
 			outcome.addStep(step)
-			return
+			if _, committed := step.(committedDrainPoll); !committed {
+				return
+			}
 		}
 		if cc.MarklogicCluster.Spec.HAProxy.Ingress.Enabled {
 			outcome.addStep(cc.ReconcileIngress())

@@ -51,14 +51,8 @@ spec:
         - name: KUBERNETES_CLUSTER_DOMAIN
           value: {{ quote .Values.kubernetesClusterDomain }}
         {{- if eq .Values.scope.type "namespace" }}
-        {{- $ns := .Values.scope.watchNamespaces }}
-        {{- if not $ns }}
-          {{- $ns = .Release.Namespace }}
-        {{- else if kindIs "slice" $ns }}
-          {{- $ns = join "," $ns }}
-        {{- end }}
         - name: WATCH_NAMESPACE
-          value: {{ $ns | quote }}
+          value: {{ include "marklogic-operator-kubernetes.watchNamespaces" . | quote }}
         {{- end }}
         image: {{ .Values.controllerManager.manager.image.repository }}:{{ .Values.controllerManager.manager.image.tag
           | default .Chart.AppVersion }}

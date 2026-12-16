@@ -134,7 +134,7 @@ func TestIdleCandidateReappliesCommittedConfigurationAfterRestart(t *testing.T) 
 	defer listener.Close()
 	commands := make(chan string, 4)
 	go func() {
-		for _, response := range []string{"Success=1\n", "456 worker\n"} {
+		for _, response := range []string{testServerStateHeader, "Success=1\n", "456 worker\n"} {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
@@ -151,8 +151,11 @@ func TestIdleCandidateReappliesCommittedConfigurationAfterRestart(t *testing.T) 
 	if err := reconcileIdle(ctx, r, idle); err != nil {
 		t.Fatal(err)
 	}
+	if got := <-commands; got != "@1 show servers state" {
+		t.Fatalf("first master command = %q, want the server state dump", got)
+	}
 	if got := <-commands; got != "reload" {
-		t.Fatalf("first master command = %q, want reload", got)
+		t.Fatalf("second master command = %q, want reload", got)
 	}
 	for _, name := range []string{"active.cfg", "committed.cfg"} {
 		data, err := os.ReadFile(r.path(name))
@@ -699,6 +702,32 @@ func TestForgetMakesThePhaseNewAfterARestart(t *testing.T) {
 	state.forget()
 	if state.retryPhase != "" || state.lastReported != "" || state.pending != nil || state.pendingFingerprint != "" {
 		t.Fatalf("restart must clear what was remembered: %+v", state)
+	}
+}
+
+func TestInterruptedRestoreMustConfirmTheRunningWorker(t *testing.T) {
+	r := Reloader{Dir: testDir(t), Binary: "false"}
+	w := &watcher{r: r}
+	ctx := context.Background()
+	if !w.recoverInterrupted(ctx) {
+		t.Fatal("startup must not wait for a config that has never been written")
+	}
+	for name, data := range map[string]string{"active.cfg": "failed", "committed.cfg": "original"} {
+		if err := r.write(name, []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if w.recoverInterrupted(ctx) {
+		t.Fatal("a missing CLI socket cannot confirm a restore")
+	}
+	if w.recoverInterrupted(ctx) {
+		t.Fatal("matching files cannot confirm a pending reload")
+	}
+	if err := r.clearRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	if !w.recoverInterrupted(ctx) {
+		t.Fatal("confirmed restore must allow processing to resume")
 	}
 }
 

@@ -26,7 +26,7 @@ This operator supports MarkLogic 11.1 or later.
 The MarkLogic Operator can be deployed in two modes:
 
 - **Cluster-Scoped (Default)**: Watches and manages MarkLogic resources across all namespaces in the cluster
-- **Namespace-Scoped**: Watches and manages MarkLogic resources only in a specific namespace
+- **Namespace-Scoped**: Watches and manages MarkLogic resources in selected namespaces
 
 For detailed information on scope configuration, see [Operator Scope Configuration](./docs/operator-scope-configuration.md).
 
@@ -39,41 +39,117 @@ helm repo add marklogic-operator https://marklogic.github.io/marklogic-operator-
 helm repo update
 ```
 
-2. Install or upgrade the Helm Chart for MarkLogic Operator: 
+2. For a new installation, choose one scope below. For an existing release, review [Upgrading from 1.3.x](#upgrading-from-13x) and the [object storage upgrade sequence](#configure-object-storage-credentials) first.
 
 **For cluster-scoped deployment (default - watches all namespaces):**
 ```sh
 helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-operator-system --create-namespace
 ```
 
-**For namespace-scoped deployment (watches only a specific namespace):**
+**For namespace-scoped deployment, choose one example.**
+
+Namespace scope requires `metrics.secure=false`. This exposes unauthenticated HTTP metrics on port 8080. Restrict access to trusted scrapers. Cluster scope defaults to authenticated HTTPS on port 8443. Create any additional watched namespaces first. Helm creates Roles and RoleBindings in those namespaces and the release namespace, which the manager always includes in its cache for leader election. Installation also requires cluster permissions for CRDs and storage read access.
+
 ```sh
 # Watch the same namespace where operator is deployed
-helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-prod --create-namespace --set scope.type=namespace
+helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-prod --create-namespace --set scope.type=namespace --set metrics.secure=false
 
 # Or watch a different namespace
-helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-operator-system --create-namespace --set scope.type=namespace --set scope.watchNamespaces=marklogic-prod
+helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-operator-system --create-namespace --set scope.type=namespace --set metrics.secure=false --set scope.watchNamespaces=marklogic-prod
 
 # Or watch multiple namespaces
-helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-operator-system --create-namespace --set scope.type=namespace --set scope.watchNamespaces="prod,staging,dev"
+helm upgrade marklogic-operator marklogic-operator/marklogic-operator-kubernetes --version=1.4.0 --install --namespace marklogic-operator-system --create-namespace --set scope.type=namespace --set metrics.secure=false --set 'scope.watchNamespaces=prod\,staging\,dev'
 ```
 
 See [Operator Scope Configuration](./docs/operator-scope-configuration.md) for more deployment options and examples.
 
-3. Make sure the Marklogic Operator pod is running:
+3. Check the operator pod in the release namespace. Substitute `marklogic-prod` for the same-namespace example.
 ```sh
 kubectl get pods -n marklogic-operator-system 
 ```
 
 4. Use this command to verify CRDs are correctly installed:
 ```sh
-kubectl get crd -n marklogic-operator-system | grep 'marklogic'
+kubectl get crd | grep 'marklogic'
 ```
 
 ### Upgrading from 1.3.x
 
 `helm upgrade` updates the CRDs, RBAC and operator in place; StatefulSets, PVCs and data are
 preserved. Review the following before upgrading, because some existing pods are restarted:
+
+* **Install the matching CRDs before starting the new controller.** Use the
+  chart and controller from the same build, including when moving between
+  release candidates. Dynamic EmptyDir groups record additional host IDs
+  while replacing a Pod. An older Group CRD can discard this information.
+  The controller requires a valid status checkpoint before sending init.
+  See [dynamic host identity recovery](docs/dynamic-enode-hpa-technical.md#dynamic-host-identity-recovery).
+* **Plan for lost PVC-backed dynamic host registrations.** During ordinary
+  scale-down, a registered host can reattach its retained PVC without cleanup.
+  When 1.4.0 detects a missing registration, it pauses automatic rejoin
+  and leaves the data intact, even with additional Job permissions.
+  Before upgrading, check for outstanding cleanup Jobs and Pods. Match each
+  retained data PVC to its previous host and check current membership.
+  If a previously used volume has no corresponding host history or the
+  registration is missing, preserve the PVC and contact Progress Support
+  before upgrading. See
+  [PVC restart recovery limits](docs/spec/Dynamic%20Host.md#pvc-backed-restart-recovery-handling).
+* **Verify management TLS before upgrading.** When TLS on default app servers uses
+  `tls.caSecretName`, 1.4.0 verifies the server chain against the Secret's `cacert.pem`
+  and the Pod DNS name against a DNS subject alternative name (SAN). A CN alone fails.
+  Check the bootstrap Manage endpoint (8002) for dynamic groups and object storage,
+  and each dynamic Admin endpoint (8001) before joining, including future HPA ordinals.
+  The operator verifies the Pod FQDN even when connecting by Pod IP. A CA Secret alone
+  works only if the endpoint already presents a trusted certificate for that name.
+  For named certificates the Pod selects the file by exact CN. The `copy-certs`
+  init container requires an RSA server certificate and matching private key.
+  Put the root CA and any issuing intermediate CAs in `cacert.pem`. The init
+  container reads only the first certificate from `tls.crt` for chain validation.
+  Check the certificate chain, key pair and Pod FQDN for the target group,
+  namespace and cluster domain. Verify what the live ports serve before
+  upgrading. The existing self-signed mode without a configured CA still
+  encrypts traffic without verifying the server identity. Keep the CA configured
+  for authenticated TLS.
+* **Check the saved operator scope.** Chart 1.4.0 rejects a nonempty
+  `scope.watchNamespaces` with `scope.type=cluster`. Before reusing 1.3.x values,
+  set `watchNamespaces: ""` under `scope` and review `metrics.secure` (default `true` for
+  cluster scope). If only selected namespaces should be watched, use `scope.type=namespace` and
+  `metrics.secure=false`. Restrict access to the HTTP metrics port.
+* **Check both image tags.** Reusing old Helm values can keep the manager and HAProxy
+  installer on 1.3.x. Verify `controllerManager.manager.image.tag` and any
+  `controllerManager.manager.haproxyReloaderImage` override in the rendered Deployment.
+  Quote numeric-looking image tags in values files. On the command line, use
+  `--set-string controllerManager.manager.image.tag=12345`. Helm can otherwise
+  interpret the tag as a number and render a different or invalid image.
+* **Review the HAProxy Service ports.** The Service now publishes the configured TCP
+  and group-specific listeners. If you changed the Service to NodePort or LoadBalancer,
+  review external access rules before upgrading. A port-based app server with
+  `port: 18000` and `targetPort: 8000` receives traffic on HAProxy port 18000.
+  HAProxy then connects to MarkLogic on port 8000.
+* **Plan the Fluent Bit rollout.** Each logging group now mounts its own
+  `<group>-fluent-bit` ConfigMap. Existing pods keep the shared configuration until
+  replaced. For `OnDelete`, schedule a controlled rotation before changing log destinations
+  or removing the group that owns the old ConfigMap. See the [migration notes](docs/log-collection.md).
+* **Check group names ending in `-cluster`.** The Service named exactly like the group
+  must have `clusterIP: None` for Pod DNS. If an older operator assigned it an IP,
+  schedule a controlled replacement of that Service. The operator reports the conflict
+  and leaves the existing Service intact. Keep the separate `<group>-cluster` client Service.
+  For example, for a group called `data-cluster`, the following command should return
+  `None`. The client Service is `data-cluster-cluster`.
+
+  ```sh
+  kubectl -n prod get service data-cluster -o jsonpath='{.spec.clusterIP}{"\n"}'
+  ```
+
+* **Check existing PVC requests before resizing.** For each claim template,
+  compare the desired size with the largest storage request among that template's
+  PVCs, including expansions still in progress. If a single PVC was expanded
+  outside the operator, a smaller group target is rejected as a shrink. Review
+  quota, capacity and cost before increasing the target for the remaining claims.
+
+  ```sh
+  kubectl -n prod get pvc -o custom-columns='CLAIM:.metadata.name,REQUEST:.spec.resources.requests.storage,CAPACITY:.status.capacity.storage'
+  ```
 
 * **HAProxy pods roll once.** Every HAProxy Deployment gains the hot-reload init container and
   sidecar (see [HAProxy configuration hot reload](#haproxy-configuration-hot-reload)). Existing
@@ -130,6 +206,10 @@ covers requirements, state transitions, checkpoints, recovery, diagnostics and
 validation boundaries.
 
 ### HAProxy configuration hot reload
+
+With HAProxy enabled, set `spec.haproxy.replicas` to at least one or omit it for the
+default of one. A non-positive value reports a failed reload and leaves any existing
+Deployment unchanged. Correct the replica count before retrying dynamic scale-in.
 
 HAProxy uses a pod-local sidecar for validated master-worker reloads by default;
 the operator does not require `pods/exec`, and no additional field is needed.
@@ -265,11 +345,58 @@ pod's entry in the `marklogic-haproxy-reload-status` ConfigMap. Reports include 
 identity and fresh, verified process observations; a missing or stale report is not
 proof that connections have finished.
 
+**Path-based routing.** Use `/team` for a subtree. It matches `/team` and
+`/team/child` and excludes `/teamx`. The root path `/` keeps the original
+request path. More specific paths take precedence. TCP listeners that span
+multiple groups resolve each Pod through its own group Service.
+
+**Ingress and group overrides.** Each cluster-level app path must have a
+matching HTTP listener after group overrides. A nonempty group `appServers`
+list replaces the inherited list. A path listener must match the path and
+target port. A direct listener must match the public port and target port.
+If both match exactly, the cluster routing mode selects the listener.
+A trailing slash alone cannot move a direct rule to the shared listener.
+
+Ingress treats `/team` and `/team/` as the same Prefix. HAProxy keeps the
+configured group paths and their backend pools separate. A listener for
+`/team/` alone does not handle `/team` or `/team/child`. These requests
+can reach a less specific route or return HTTP 503. Use the same spelling
+without a trailing slash on both the cluster and the group for a subtree.
+
+A group-only app does not automatically get an Ingress rule. On a shared
+frontend, a public `/team` prefix can still reach a group route such as
+`/team/b`. HAProxy selects a backend by path across that frontend. Adding
+a host to Ingress does not isolate that host's group routes.
+Disabling Ingress management can leave the previous rules in place. Verify
+the live Ingress and Service before treating a path as withdrawn.
+Keep internal routes outside public prefixes and check access controls
+before enabling the Ingress.
+
+Each path listener needs a nonempty path.
+A generated prefix must resolve to one backend for its host. When no matching
+listener exists, correct the group overrides or remove the stale public rule.
+Enabling HAProxy with no active listeners also fails validation. The last
+working configuration can still serve traffic after a rejected update.
+Check the Service, Ingress and committed configuration before assuming a
+route has been withdrawn.
+
+**Dynamic scale-out.** HAProxy adds HTTP and TCP backends only for ready Pods
+whose current UID matches the recorded MarkLogic membership. A replacement Pod
+must establish membership before it can receive new traffic. Verify the group
+host records and the committed HAProxy configuration after scaling.
+
 **Dynamic scale-in.** A durable operation drains one highest-ordinal pod at a time,
 independently of busy lower ordinals. It verifies HAProxy exclusion and natural
 old-worker completion, then checks host-specific requests and queued/executing
-Task Server work through the bootstrap Management API on port 8002 using Basic
-or Digest authentication.
+Task Server work through the bootstrap Management API on port 8002.
+The operator prefers Digest. It accepts a Basic challenge only for a bootstrap
+server configured for path-based routing. Before upgrading a custom Basic-only
+server, confirm that configuration or enable Digest. Use TLS with a trusted CA
+to protect credentials. When TLS is enabled, the operator reads `cacert.pem`
+from the configured `caSecretName` and verifies the Pod DNS name, including
+when joining by Pod IP. An invalid or missing configured CA blocks the request.
+The bootstrap and joining servers can use separate CA Secrets. Without a
+configured CA, self-signed deployments still skip certificate verification.
 Fresh identity, workload and routing checks precede irreversible actions; unavailable
 evidence never means idle. EmptyDir membership is removed and absence confirmed;
 PVC-backed membership and PVC contents are retained, with `Retain` policies and
@@ -388,12 +515,12 @@ After fixing an external problem, such as MarkLogic privileges, retry a failed p
 **Install and upgrade:** the expanded `MarklogicCluster` schema must be established before an operator that reconciles `spec.objectStorage` starts, because an older schema prunes the new status fields.
 
 * **Fresh Helm install:** run `helm install` as usual; the chart creates its CRDs with the correct release ownership. Do not pre-apply a rendered CRD with `kubectl apply` on a fresh install: Helm then refuses to adopt it because the `meta.helm.sh/release-name` and `meta.helm.sh/release-namespace` annotations are missing.
-* **Helm upgrade of an existing release:** stop the old operator, apply the new CRD, wait until it is established, then upgrade (the upgrade restores the operator's replicas):
+* **Helm upgrade of an existing release:** Prepare a reviewed 1.4.0 values file that preserves the release scope, watch list, metrics settings, image overrides and other customizations. Use the same release name and namespace. Review field ownership conflicts before forcing any changes. Then stop the old operator, apply the new CRD, wait until it is established, then upgrade (the upgrade restores the operator's replicas):
 ```sh
 kubectl -n <operator-namespace> scale deployment <operator-deployment> --replicas=0
-helm template <release> <chart> -n <operator-namespace> --show-only templates/marklogiccluster-crd.yaml | kubectl apply --server-side --force-conflicts -f -
+helm template <release> <chart> -n <operator-namespace> -f reviewed-values.yaml --show-only templates/marklogiccluster-crd.yaml | kubectl apply --server-side --force-conflicts -f -
 kubectl wait --for=condition=Established crd/marklogicclusters.marklogic.progress.com --timeout=60s
-helm upgrade <release> <chart> -n <operator-namespace>
+helm upgrade <release> <chart> -n <operator-namespace> -f reviewed-values.yaml
 ```
 Server-side apply keeps the Helm ownership annotations already on the CRD.
 * **Kustomize:** apply the CRD layer, wait, then apply the manager layer:
@@ -463,7 +590,7 @@ kind: MarklogicCluster
 metadata:
   name: my-ml-cluster
 spec:
-  image: progressofficial/marklogic-db:12.1.0-ubi9-rootless-2.3.1
+  image: progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0
   
   markLogicGroups:
   - name: dnode

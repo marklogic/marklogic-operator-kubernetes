@@ -3430,7 +3430,7 @@ spec:
                     type: string
                 type: object
               image:
-                default: progressofficial/marklogic-db:12.1.0-ubi9-rootless-2.3.1
+                default: progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0
                 maxLength: 256
                 type: string
               imagePullPolicy:
@@ -5705,6 +5705,24 @@ spec:
                           type: string
                         hostname:
                           type: string
+                        identityHistory:
+                          description: |-
+                            IdentityHistory preserves additional host IDs across unresolved EmptyDir replacements.
+                            It is cleared when membership is confirmed.
+                          properties:
+                            exhausted:
+                              description: Exhausted stops automatic recovery if another
+                                identity cannot be recorded safely.
+                              type: boolean
+                            observed:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                Observed maps each additional host ID to the only Pod UID that could have joined
+                                with it, or an empty string if it predates the pending join.
+                              maxProperties: 16
+                              type: object
+                          type: object
                         lastUpdated:
                           format: date-time
                           type: string

@@ -4,12 +4,15 @@ package k8sutil
 
 import (
 	"context"
+	"fmt"
+	"maps"
 
 	"github.com/go-logr/logr"
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/mlmanage"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	controllerClient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -141,6 +144,23 @@ func (oc *OperatorContext) GetMarkLogicServer() *marklogicv1.MarklogicGroup {
 	return oc.MarklogicGroup
 }
 
+// A group can be recreated with the same name while its old children still exist.
+func (oc *OperatorContext) verifyGroupResource(obj controllerClient.Object, kind string) error {
+	group := oc.MarklogicGroup
+	if group.UID == "" || !metav1.IsControlledBy(obj, group) || obj.GetDeletionTimestamp() != nil {
+		return fmt.Errorf("cannot reconcile %s %s/%s: terminating or not controlled by MarklogicGroup %s", kind, obj.GetNamespace(), obj.GetName(), group.Name)
+	}
+	return nil
+}
+
+func (cc *ClusterContext) verifyClusterResource(obj controllerClient.Object) error {
+	cluster := cc.MarklogicCluster
+	if cluster.UID == "" || !metav1.IsControlledBy(obj, cluster) || obj.GetDeletionTimestamp() != nil {
+		return fmt.Errorf("%T %s is terminating or not controlled by MarklogicCluster %s", obj, controllerClient.ObjectKeyFromObject(obj), cluster.Name)
+	}
+	return nil
+}
+
 func (oc *OperatorContext) GetLogger() logr.Logger {
 	return oc.ReqLogger
 }
@@ -190,7 +210,10 @@ func (cc *ClusterContext) GetHAProxyLabels(name string) map[string]string {
 }
 
 func (cc *ClusterContext) GetClusterAnnotations() map[string]string {
-	return cc.Annotations
+	// Child-specific overrides must not affect siblings or the parent context.
+	annotations := make(map[string]string, len(cc.Annotations))
+	maps.Copy(annotations, cc.Annotations)
+	return annotations
 }
 
 func (cc *ClusterContext) SetClusterLabels(labels map[string]string) {

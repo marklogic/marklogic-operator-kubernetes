@@ -4,17 +4,22 @@ package k8sutil
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"strings"
 	"time"
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/mlmanage"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -152,7 +157,14 @@ func (cc *ClusterContext) ReconcileObjectStorage() (reconcile.Result, error) {
 // applyPendingPuts checks bootstrap readiness once, then applies each provider independently.
 func (cc *ClusterContext) applyPendingPuts(ctx context.Context, cluster *marklogicv1.MarklogicCluster, puts []*providerWork) {
 	credentialClient, prerequisiteErr := cc.newBootstrapCredentialClient(ctx, cluster)
+	if prerequisiteErr == nil {
+		defer credentialClient.httpClient.CloseIdleConnections()
+	}
 	for _, work := range puts {
+		// A successful probe or a previous PUT may predate a replacement.
+		if prerequisiteErr == nil {
+			prerequisiteErr = credentialClient.recheck(ctx)
+		}
 		if prerequisiteErr != nil {
 			work.result = bootstrapPendingResult(work.eval.put, bootstrapProbeMessage(prerequisiteErr))
 			continue
@@ -162,8 +174,18 @@ func (cc *ClusterContext) applyPendingPuts(ctx context.Context, cluster *marklog
 	}
 }
 
-func (cc *ClusterContext) newBootstrapCredentialClient(ctx context.Context, cluster *marklogicv1.MarklogicCluster) (mlmanage.CredentialClient, error) {
-	host, useTLS, err := bootstrapManagementEndpoint(cluster)
+type bootstrapCredentialClient struct {
+	mlmanage.CredentialClient
+	httpClient *http.Client
+	recheck    func(context.Context) error
+}
+
+func (cc *ClusterContext) newBootstrapCredentialClient(ctx context.Context, cluster *marklogicv1.MarklogicCluster) (*bootstrapCredentialClient, error) {
+	host, _, err := bootstrapManagementEndpoint(cluster)
+	if err != nil {
+		return nil, err
+	}
+	target, err := verifyBootstrapService(ctx, cc.APIReader, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -175,18 +197,134 @@ func (cc *ClusterContext) newBootstrapCredentialClient(ctx context.Context, clus
 	if factory == nil {
 		factory = defaultCredentialClientFactory
 	}
-	credentialClient := factory(mlmanage.ClientOptions{
-		Host:     host,
-		Username: username,
-		Password: password,
-		UseTLS:   useTLS,
-		// Follows the existing Management API transport behavior for operator-managed certificates.
-		InsecureSkipVerify: useTLS,
-	})
-	if err := credentialClient.CheckBootstrapReady(ctx, host); err != nil {
+	tls, allowBasic := bootstrapManagementSettings(cluster)
+	opts, err := managementOptions(ctx, cc.objectStorageReader(), cluster.Namespace, host, username, password, tls, allowBasic)
+	if err != nil {
 		return nil, err
 	}
-	return credentialClient, nil
+	recheck := func(ctx context.Context) error {
+		current, err := verifyBootstrapService(ctx, cc.APIReader, cluster)
+		if err != nil {
+			return err
+		}
+		if *current != *target {
+			return &bootstrapPrerequisiteError{message: "the bootstrap endpoint changed."}
+		}
+		return nil
+	}
+	opts.HTTPClient = bootstrapHTTPClient(opts, target.ip, recheck, (&net.Dialer{}).DialContext)
+	credentialClient := factory(opts)
+	if err := credentialClient.CheckBootstrapReady(ctx, host); err != nil {
+		opts.HTTPClient.CloseIdleConnections()
+		return nil, err
+	}
+	return &bootstrapCredentialClient{CredentialClient: credentialClient, httpClient: opts.HTTPClient, recheck: recheck}, nil
+}
+
+// Keep the original URL, Host header and TLS identity. Never resolve the Service
+// name again to select a backend, even on an authentication retry or reconnect.
+func bootstrapHTTPClient(opts mlmanage.ClientOptions, ip string, recheck func(context.Context) error,
+	dial func(context.Context, string, string) (net.Conn, error)) *http.Client {
+	const timeout = 15 * time.Second
+	address := net.JoinHostPort(opts.Host, "8002")
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != address {
+			return nil, errors.New("unexpected bootstrap endpoint")
+		}
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		if err := recheck(ctx); err != nil {
+			return nil, err
+		}
+		conn, err := dial(ctx, network, net.JoinHostPort(ip, "8002"))
+		if err != nil {
+			return nil, err
+		}
+		// The IP could have been reassigned while connecting. Verify before
+		// handing the socket to HTTP, including on authentication retries.
+		if err := recheck(ctx); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	}}
+	if opts.UseTLS {
+		transport.TLSClientConfig = &tls.Config{
+			ServerName: opts.Host, RootCAs: opts.RootCAs,
+			InsecureSkipVerify: opts.InsecureSkipVerify && opts.RootCAs == nil,
+		}
+	}
+	return &http.Client{Transport: transport, Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+type bootstrapTarget struct {
+	group, service, statefulSet, pod types.UID
+	ip                               string
+}
+
+// Credential reconciliation also runs after a core reconciliation error.
+// The governing Service alone cannot establish who controls its selected Pods.
+func verifyBootstrapService(ctx context.Context, reader client.Reader, cluster *marklogicv1.MarklogicCluster) (*bootstrapTarget, error) {
+	live := &marklogicv1.MarklogicCluster{}
+	if reader == nil || cluster.UID == "" || reader.Get(ctx, client.ObjectKeyFromObject(cluster), live) != nil ||
+		live.DeletionTimestamp != nil || live.UID != cluster.UID || live.Generation != cluster.Generation {
+		return nil, &bootstrapPrerequisiteError{message: "the live bootstrap endpoint cannot be verified."}
+	}
+	for _, spec := range cluster.Spec.MarkLogicGroups {
+		if spec == nil || !spec.IsBootstrap {
+			continue
+		}
+		key := client.ObjectKey{Namespace: cluster.Namespace, Name: spec.Name}
+		group := &marklogicv1.MarklogicGroup{}
+		if err := reader.Get(ctx, key, group); err != nil || group.DeletionTimestamp != nil ||
+			group.UID == "" || !metav1.IsControlledBy(group, cluster) || group.Spec.Name != spec.Name ||
+			group.Spec.IsDynamic || group.Spec.BootstrapHost != "" {
+			return nil, &bootstrapPrerequisiteError{message: "the bootstrap group is missing or its ownership cannot be verified."}
+		}
+		svc := &corev1.Service{}
+		if err := reader.Get(ctx, key, svc); err != nil || svc.DeletionTimestamp != nil || svc.UID == "" ||
+			!metav1.IsControlledBy(svc, group) || svc.Spec.ClusterIP != corev1.ClusterIPNone ||
+			!equality.Semantic.DeepEqual(svc.Spec.Selector, getSelectorLabels(spec.Name)) {
+			return nil, &bootstrapPrerequisiteError{message: "the bootstrap headless Service or its ownership cannot be verified."}
+		}
+		sts := &appsv1.StatefulSet{}
+		if err := reader.Get(ctx, key, sts); err != nil || client.ObjectKeyFromObject(sts) != key || sts.DeletionTimestamp != nil || sts.UID == "" ||
+			!dynamicPVCOwnedBy(sts, group, marklogicv1.GroupVersion.WithKind("MarklogicGroup")) ||
+			sts.Spec.ServiceName != svc.Name || !equality.Semantic.DeepEqual(sts.Spec.Selector, LabelSelectors(svc.Spec.Selector)) {
+			return nil, &bootstrapPrerequisiteError{message: "the bootstrap StatefulSet or its ownership cannot be verified."}
+		}
+		key.Name += "-0"
+		pod := &corev1.Pod{}
+		if err := reader.Get(ctx, key, pod); err != nil || client.ObjectKeyFromObject(pod) != key || pod.DeletionTimestamp != nil || pod.UID == "" ||
+			!dynamicPVCOwnedBy(pod, sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet")) ||
+			pod.Spec.Hostname != key.Name || pod.Spec.Subdomain != svc.Name || pod.Spec.HostNetwork ||
+			!labels.SelectorFromSet(svc.Spec.Selector).Matches(labels.Set(pod.Labels)) ||
+			pod.Status.Phase != corev1.PodRunning || !net.ParseIP(pod.Status.PodIP).IsGlobalUnicast() {
+			return nil, &bootstrapPrerequisiteError{message: "the bootstrap Pod or its identity cannot be verified."}
+		}
+		selected := &corev1.PodList{}
+		if err := reader.List(ctx, selected, client.InNamespace(key.Namespace), client.MatchingLabels(svc.Spec.Selector)); err != nil || selected.Continue != "" {
+			return nil, &bootstrapPrerequisiteError{message: "the bootstrap Service targets cannot be verified."}
+		}
+		found := false
+		for i := range selected.Items {
+			p := &selected.Items[i]
+			if p.Name == key.Name {
+				if found || p.UID != pod.UID || p.ResourceVersion != pod.ResourceVersion || p.DeletionTimestamp != nil || p.Status.PodIP != pod.Status.PodIP {
+					return nil, &bootstrapPrerequisiteError{message: "the bootstrap Pod changed during verification."}
+				}
+				found = true
+			} else if (p.Spec.Hostname == key.Name && p.Spec.Subdomain == svc.Name) || net.ParseIP(p.Status.PodIP).Equal(net.ParseIP(pod.Status.PodIP)) {
+				return nil, &bootstrapPrerequisiteError{message: "the bootstrap Service has ambiguous targets."}
+			}
+		}
+		if !found {
+			return nil, &bootstrapPrerequisiteError{message: "the bootstrap Pod changed during verification."}
+		}
+		return &bootstrapTarget{group: group.UID, service: svc.UID, statefulSet: sts.UID, pod: pod.UID, ip: pod.Status.PodIP}, nil
+	}
+	return nil, &bootstrapPrerequisiteError{message: "the bootstrap group is not defined."}
 }
 
 func bootstrapManagementEndpoint(cluster *marklogicv1.MarklogicCluster) (string, bool, error) {

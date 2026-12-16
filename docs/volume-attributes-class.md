@@ -123,7 +123,7 @@ metadata:
 spec:
   auth:
     secretName: ml-admin
-  image: progressofficial/marklogic-db:12.1.0-ubi9-rootless-2.3.1
+  image: progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0
   serviceAccountName: marklogic-workload
   updateStrategy: OnDelete
   hugePages:
@@ -175,7 +175,7 @@ spec:
   name: vac-group
   replicas: 1
   secretName: ml-admin
-  image: progressofficial/marklogic-db:12.1.0-ubi9-rootless-2.3.1
+  image: progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0
   serviceAccountName: marklogic-workload
   updateStrategy: OnDelete
   hugePages:

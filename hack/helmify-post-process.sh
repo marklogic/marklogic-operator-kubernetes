@@ -304,8 +304,9 @@ scope:
   type: cluster
 
   # watchNamespaces: which namespace(s) to watch when scope.type = "namespace".
-  # Accepts a single name, a comma-separated string, or a YAML list.
-  # When empty, defaults to the release namespace.
+  # Accepts a single name, a comma-separated string, or a list of strings.
+  # Quote numeric and boolean-like names in YAML or use --set-string.
+  # Empty defaults to the release namespace. Leave empty for cluster scope.
   watchNamespaces: ""
 YAML_EOF
     echo "  [values.yaml] Done (scope)."
@@ -518,14 +519,8 @@ INJECTION = """          value: {{ quote .Values.kubernetesClusterDomain }}
             fieldRef:
               fieldPath: metadata.namespace
         {{- if eq .Values.scope.type "namespace" }}
-        {{- $ns := .Values.scope.watchNamespaces }}
-        {{- if not $ns }}
-          {{- $ns = .Release.Namespace }}
-        {{- else if kindIs "slice" $ns }}
-          {{- $ns = join "," $ns }}
-        {{- end }}
         - name: WATCH_NAMESPACE
-          value: {{ $ns | quote }}
+          value: {{ include "marklogic-operator-kubernetes.watchNamespaces" . | quote }}
         {{- end }}
 """
 
@@ -722,18 +717,7 @@ The operator's own namespace (.Release.Namespace) is always included because
 cmd/main.go adds it to the controller-runtime cache DefaultNamespaces for
 leader-election and CRD informer syncing.
 */}}
-{{- $namespaces := list }}
-{{- if .Values.scope.watchNamespaces }}
-  {{- if kindIs "string" .Values.scope.watchNamespaces }}
-    {{- range $ns := splitList "," .Values.scope.watchNamespaces }}
-      {{- $namespaces = append $namespaces (trim $ns) }}
-    {{- end }}
-  {{- else if kindIs "slice" .Values.scope.watchNamespaces }}
-    {{- $namespaces = .Values.scope.watchNamespaces }}
-  {{- end }}
-{{- else }}
-  {{- $namespaces = list .Release.Namespace }}
-{{- end }}
+{{- $namespaces := splitList "," (include "marklogic-operator-kubernetes.watchNamespaces" .) }}
 {{- /* Always include the operator's own namespace so its cache can watch CRs there */}}
 {{- if not (has .Release.Namespace $namespaces) }}
   {{- $namespaces = append $namespaces .Release.Namespace }}
@@ -744,7 +728,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: marklogic-operator-manager-role
-  namespace: {{ $ns }}
+  namespace: {{ $ns | quote }}
   labels:
   {{- include "marklogic-operator-kubernetes.labels" $ | nindent 4 }}
 rules:
@@ -870,7 +854,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: marklogic-operator-manager-rolebinding
-  namespace: {{ $ns }}
+  namespace: {{ $ns | quote }}
   labels:
     app.kubernetes.io/component: rbac
     app.kubernetes.io/created-by: marklogic-operator-kubernetes

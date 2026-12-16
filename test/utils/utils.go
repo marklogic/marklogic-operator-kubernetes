@@ -19,6 +19,7 @@ package utils
 import (
 	"bytes"
 	"context"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -29,8 +30,10 @@ import (
 	"time"
 
 	. "github.com/onsi/ginkgo/v2" //nolint:golint,revive
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/e2e-framework/klient"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/utils"
@@ -44,6 +47,27 @@ const (
 	certmanagerVersion = "v1.5.3"
 	certmanagerURLTmpl = "https://github.com/jetstack/cert-manager/releases/download/%s/cert-manager.yaml"
 )
+
+// CheckEKSOperatorImage verifies the deployed manager for both Kustomize and Helm installs.
+func CheckEKSOperatorImage(ctx context.Context, client klient.Client, namespace, expected string) error {
+	deployment := &appsv1.Deployment{}
+	if err := client.Resources().Get(ctx, "marklogic-operator-controller-manager", namespace, deployment); err != nil {
+		return err
+	}
+	return checkManagerImage(deployment.Spec.Template.Spec.Containers, expected)
+}
+
+func checkManagerImage(containers []corev1.Container, expected string) error {
+	for _, c := range containers {
+		if c.Name == "manager" {
+			if expected == "" || c.Image != expected || c.ImagePullPolicy == corev1.PullNever {
+				return fmt.Errorf("expected pullable EKS manager image %q, got %q with policy %q", expected, c.Image, c.ImagePullPolicy)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("EKS deployment has no manager container")
+}
 
 func OperatorPodNotifications(ctx context.Context) (<-chan *corev1.Pod, func(interface{})) {
 	notifications := make(chan *corev1.Pod, 1)
@@ -233,6 +257,12 @@ func GetProjectDir() (string, error) {
 //   - WaitForPod(ctx, t, client, ns, name, timeout) // waits for Running only
 //   - WaitForPod(ctx, t, client, ns, name, timeout, true) // waits for Running + Ready
 func WaitForPod(ctx context.Context, t *testing.T, client klient.Client, namespace, podName string, timeout time.Duration, checkReady ...bool) error {
+	return WaitForPodWithReader(ctx, t, client.Resources(namespace).GetControllerRuntimeClient(), namespace, podName, timeout, checkReady...)
+}
+
+// WaitForPodWithReader lets parallel workers use explicit keys without changing
+// the namespace on a shared e2e-framework client.
+func WaitForPodWithReader(ctx context.Context, t *testing.T, reader ctrlclient.Reader, namespace, podName string, timeout time.Duration, checkReady ...bool) error {
 	// Default to checking only Running phase
 	waitForReady := false
 	if len(checkReady) > 0 {
@@ -262,7 +292,7 @@ func WaitForPod(ctx context.Context, t *testing.T, client klient.Client, namespa
 		t.Logf("Waiting for pod %s in namespace %s to be %s", podName, namespace, statusMsg)
 		p := utils.RunCommand("kubectl get pods --namespace " + namespace)
 		t.Logf("Kubernetes Pods: %s", p.Result())
-		err := client.Resources(namespace).Get(ctx, podName, namespace, pod)
+		err := reader.Get(ctx, ctrlclient.ObjectKey{Namespace: namespace, Name: podName}, pod)
 
 		if err == nil {
 			if pod.DeletionTimestamp != nil {
@@ -424,6 +454,19 @@ func GetPodLogs(namespace, podName, containerName string) (string, error) {
 	return out.String(), nil
 }
 
+var ErrHelmRepoUnavailable = stderrors.New("Helm repository unavailable")
+
+// Helm can echo repository URLs and credentials. Keep only the known network
+// failures that the logging suite treats as an unavailable external fixture.
+func helmRepoError(attempt int, err error, output []byte) error {
+	for _, reason := range []string{"cannot be reached", "no such host", "socket is not connected", "i/o timeout"} {
+		if bytes.Contains(output, []byte(reason)) {
+			return fmt.Errorf("%w (%s, attempt %d/3): %w", ErrHelmRepoUnavailable, reason, attempt, err)
+		}
+	}
+	return fmt.Errorf("failed to add Helm repo (attempt %d/3): %w", attempt, err)
+}
+
 func AddHelmRepo(chartName, url string) error {
 	// --force-update makes the command idempotent, and retrying helps with
 	// intermittent network hiccups in CI/local environments.
@@ -432,11 +475,10 @@ func AddHelmRepo(chartName, url string) error {
 		cmd := exec.Command("helm", "repo", "add", "--force-update", chartName, url)
 		output, err := cmd.CombinedOutput()
 		if err == nil {
-			fmt.Printf("%s helm repo added/updated successfully\n", chartName)
 			return nil
 		}
 
-		lastErr = fmt.Errorf("failed to add Helm repo (attempt %d/3): %w, output: %s", attempt, err, strings.TrimSpace(string(output)))
+		lastErr = helmRepoError(attempt, err, output)
 		if attempt < 3 {
 			time.Sleep(time.Duration(attempt*2) * time.Second)
 		}
@@ -446,8 +488,8 @@ func AddHelmRepo(chartName, url string) error {
 }
 
 func InstallHelmChart(releaseName string, chartName string, namespace string, version string, valuesFile ...string) error {
-	cmd := exec.Command("helm", "install", releaseName, chartName, "--namespace", namespace, "--create-namespace", "--version", version)
-	if valuesFile != nil {
+	cmd := exec.Command("helm", "install", releaseName, chartName, "--namespace", namespace, "--version", version)
+	if len(valuesFile) > 0 {
 		valuesFilePath := filepath.Join("test", "e2e", "data", valuesFile[0])
 
 		if _, err := os.Stat(valuesFilePath); os.IsNotExist(err) {
@@ -456,19 +498,20 @@ func InstallHelmChart(releaseName string, chartName string, namespace string, ve
 		cmd.Args = append(cmd.Args, "-f", valuesFilePath)
 	}
 
-	fmt.Print(cmd.String())
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-	if err != nil {
+	// The caller logs progress through testing.T. Keep chart notes and raw
+	// commands out of both the test event stream and failure messages.
+	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to install Helm chart: %w", err)
 	}
-	fmt.Printf("%s Helm chart installed successfully", chartName)
 	return nil
 }
 
+// DeleteNS is the legacy local name-based cleanup. EKS requires the UID
+// from a successful create and must never fall back to /finalize.
 func DeleteNS(ctx context.Context, cfg *envconf.Config, nsName string) error {
+	if os.Getenv("E2E_RUNTIME") == "eks" {
+		return fmt.Errorf("refusing to delete an EKS namespace by name")
+	}
 	nsObj := &corev1.Namespace{}
 	if err := cfg.Client().Resources().Get(ctx, nsName, "", nsObj); err != nil {
 		if errors.IsNotFound(err) {

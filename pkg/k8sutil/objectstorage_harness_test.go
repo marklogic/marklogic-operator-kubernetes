@@ -32,7 +32,7 @@ import (
 const secretMarker = "SECRET-VALUE"
 
 var (
-	testMarkLogicImage        = "progressofficial/marklogic-db:12.1.0-ubi9-rootless-2.3.1"
+	testMarkLogicImage        = "progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0"
 	testUpdatedMarkLogicImage = testMarkLogicImage + "-updated"
 )
 
@@ -113,7 +113,58 @@ const (
 	osCluster   = "ml"
 )
 
+func bootstrapFixture(cluster *marklogicv1.MarklogicCluster) (*marklogicv1.MarklogicGroup, *corev1.Service) {
+	cc := &ClusterContext{}
+	group := cc.GenerateMarkLogicGroupDef(cluster, 0, generateMarkLogicGroupParams(cluster, 0, generateMarkLogicClusterParams(cluster)))
+	group.UID = "bootstrap-uid"
+	svc := generateServiceDef(generateObjectMeta(group.Name, group.Namespace, nil, nil), marklogicServerAsOwner(group), generateServiceParams(group))
+	return group, svc
+}
+
+func bootstrapWorkload(group *marklogicv1.MarklogicGroup) (*appsv1.StatefulSet, *corev1.Pod) {
+	// The fake client strips TypeMeta and does not apply Group CRD defaults.
+	group = group.DeepCopy()
+	group.SetGroupVersionKind(marklogicv1.GroupVersion.WithKind("MarklogicGroup"))
+	group.Spec.HugePages = &marklogicv1.HugePages{}
+	group.Spec.LogCollection = &marklogicv1.LogCollection{}
+	meta := generateObjectMeta(group.Name, group.Namespace, getSelectorLabels(group.Name), nil)
+	sts := generateStatefulSetsDef(meta, generateStatefulSetsParams(group), marklogicServerAsOwner(group), generateContainerParams(group))
+	sts.UID = "bootstrap-sts"
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: group.Name + "-0", Namespace: group.Namespace, UID: "bootstrap-pod", Labels: sts.Spec.Template.Labels,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))},
+		},
+		Spec:   corev1.PodSpec{Hostname: group.Name + "-0", Subdomain: sts.Spec.ServiceName},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10"},
+	}
+	return sts, pod
+}
+
+func (h *osHarness) seedBootstrapWorkload(group *marklogicv1.MarklogicGroup) {
+	h.t.Helper()
+	sts, pod := bootstrapWorkload(group)
+	for _, obj := range []client.Object{sts, pod} {
+		if err := h.c.Create(h.t.Context(), obj); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+}
+
 func newOSHarness(t *testing.T, mutate func(*marklogicv1.MarklogicCluster)) *osHarness {
+	t.Helper()
+	h := newOSHarnessWithoutBootstrap(t, mutate)
+	group, svc := bootstrapFixture(h.cluster())
+	for _, obj := range []client.Object{group, svc} {
+		if err := h.c.Create(context.Background(), obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.seedBootstrapWorkload(group)
+	return h
+}
+
+func newOSHarnessWithoutBootstrap(t *testing.T, mutate func(*marklogicv1.MarklogicCluster)) *osHarness {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{marklogicv1.AddToScheme, corev1.AddToScheme, appsv1.AddToScheme, networkingv1.AddToScheme, rbacv1.AddToScheme} {
@@ -173,6 +224,9 @@ func newOSHarness(t *testing.T, mutate func(*marklogicv1.MarklogicCluster)) *osH
 				return c.Get(ctx, key, obj, opts...)
 			},
 			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if svc, ok := obj.(*corev1.Service); ok && svc.UID == "" {
+					svc.UID = types.UID(svc.Name + "-uid")
+				}
 				if h.createErr != nil {
 					if err := h.createErr(obj); err != nil {
 						return err
@@ -286,6 +340,7 @@ func (h *osHarness) context() *ClusterContext {
 		Ctx:                     context.Background(),
 		Request:                 &reconcile.Request{NamespacedName: types.NamespacedName{Namespace: osNamespace, Name: osCluster}},
 		Client:                  h.c,
+		APIReader:               h.c,
 		Scheme:                  h.scheme,
 		MarklogicCluster:        cluster,
 		ReqLogger:               logr.Discard(),

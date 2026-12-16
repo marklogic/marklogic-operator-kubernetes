@@ -4,7 +4,7 @@ package e2e
 
 import (
 	"context"
-	"strings"
+	"slices"
 	"testing"
 	"time"
 
@@ -28,6 +28,9 @@ const (
 	logCollectionResourcesNamespace = "log-test-resources"
 	logCollectionFiltersNamespace   = "log-test-filters"
 	logGroupName                    = "lognode"
+
+	logConfigMapName  = logGroupName + "-fluent-bit"
+	logCollectorImage = "fluent/fluent-bit:5.2.1"
 )
 
 // TestLogCollectionDisabled tests that fluent-bit is NOT created when LogCollection.Enabled is false
@@ -40,6 +43,7 @@ func TestLogCollectionDisabled(t *testing.T) {
 	adminUser := "admin"
 	adminPass := "Admin@8001"
 	testNamespace := logCollectionDisabledNamespace
+	var before utils.DisabledLogCollection
 
 	mlclusterDisabled := &marklogicv1.MarklogicCluster{
 		TypeMeta: metav1.TypeMeta{
@@ -73,20 +77,13 @@ func TestLogCollectionDisabled(t *testing.T) {
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 
-		if err := ensureFreshNamespace(ctx, c, testNamespace); err != nil {
-			t.Fatalf("Failed to reset namespace %s: %v", testNamespace, err)
-		}
+		createFreshFixtureNamespace(ctx, t, c, testNamespace)
 
-		namespace := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   testNamespace,
-				Labels: namespaceLabels(),
-			},
+		var err error
+		before, err = utils.CaptureDisabledLogCollection(ctx, client.Resources().GetControllerRuntimeClient(), testNamespace, logConfigMapName)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if err := client.Resources().Create(ctx, namespace); err != nil {
-			t.Fatalf("Failed to create namespace: %s", err)
-		}
-
 		if err := client.Resources(testNamespace).Create(ctx, mlclusterDisabled); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
 		}
@@ -117,35 +114,22 @@ func TestLogCollectionDisabled(t *testing.T) {
 			t.Fatalf("Failed to get pod: %v", err)
 		}
 
-		// Verify only 1 container exists (marklogic-server only)
-		if len(pod.Spec.Containers) != 1 {
-			t.Fatalf("Expected 1 container when log collection disabled, found %d", len(pod.Spec.Containers))
+		if err := before.CheckPod(&pod); err != nil {
+			t.Fatal(err)
 		}
-
-		if pod.Spec.Containers[0].Name != "marklogic-server" {
-			t.Fatalf("Expected only marklogic-server container, got %s", pod.Spec.Containers[0].Name)
-		}
-
-		t.Log("Verified fluent-bit container is NOT created when LogCollection is disabled")
 		return ctx
 	})
 
-	// Verify ConfigMap is NOT created
 	feature.Assess("Fluent-bit ConfigMap not created", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		client := c.Client()
-
-		var configMap corev1.ConfigMap
-		err := client.Resources().Get(ctx, "fluent-bit", testNamespace, &configMap)
-		if err == nil {
-			t.Fatal("Fluent-bit ConfigMap should not exist when LogCollection is disabled")
+		if err := before.CheckConfigMaps(ctx, c.Client().Resources().GetControllerRuntimeClient()); err != nil {
+			t.Fatal(err)
 		}
-
-		t.Log("Verified fluent-bit ConfigMap is NOT created when LogCollection is disabled")
+		t.Log("Verified the group ConfigMap is absent and the legacy fluent-bit ConfigMap is unchanged or still absent")
 		return ctx
 	})
 
 	// Cleanup
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		if err := client.Resources(testNamespace).Delete(ctx, mlclusterDisabled); err != nil {
 			t.Fatalf("Failed to delete MarklogicCluster: %s", err)
@@ -194,7 +178,7 @@ func TestLogCollectionPartialLogs(t *testing.T) {
 			},
 			LogCollection: &marklogicv1.LogCollection{
 				Enabled: true,
-				Image:   "fluent/fluent-bit:5.2.1",
+				Image:   logCollectorImage,
 				Files: marklogicv1.LogFilesConfig{
 					ErrorLogs:   true,  // Only error logs
 					AccessLogs:  false, // Disabled
@@ -202,7 +186,6 @@ func TestLogCollectionPartialLogs(t *testing.T) {
 					CrashLogs:   false, // Disabled
 					AuditLogs:   false, // Disabled
 				},
-				Outputs: "[OUTPUT]\n\tname stdout\n\tmatch *\n\tformat json_lines",
 			},
 		},
 	}
@@ -211,19 +194,7 @@ func TestLogCollectionPartialLogs(t *testing.T) {
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 
-		if err := ensureFreshNamespace(ctx, c, testNamespace); err != nil {
-			t.Fatalf("Failed to reset namespace %s: %v", testNamespace, err)
-		}
-
-		namespace := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   testNamespace,
-				Labels: namespaceLabels(),
-			},
-		}
-		if err := client.Resources().Create(ctx, namespace); err != nil {
-			t.Fatalf("Failed to create namespace: %s", err)
-		}
+		createFreshFixtureNamespace(ctx, t, c, testNamespace)
 
 		if err := client.Resources(testNamespace).Create(ctx, mlclusterPartial); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
@@ -243,66 +214,23 @@ func TestLogCollectionPartialLogs(t *testing.T) {
 
 	// Verify pod created with fluent-bit
 	feature.Assess("Pod created with fluent-bit for partial logs", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		client := c.Client()
-		podName := "lognode-0"
-		err := utils.WaitForPod(ctx, t, client, testNamespace, podName, 120*time.Second)
-		if err != nil {
-			t.Fatalf("Failed to wait for pod creation: %v", err)
-		}
-
-		var pod corev1.Pod
-		if err := client.Resources().Get(ctx, podName, testNamespace, &pod); err != nil {
-			t.Fatalf("Failed to get pod: %v", err)
-		}
-
-		// Verify 2 containers exist
-		if len(pod.Spec.Containers) != 2 {
-			t.Fatalf("Expected 2 containers, found %d", len(pod.Spec.Containers))
-		}
-
+		utils.WaitForFluentBit(ctx, t, c, testNamespace, logGroupName, logCollectorImage)
 		t.Log("Verified pod created with fluent-bit container for partial log collection")
 		return ctx
 	})
 
 	// Verify ConfigMap contains only error logs
 	feature.Assess("Fluent-bit ConfigMap has only error logs", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		client := c.Client()
-
-		var configMap corev1.ConfigMap
-		if err := client.Resources().Get(ctx, "fluent-bit", testNamespace, &configMap); err != nil {
-			t.Fatalf("Failed to get fluent-bit ConfigMap: %v", err)
+		inputs := utils.ReadLogPipeline(ctx, t, c, testNamespace, logConfigMapName, "*").Inputs
+		if len(inputs) != 1 || inputs[0].Name != "tail" || inputs[0].Path != "/var/opt/MarkLogic/Logs/*ErrorLog.txt" {
+			t.Fatal("Expected only the ErrorLog tail input")
 		}
-
-		fluentBitConfig := configMap.Data["fluent-bit.yaml"]
-
-		// Should have ErrorLog
-		if !strings.Contains(fluentBitConfig, "ErrorLog.txt") {
-			t.Fatal("ErrorLog.txt should be present in configuration")
-		}
-
-		// Should NOT have other logs
-		if strings.Contains(fluentBitConfig, "AccessLog.txt") {
-			t.Fatal("AccessLog.txt should not be present when disabled")
-		}
-
-		if strings.Contains(fluentBitConfig, "RequestLog.txt") {
-			t.Fatal("RequestLog.txt should not be present when disabled")
-		}
-
-		if strings.Contains(fluentBitConfig, "CrashLog.txt") {
-			t.Fatal("CrashLog.txt should not be present when disabled")
-		}
-
-		if strings.Contains(fluentBitConfig, "AuditLog.txt") {
-			t.Fatal("AuditLog.txt should not be present when disabled")
-		}
-
 		t.Log("Verified only error logs are configured in fluent-bit")
 		return ctx
 	})
 
 	// Cleanup
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		if err := client.Resources(testNamespace).Delete(ctx, mlclusterPartial); err != nil {
 			t.Fatalf("Failed to delete MarklogicCluster: %s", err)
@@ -350,7 +278,7 @@ func TestLogCollectionSecretBackedEnvironment(t *testing.T) {
 			},
 			LogCollection: &marklogicv1.LogCollection{
 				Enabled: true,
-				Image:   "fluent/fluent-bit:5.1.0",
+				Image:   logCollectorImage,
 				Env: []corev1.EnvVar{
 					{
 						Name: "OTEL_AUTH_TOKEN",
@@ -362,8 +290,7 @@ func TestLogCollectionSecretBackedEnvironment(t *testing.T) {
 						},
 					},
 				},
-				Files:   marklogicv1.LogFilesConfig{ErrorLogs: true},
-				Outputs: "[OUTPUT]\n\tname stdout\n\tmatch *",
+				Files: marklogicv1.LogFilesConfig{ErrorLogs: true},
 			},
 		},
 	}
@@ -371,19 +298,7 @@ func TestLogCollectionSecretBackedEnvironment(t *testing.T) {
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 
-		if err := ensureFreshNamespace(ctx, c, testNamespace); err != nil {
-			t.Fatalf("Failed to reset namespace %s: %v", testNamespace, err)
-		}
-
-		namespace := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   testNamespace,
-				Labels: namespaceLabels(),
-			},
-		}
-		if err := client.Resources().Create(ctx, namespace); err != nil {
-			t.Fatalf("Failed to create namespace: %s", err)
-		}
+		createFreshFixtureNamespace(ctx, t, c, testNamespace)
 
 		secret := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "otel-auth", Namespace: testNamespace},
@@ -402,37 +317,17 @@ func TestLogCollectionSecretBackedEnvironment(t *testing.T) {
 	})
 
 	feature.Assess("Fluent-bit references the OpenTelemetry authentication secret", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		client := c.Client()
-		podName := "lognode-0"
-		if err := utils.WaitForPod(ctx, t, client, testNamespace, podName, 120*time.Second); err != nil {
-			t.Fatalf("Failed to wait for pod creation: %v", err)
-		}
-
-		var pod corev1.Pod
-		if err := client.Resources().Get(ctx, podName, testNamespace, &pod); err != nil {
-			t.Fatalf("Failed to get pod: %v", err)
-		}
-
-		var fluentBitContainer *corev1.Container
-		for index := range pod.Spec.Containers {
-			if pod.Spec.Containers[index].Name == "fluent-bit" {
-				fluentBitContainer = &pod.Spec.Containers[index]
-				break
-			}
-		}
-		if fluentBitContainer == nil {
-			t.Fatal("Fluent-bit container not found")
-		}
-
+		fluentBitContainer := utils.WaitForFluentBit(ctx, t, c, testNamespace, logGroupName, logCollectorImage)
+		utils.ReadLogPipeline(ctx, t, c, testNamespace, logConfigMapName, "*")
 		for _, envVar := range fluentBitContainer.Env {
 			if envVar.Name != "OTEL_AUTH_TOKEN" {
 				continue
 			}
-			if envVar.ValueFrom == nil || envVar.ValueFrom.SecretKeyRef == nil {
+			if envVar.Value != "" || envVar.ValueFrom == nil || envVar.ValueFrom.SecretKeyRef == nil {
 				t.Fatal("OTEL_AUTH_TOKEN is not sourced from a Secret")
 			}
 			if envVar.ValueFrom.SecretKeyRef.Name != "otel-auth" || envVar.ValueFrom.SecretKeyRef.Key != "token" {
-				t.Fatalf("Expected OTEL_AUTH_TOKEN to reference otel-auth/token, got %+v", envVar.ValueFrom.SecretKeyRef)
+				t.Fatal("Expected OTEL_AUTH_TOKEN to reference otel-auth/token")
 			}
 			t.Log("Verified Fluent-bit references the OpenTelemetry authentication secret")
 			return ctx
@@ -442,7 +337,7 @@ func TestLogCollectionSecretBackedEnvironment(t *testing.T) {
 		return ctx
 	})
 
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		if err := client.Resources(testNamespace).Delete(ctx, mlclusterSecretEnv); err != nil {
 			t.Fatalf("Failed to delete MarklogicCluster: %s", err)
@@ -502,12 +397,11 @@ func TestLogCollectionCustomResources(t *testing.T) {
 			},
 			LogCollection: &marklogicv1.LogCollection{
 				Enabled:   true,
-				Image:     "fluent/fluent-bit:5.1.0",
+				Image:     logCollectorImage,
 				Resources: customResources,
 				Files: marklogicv1.LogFilesConfig{
 					ErrorLogs: true,
 				},
-				Outputs: "[OUTPUT]\n\tname stdout\n\tmatch *",
 			},
 		},
 	}
@@ -516,19 +410,7 @@ func TestLogCollectionCustomResources(t *testing.T) {
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 
-		if err := ensureFreshNamespace(ctx, c, testNamespace); err != nil {
-			t.Fatalf("Failed to reset namespace %s: %v", testNamespace, err)
-		}
-
-		namespace := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   testNamespace,
-				Labels: namespaceLabels(),
-			},
-		}
-		if err := client.Resources().Create(ctx, namespace); err != nil {
-			t.Fatalf("Failed to create namespace: %s", err)
-		}
+		createFreshFixtureNamespace(ctx, t, c, testNamespace)
 
 		if err := client.Resources(testNamespace).Create(ctx, mlclusterCustom); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
@@ -548,12 +430,8 @@ func TestLogCollectionCustomResources(t *testing.T) {
 
 	// Verify pod created
 	feature.Assess("Pod created with custom resources", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		client := c.Client()
-		podName := "lognode-0"
-		err := utils.WaitForPod(ctx, t, client, testNamespace, podName, 120*time.Second)
-		if err != nil {
-			t.Fatalf("Failed to wait for pod creation: %v", err)
-		}
+		utils.WaitForFluentBit(ctx, t, c, testNamespace, logGroupName, logCollectorImage)
+		utils.ReadLogPipeline(ctx, t, c, testNamespace, logConfigMapName, "*")
 		return ctx
 	})
 
@@ -613,7 +491,7 @@ func TestLogCollectionCustomResources(t *testing.T) {
 	})
 
 	// Cleanup
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		if err := client.Resources(testNamespace).Delete(ctx, mlclusterCustom); err != nil {
 			t.Fatalf("Failed to delete MarklogicCluster: %s", err)
@@ -670,12 +548,12 @@ func TestLogCollectionCustomFilters(t *testing.T) {
 			},
 			LogCollection: &marklogicv1.LogCollection{
 				Enabled: true,
-				Image:   "fluent/fluent-bit:5.1.0",
+				Image:   logCollectorImage,
 				Files: marklogicv1.LogFilesConfig{
 					ErrorLogs: true,
 				},
 				Filters: customFilters,
-				Outputs: "[OUTPUT]\n\tname stdout\n\tmatch *",
+				Outputs: "- name: stdout\n  match: kube.marklogic.logs.error\n  format: json_lines",
 			},
 		},
 	}
@@ -684,19 +562,7 @@ func TestLogCollectionCustomFilters(t *testing.T) {
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 
-		if err := ensureFreshNamespace(ctx, c, testNamespace); err != nil {
-			t.Fatalf("Failed to reset namespace %s: %v", testNamespace, err)
-		}
-
-		namespace := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   testNamespace,
-				Labels: namespaceLabels(),
-			},
-		}
-		if err := client.Resources().Create(ctx, namespace); err != nil {
-			t.Fatalf("Failed to create namespace: %s", err)
-		}
+		createFreshFixtureNamespace(ctx, t, c, testNamespace)
 
 		if err := client.Resources(testNamespace).Create(ctx, mlclusterFilters); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
@@ -716,50 +582,23 @@ func TestLogCollectionCustomFilters(t *testing.T) {
 
 	// Verify pod created
 	feature.Assess("Pod created with custom filters", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		client := c.Client()
-		podName := "lognode-0"
-		err := utils.WaitForPod(ctx, t, client, testNamespace, podName, 120*time.Second)
-		if err != nil {
-			t.Fatalf("Failed to wait for pod creation: %v", err)
-		}
+		utils.WaitForFluentBit(ctx, t, c, testNamespace, logGroupName, logCollectorImage)
 		return ctx
 	})
 
 	// Verify custom filters are in ConfigMap
 	feature.Assess("Custom filters in fluent-bit ConfigMap", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		client := c.Client()
-
-		var configMap corev1.ConfigMap
-		if err := client.Resources().Get(ctx, "fluent-bit", testNamespace, &configMap); err != nil {
-			t.Fatalf("Failed to get fluent-bit ConfigMap: %v", err)
+		filters := utils.ReadLogPipeline(ctx, t, c, testNamespace, logConfigMapName, "kube.marklogic.logs.error").Filters
+		if len(filters) != 2 || filters[0].Name != "grep" || filters[0].Match != "*" || filters[0].Regex != "log ERROR" ||
+			filters[1].Name != "modify" || filters[1].Match != "*" || !slices.Equal(filters[1].Add, []string{"custom_field custom_value"}) {
+			t.Fatal("Expected the configured grep and modify filters in order")
 		}
-
-		fluentBitConfig := configMap.Data["fluent-bit.yaml"]
-
-		// Verify custom grep filter
-		if !strings.Contains(fluentBitConfig, "name: grep") {
-			t.Fatal("Custom grep filter not found in configuration")
-		}
-
-		if !strings.Contains(fluentBitConfig, "regex: log ERROR") {
-			t.Fatal("Custom grep regex not found in configuration")
-		}
-
-		// Verify custom modify filter
-		if !strings.Contains(fluentBitConfig, "name: modify") {
-			t.Fatal("Custom modify filter not found in configuration")
-		}
-
-		if !strings.Contains(fluentBitConfig, "custom_field custom_value") {
-			t.Fatal("Custom field not found in modify filter")
-		}
-
 		t.Log("Verified custom filters are correctly configured in fluent-bit")
 		return ctx
 	})
 
 	// Cleanup
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		if err := client.Resources(testNamespace).Delete(ctx, mlclusterFilters); err != nil {
 			t.Fatalf("Failed to delete MarklogicCluster: %s", err)

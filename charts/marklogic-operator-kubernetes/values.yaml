@@ -55,8 +55,9 @@ scope:
   type: cluster
 
   # watchNamespaces: which namespace(s) to watch when scope.type = "namespace".
-  # Accepts a single name, a comma-separated string, or a YAML list.
-  # When empty, defaults to the release namespace.
+  # Accepts a single name, a comma-separated string, or a list of strings.
+  # Quote numeric and boolean-like names in YAML or use --set-string.
+  # Empty defaults to the release namespace. Leave empty for cluster scope.
   watchNamespaces: ""
 
 # Metrics endpoint security

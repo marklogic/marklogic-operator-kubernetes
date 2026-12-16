@@ -290,6 +290,30 @@ requirements. Adjusting timeout alone does not reset a latched attempt.
 Remove/suspend the HPA before intentionally changing desired capacity to cancel
 an operation; otherwise its next reconciliation can undo the manual change.
 
+### Dynamic host identity recovery
+
+An EmptyDir Pod can be replaced more than once while MarkLogic still lists
+earlier members under the same hostname. Check the Pod UID together with
+`status.dynamic.hosts[].podUID`, `memberPodUID`, `hostId` and `pendingInit`.
+During recovery, `identityHistory.observed` records additional host IDs and
+the Pod UID that could have joined with each ID. An empty value means the ID
+predates a possible join. The history can exclude a stale member. It cannot
+establish membership on its own. The controller clears it once a ready Pod
+has confirmed membership with a nonempty ID.
+
+The controller validates the status write before sending init. If the API
+rejects the identity checkpoint, verify that the installed Group CRD matches
+the running operator, including the `identityHistory` schema. Upgrading the
+image alone can leave an incompatible schema.
+
+Each unresolved ordinal can retain up to 16 additional IDs. Repeated reads
+of one ID use one slot. If the controller cannot safely record another ID,
+it sets `identityHistory.exhausted` and reports `HostIdentityHistoryFull`.
+Automatic recovery and routing stop for that ordinal. Other ordinals can
+still join. Preserve the status and compare Pod UIDs, creation times and
+the live MarkLogic host list with the administrator before intervening.
+Do not clear status or delete the Pod to bypass the check.
+
 ## Enable, disable and rollback
 
 Enable on an existing stable, nonzero dynamic group; wait for the child's enable

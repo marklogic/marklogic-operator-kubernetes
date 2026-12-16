@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,6 +49,52 @@ type VACOptions struct {
 	PerformanceClass string
 	Size             string
 	Timeout          time.Duration
+	ownedNamespace   *vacNamespace
+}
+
+// Both cluster VAC cases share one namespace. Neither case may remove it
+// while the other is running, or after either has failed to release storage.
+type vacNamespace struct {
+	created       *corev1.Namespace
+	cleanupFailed atomic.Bool
+}
+
+func keepVACResources() bool {
+	return strings.EqualFold(os.Getenv("E2E_VAC_KEEP_RESOURCES"), "true")
+}
+
+// CreateEKSClusterNamespace runs on the parent test, before any feature's
+// preflight. The watched namespace in the other scope belongs to Helm.
+func (options *VACOptions) CreateEKSClusterNamespace(t *testing.T, c client.Client) error {
+	t.Helper()
+	if options.Namespace != "ml-vac" {
+		return fmt.Errorf("refusing to claim a non-cluster VAC namespace")
+	}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: options.Namespace}}
+	owner := &vacNamespace{created: ns}
+	if err := createTestFixture(t.Context(), t, c, ns, func() bool {
+		if keepVACResources() || owner.cleanupFailed.Load() {
+			t.Logf("Keeping VAC namespace %s to preserve resources", ns.Name)
+			return true
+		}
+		return false
+	}); err != nil {
+		return err
+	}
+	options.ownedNamespace = owner
+	return nil
+}
+
+func (options VACOptions) checkNamespace(ctx context.Context, c client.Client) error {
+	if options.ownedNamespace != nil {
+		return CheckEKSNamespace(ctx, c, options.ownedNamespace.created)
+	}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: options.Namespace}}
+	err := c.Get(ctx, client.ObjectKeyFromObject(ns), ns)
+	if os.Getenv("E2E_RUNTIME") != "eks" && apierrors.IsNotFound(err) {
+		return c.Create(ctx, ns)
+	}
+	return err
 }
 
 func VACOptionsFromEnvironment(namespace, image, username, password string) (VACOptions, error) {
@@ -152,12 +199,7 @@ func (run *vacRun) preflight() {
 	}
 	storageClass := &storagev1.StorageClass{}
 	run.must(run.client.Get(run.ctx, client.ObjectKey{Name: run.options.StorageClass}, storageClass))
-	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: run.options.Namespace}}
-	if err := run.client.Get(run.ctx, client.ObjectKey{Name: namespace.Name}, namespace); apierrors.IsNotFound(err) {
-		run.must(run.client.Create(run.ctx, namespace))
-	} else {
-		run.must(err)
-	}
+	run.must(run.options.checkNamespace(run.ctx, run.client))
 	run.standard = run.profile(run.options.StandardClass)
 	run.performance = run.profile(run.options.PerformanceClass)
 	for _, profile := range []*unstructured.Unstructured{run.standard, run.performance} {
@@ -665,16 +707,30 @@ func (run *vacRun) diagnostics() {
 	}
 }
 
+func (run *vacRun) cleanupErrorf(format string, args ...any) {
+	run.t.Helper()
+	if owner := run.options.ownedNamespace; owner != nil {
+		owner.cleanupFailed.Store(true)
+	}
+	run.t.Errorf(format, args...)
+}
+
 func (run *vacRun) cleanup() {
-	if strings.EqualFold(os.Getenv("E2E_VAC_KEEP_RESOURCES"), "true") {
+	if keepVACResources() {
 		run.t.Logf("Keeping VAC fixture %s in namespace %s; storage may continue billing", run.prefix, run.options.Namespace)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	if run.options.ownedNamespace != nil {
+		if err := run.options.checkNamespace(ctx, run.client); err != nil {
+			run.cleanupErrorf("verify VAC namespace before cleanup: %v", err)
+			return
+		}
+	}
 	claims := &corev1.PersistentVolumeClaimList{}
 	if err := run.client.List(ctx, claims, client.InNamespace(run.options.Namespace)); err != nil {
-		run.t.Errorf("list test claims for cleanup: %v", err)
+		run.cleanupErrorf("list test claims for cleanup: %v", err)
 	} else {
 		for _, claim := range claims.Items {
 			if claim.Annotations["vac-e2e-run"] == run.prefix {
@@ -693,7 +749,7 @@ func (run *vacRun) cleanup() {
 		}
 		for _, object := range objects {
 			if err := client.IgnoreNotFound(run.client.Delete(ctx, object, client.Preconditions{UID: &fixture.uid})); err != nil {
-				run.t.Errorf("delete test fixture %s: %v", object.GetName(), err)
+				run.cleanupErrorf("delete test fixture %s: %v", object.GetName(), err)
 			}
 		}
 		for _, group := range fixture.groups {
@@ -712,7 +768,7 @@ func (run *vacRun) cleanup() {
 				return apierrors.IsNotFound(run.client.Get(ctx, run.key(group), &appsv1.StatefulSet{})), nil
 			})
 			if err != nil {
-				run.t.Errorf("test workload %s did not stop; retaining its PVCs: %v", group, err)
+				run.cleanupErrorf("test workload %s did not stop; retaining its PVCs: %v", group, err)
 				return
 			}
 		}
@@ -720,7 +776,7 @@ func (run *vacRun) cleanup() {
 	for name, uid := range run.claims {
 		claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: run.options.Namespace}}
 		if err := client.IgnoreNotFound(run.client.Delete(ctx, claim, client.Preconditions{UID: &uid})); err != nil {
-			run.t.Errorf("delete owned test PVC %s: %v", name, err)
+			run.cleanupErrorf("delete owned test PVC %s: %v", name, err)
 		}
 	}
 }

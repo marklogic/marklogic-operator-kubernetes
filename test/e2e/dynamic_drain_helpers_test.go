@@ -23,6 +23,7 @@ import (
 	ml "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/haproxyreload"
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/mlmanage"
+	"github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -91,7 +92,7 @@ func newDrainScenario(ctx context.Context, t *testing.T, cfg *envconf.Config, mo
 	s := &drainScenario{ctx: ctx, t: t, ns: "ml-dynamic-drain-" + mode, persistent: persistent, client: cfg.Client(), kube: kube}
 	s.transport = &drainTransport{config: config, kube: kube, namespace: s.ns}
 	s.manage = mlmanage.NewClient(mlmanage.ClientOptions{
-		Host: s.bootstrapAddress(), Username: adminUsername, Password: adminPassword,
+		AllowBasicAuth: true, Host: s.bootstrapAddress(), Username: adminUsername, Password: adminPassword,
 		HTTPClient: &http.Client{Transport: drainObservationTransport{s.transport}, Timeout: 30 * time.Second},
 	})
 	return s
@@ -171,18 +172,74 @@ let $c := admin:get-configuration()
 let $g := admin:group-get-id($c, "dynamic")
 let $c := admin:taskserver-set-threads($c, $g, 1)
 return (admin:save-configuration($c), <drain-result host="{xdmp:host-name(xdmp:host())}" host-id="{xdmp:host()}"/>)`
-	_, err := s.eval(s.ctx, "http://"+s.bootstrapAddress()+":8000/v1/eval", configure, nil)
-	s.must(err)
-	s.waitIdle(2)
 	const threads = `xquery version "1.0-ml";
 import module namespace admin="http://marklogic.com/xdmp/admin" at "/MarkLogic/admin.xqy";
 <drain-result host="{xdmp:host-name(xdmp:host())}" host-id="{xdmp:host()}"
 threads="{admin:taskserver-get-threads(admin:get-configuration(), xdmp:group("dynamic"))}"/>`
-	result, err := s.eval(s.ctx, "http://"+s.bootstrapAddress()+":8000/v1/eval", threads, nil)
-	s.must(err)
-	if result.Threads != "1" {
-		s.t.Fatal("fixture Task Server thread configuration was not applied")
+	bootstrapEval := "http://" + s.bootstrapAddress() + ":8000/v1/eval"
+	// Allow propagation before writing again. Never rewrite on a read error
+	// or while only the target is lagging behind the bootstrap host.
+	started := time.Now()
+	save := func(attempt int) {
+		s.t.Logf("Task Server save %d at %s", attempt, time.Since(started).Round(time.Millisecond))
+		_, err := s.eval(s.ctx, bootstrapEval, configure, nil)
+		s.must(err)
 	}
+	var readiness utils.TaskServerReadiness
+	read := func(endpoint string) (string, uint64, error) {
+		result, err := s.eval(s.ctx, endpoint, threads, nil)
+		if err != nil {
+			readiness.ReadFailed()
+			return "", 0, err
+		}
+		count, err := strconv.ParseUint(result.Threads, 10, 64)
+		if err != nil {
+			readiness.ReadFailed()
+			return "", 0, fmt.Errorf("invalid Task Server thread count on %s", result.Host)
+		}
+		return result.Host, count, nil
+	}
+	saves := 1
+	save(saves)
+	s.eventually("stable Task Server configuration on bootstrap and target", func() (bool, error) {
+		bootstrap, count, err := read(bootstrapEval)
+		if err != nil {
+			return false, err
+		}
+		s.t.Logf("Task Server at %s: bootstrap threads=\"%d\"", time.Since(started).Round(time.Millisecond), count)
+		retrySave, err := readiness.Bootstrap(time.Now(), count)
+		if err != nil {
+			s.t.Fatalf("%v (host %s, elapsed %s, saves %d)", err, bootstrap, time.Since(started).Round(time.Millisecond), saves)
+		}
+		if count != 1 {
+			if retrySave {
+				if saves >= 3 {
+					s.t.Fatalf("Task Server threads still %d after %d saves", count, saves)
+				}
+				saves++
+				save(saves)
+			}
+			return false, nil
+		}
+		target, count, err := read(s.targetURL())
+		if err != nil {
+			return false, err
+		}
+		s.t.Logf("Task Server at %s: target %s threads=\"%d\"", time.Since(started).Round(time.Millisecond), target, count)
+		if target != s.hostname() {
+			readiness.ReadFailed()
+			return false, fmt.Errorf("expected Task Server response from %s", s.hostname())
+		}
+		ready, err := readiness.Target(time.Now(), count)
+		if err != nil {
+			s.t.Fatalf("%v (host %s, elapsed %s, saves %d)", err, target, time.Since(started).Round(time.Millisecond), saves)
+		}
+		if count != 1 {
+			return false, fmt.Errorf("waiting for one Task Server thread on %s, observed %d", target, count)
+		}
+		return ready, nil
+	})
+	s.waitIdle(2)
 	s.eventually("dynamic App Services and online membership after cold configuration", func() (bool, error) {
 		result, err := s.eval(s.ctx, s.targetURL(), drainSleepQuery, map[string]any{"delay": 0})
 		if err != nil {

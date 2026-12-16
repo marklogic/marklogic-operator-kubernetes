@@ -216,12 +216,11 @@ Busy work is normal waiting. An offline host, failed authentication,
 unavailable API or incomplete response is unknown, not idle.
 
 GET monitoring supports Basic and Digest challenges, including multiple
-challenges in one header. A supported Digest challenge is preferred; Basic is
-used if offered when no usable Digest challenge is available. Use the
-configured credential Secret and existing TLS policy. Basic over HTTP remains
-compatible, although TLS is recommended to protect credentials.
-Default-App-Server TLS retains existing self-signed-certificate compatibility;
-this feature does not introduce CA configuration or create application servers.
+challenges in one header. Prefer supported Digest challenges. Only the bootstrap
+group's path-based routing configuration permits Basic fallback. Use TLS with
+a trusted CA to protect Basic credentials. Verify the configured CA and server
+DNS identity when a CA Secret is specified. Self-signed compatibility without
+a configured CA does not authenticate the server.
 Insufficient Management API privileges block draining. Responses/errors are
 bounded and sanitized; query text and credentials are not persisted.
 
@@ -403,6 +402,12 @@ any gate. Pre-commit retry can rediscover identity. Committed recovery preserves
 the original target and uncertain removal/reduction intent. Parent
 reconciliation preserves the child's annotation and finalizers.
 
+If a retained PVC member has no pod when the operation times out, retry
+resumes target selection for the same ordinal and host. The operator verifies
+the returning pod's ownership, readiness and membership, then records the UID
+before continuing the drain or restoring traffic. A pod already terminating
+at first observation cannot supply this binding.
+
 ### Cancellation
 
 Increasing the authoritative replica count so that the target is required
@@ -417,6 +422,12 @@ were joined. Unrelated old workers do not block verified cancellation completion
 After commitment, preserve exclusion and finish the recorded retirement first.
 Ordinary scale-up then restores capacity. A changed desired count or expired
 deadline cannot undo an already accepted DELETE or replica patch.
+
+For retained membership, confirmation alone can precede the first replica
+authorization. If new work arrives after authorization and before the patch,
+the operator clears `authorizedAt` and the prior drain evidence but retains
+`replicasFrom`, `replicasTo` and the target. The count pair records the
+commitment. Applying the reduction requires fresh checks and authorization.
 
 ## 7. Status, conditions and events
 
@@ -499,7 +510,7 @@ An event cannot substitute for a durable checkpoint.
 - Preserve uncertain membership/removal and exact reduction intent during migration.
 - Require compatible HAProxy UID/process reports; missing legacy evidence blocks.
 - Do not downgrade to an old operator during an active new-format operation.
-- Use configured credentials and existing Basic/Digest and TLS behavior.
+- Verify bootstrap authentication and CA settings before upgrading Basic-only deployments.
 - Bound response sizes and sanitize errors; never persist credentials or query text.
 - Do not erase active status or remove finalizers as a recovery shortcut.
 

@@ -161,7 +161,9 @@ func TestEveryShippedSampleStillPassesValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i, document := range strings.Split(string(data), "\n---") {
-			cr := &marklogicv1.MarklogicCluster{}
+			// Local YAML decoding bypasses the API server's default of one replica.
+			// Unmarshal still overwrites the default for an explicit zero.
+			cr := &marklogicv1.MarklogicCluster{Spec: marklogicv1.MarklogicClusterSpec{HAProxy: &marklogicv1.HAProxy{ReplicaCount: 1}}}
 			if err := yaml.Unmarshal([]byte(document), cr); err != nil || cr.Kind != "MarklogicCluster" || cr.Spec.HAProxy == nil || !cr.Spec.HAProxy.Enabled {
 				continue
 			}

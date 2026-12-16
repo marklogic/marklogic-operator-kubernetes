@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -18,8 +19,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,7 +53,10 @@ type ClientOptions struct {
 	Password           string
 	UseTLS             bool
 	InsecureSkipVerify bool
-	HTTPClient         *http.Client
+	RootCAs            *x509.CertPool
+	// AllowBasicAuth is only for bootstrap servers configured for Basic authentication.
+	AllowBasicAuth bool
+	HTTPClient     *http.Client
 }
 
 type HostStatus struct {
@@ -101,18 +107,24 @@ type OAuthAppServerConfig struct {
 }
 
 type managementClient struct {
-	baseURL    string
-	username   string
-	password   string
-	httpClient *http.Client
+	allowBasicAuth bool
+	baseURL        string
+	username       string
+	password       string
+	httpClient     *http.Client
 }
 
 func NewClient(opts ClientOptions) Client {
+	return newManagementClient(opts)
+}
+
+func newManagementClient(opts ClientOptions) *managementClient {
 	return &managementClient{
-		baseURL:    buildBaseURL(opts.Host, opts.UseTLS),
-		username:   opts.Username,
-		password:   opts.Password,
-		httpClient: buildHTTPClient(opts),
+		allowBasicAuth: opts.AllowBasicAuth,
+		baseURL:        buildBaseURL(opts.Host, opts.UseTLS),
+		username:       opts.Username,
+		password:       opts.Password,
+		httpClient:     buildHTTPClient(opts),
 	}
 }
 
@@ -122,9 +134,10 @@ func buildHTTPClient(opts ClientOptions) *http.Client {
 	}
 	transport := &http.Transport{}
 	if opts.UseTLS {
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: opts.InsecureSkipVerify}
+		transport.TLSClientConfig = &tls.Config{RootCAs: opts.RootCAs, InsecureSkipVerify: opts.InsecureSkipVerify && opts.RootCAs == nil}
 	}
-	return &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	// Management credentials and join tokens are scoped to the requested endpoint.
+	return &http.Client{Timeout: 15 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func buildBaseURL(host string, useTLS bool) string {
@@ -407,6 +420,31 @@ func (c *managementClient) RequestDynamicHostToken(ctx context.Context, clusterN
 	return token, nil
 }
 
+// A URL error names the init endpoint even when the transport failed before
+// it could write anything. Keep that distinction through wrapping and retries.
+type dynamicInitError struct {
+	error
+	notSent bool
+}
+
+func (e *dynamicInitError) Unwrap() error { return e.error }
+
+// IsDynamicInitRequestError identifies a failure to build or complete the
+// request. A diagnostic quoting invalid HTTP data cannot establish rejection.
+func IsDynamicInitRequestError(err error) bool {
+	var initErr *dynamicInitError
+	return errors.As(err, &initErr)
+}
+
+func IsDynamicInitNotSent(err error) bool {
+	var initErr *dynamicInitError
+	if errors.As(err, &initErr) {
+		return initErr.notSent
+	}
+	// Clients predating the dispatch marker can report a bare TLS rejection.
+	return IsCertificateVerificationError(err)
+}
+
 func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP, token string) error {
 	scheme := "http"
 	if strings.HasPrefix(c.baseURL, "https://") {
@@ -419,7 +457,7 @@ func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP,
 	address := host
 	if podIP != "" {
 		if net.ParseIP(podIP) == nil {
-			return fmt.Errorf("invalid dynamic host Pod IP %q", podIP)
+			return &dynamicInitError{error: fmt.Errorf("invalid dynamic host Pod IP %q", podIP), notSent: true}
 		}
 		address = podIP
 	}
@@ -428,7 +466,7 @@ func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP,
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, joinURL, strings.NewReader(body))
 	if err != nil {
-		return err
+		return &dynamicInitError{error: err, notSent: true}
 	}
 	req.Header.Set("Content-Type", "application/xml")
 	req.Header.Set("Accept", "application/xml")
@@ -437,19 +475,41 @@ func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP,
 	if podIP != "" {
 		req.Host = net.JoinHostPort(host, "8001")
 		pinnedClient := *httpClient
+		// Preserve the Pod DNS name for SNI and, when enabled, certificate verification.
+		if tr, ok := httpClient.Transport.(*http.Transport); ok && scheme == "https" && tr.TLSClientConfig != nil {
+			pinned := tr.Clone()
+			pinned.TLSClientConfig.ServerName = host
+			pinnedClient.Transport = pinned
+			defer pinned.CloseIdleConnections()
+		}
 		pinnedClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		httpClient = &pinnedClient
 	}
-	// Once the request is sent its outcome is unknown unless a status was read, so every failure from
-	// here on identifies the init operation (callers recognize it from the message) and keeps its cause.
+	// The standard transport acquires a connection (including TLS) before
+	// writing the request. Keep GotConn sticky across transparent retries.
+	// A partial write, a reused connection or an untraced transport cannot
+	// prove the POST was never sent.
+	var acquiring, connected atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GetConn: func(string) { acquiring.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	sent := func(err error) error {
 		if err == nil {
 			return nil
 		}
-		return fmt.Errorf("dynamic host init POST /admin/v1/init: %w", err)
+		return &dynamicInitError{error: fmt.Errorf("dynamic host init POST /admin/v1/init: %w", err)}
+	}
+	if err := ctx.Err(); err != nil {
+		return &dynamicInitError{error: err, notSent: true}
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		err = certificateDiagnosis(host, err)
+		if acquiring.Load() && !connected.Load() {
+			return &dynamicInitError{error: err, notSent: true}
+		}
 		return sent(err)
 	}
 
@@ -793,6 +853,20 @@ func (c *managementClient) doPlainText(ctx context.Context, method, path string,
 	)
 }
 
+// IsCertificateVerificationError identifies a rejected TLS handshake even
+// when net/http wraps it in a URL error containing the init endpoint.
+func IsCertificateVerificationError(err error) bool {
+	var verification *tls.CertificateVerificationError
+	return errors.As(err, &verification)
+}
+
+func certificateDiagnosis(host string, err error) error {
+	if !IsCertificateVerificationError(err) {
+		return err
+	}
+	return fmt.Errorf("TLS verification failed for %s (check the CA chain and certificate DNS SAN): %w", host, err)
+}
+
 func (c *managementClient) doRequestWithAuth(ctx context.Context, method, endpoint string, headers map[string]string, body []byte) (*http.Response, error) {
 	req, err := newRequest(ctx, method, endpoint, headers, body)
 	if err != nil {
@@ -801,7 +875,7 @@ func (c *managementClient) doRequestWithAuth(ctx context.Context, method, endpoi
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, certificateDiagnosis(req.URL.Hostname(), err)
 	}
 	if resp.StatusCode != http.StatusUnauthorized {
 		return resp, nil
@@ -824,7 +898,7 @@ func (c *managementClient) doRequestWithAuth(ctx context.Context, method, endpoi
 			break
 		}
 	}
-	if digestHeader == "" && !basicOffered {
+	if digestHeader == "" && (!basicOffered || !c.allowBasicAuth) {
 		return resp, nil
 	}
 	if closeErr := resp.Body.Close(); closeErr != nil {
@@ -840,7 +914,8 @@ func (c *managementClient) doRequestWithAuth(ctx context.Context, method, endpoi
 	} else {
 		authReq.SetBasicAuth(c.username, c.password)
 	}
-	return c.httpClient.Do(authReq)
+	resp, err = c.httpClient.Do(authReq)
+	return resp, certificateDiagnosis(authReq.URL.Hostname(), err)
 }
 
 // Commas separate both challenges and their parameters; only a token not followed

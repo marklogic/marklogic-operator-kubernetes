@@ -1,0 +1,9 @@
+# Copyright (c) 2026 Progress Software Corporation and/or its subsidiaries or affiliates. All Rights Reserved.
+
+# The fixture uses one namespace. Keep its RBAC within that namespace's lifecycle.
+rbac:
+  namespaced: true
+
+# Older runs may have left a ClusterRoleBinding for the default Grafana account.
+serviceAccount:
+  name: grafana-logging-test

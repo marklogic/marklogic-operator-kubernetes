@@ -87,7 +87,7 @@ func TestObserveHostWorkloadAuthenticationAndTargetAttribution(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			opts := ClientOptions{Host: strings.TrimPrefix(server.URL, "http://"), Username: "user", Password: "password", HTTPClient: server.Client()}
+			opts := ClientOptions{AllowBasicAuth: scheme == "Basic", Host: strings.TrimPrefix(server.URL, "http://"), Username: "user", Password: "password", HTTPClient: server.Client()}
 			for _, c := range []WorkloadClient{NewClient(opts), NewWorkloadClient(opts)} {
 				work, err := c.ObserveHostWorkload(context.Background(), "enode", workloadTestHost)
 				if err != nil || work.HostID != workloadTestID || work.ActiveRequests != 1 || work.QueuedTasks != 3 ||

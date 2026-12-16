@@ -227,8 +227,10 @@ func WatchWith(ctx context.Context, r Reloader, cfg WatchConfig) error {
 // iterate is one pass of the loop. It returns an error only when the context has ended.
 func (w *watcher) iterate(ctx context.Context) error {
 	w.heartbeat()
-	if err := w.recoverInterrupted(ctx); err != nil {
-		return err
+	if !w.recoverInterrupted(ctx) {
+		// The files can match while the worker still serves the failed
+		// candidate. Do not acknowledge it or report a successful drain.
+		return ctx.Err()
 	}
 	w.observeHAProxy(ctx)
 	candidate, err := w.source.get(ctx)
@@ -260,21 +262,22 @@ func (w *watcher) heartbeat() {
 // recoverInterrupted restores the last confirmed configuration after an interrupted
 // activation, so a running but unready HAProxy regains a current worker without the
 // operator's help.
-func (w *watcher) recoverInterrupted(ctx context.Context) error {
+func (w *watcher) recoverInterrupted(ctx context.Context) bool {
 	err := w.r.WithLock(ctx, func() error {
 		opCtx, cancel := context.WithTimeout(ctx, 2*Timeout)
 		defer cancel()
 		return w.r.Recover(opCtx)
 	})
-	if err == nil || errors.Is(err, os.ErrNotExist) {
+	// Startup can precede the first config. A missing CLI socket during
+	// an actual restore is a failed reload, even if the file was restored.
+	var pathErr *os.PathError
+	if err == nil || (errors.As(err, &pathErr) && errors.Is(err, os.ErrNotExist) &&
+		(pathErr.Path == w.r.path("committed.cfg") || pathErr.Path == w.r.path("active.cfg"))) {
 		w.log.clear("recover")
-		return nil
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+		return true
 	}
 	w.log.report("recover", err, "recovering interrupted reload")
-	return nil
+	return false
 }
 
 // observeHAProxy records the worker and detects a restart of the HAProxy container.

@@ -265,16 +265,23 @@ func (cc *ClusterContext) checkHAProxyGeneration(ctx context.Context) error {
 	return nil
 }
 
-func (cc *ClusterContext) ensureHAProxyReloaderResources(config map[string]string, owner metav1.OwnerReference) error {
+// HAProxy uses fixed names in the workload namespace. A previous cluster may
+// still be terminating, or another cluster may already own these resources.
+func (cc *ClusterContext) getHAProxyResource(key client.ObjectKey, obj client.Object) error {
+	if err := cc.haproxyReader().Get(cc.Ctx, key, obj); err != nil {
+		return err
+	}
+	return cc.verifyClusterResource(obj)
+}
+
+func (cc *ClusterContext) ensureHAProxyReloaderResources(active *corev1.ConfigMap, createActive bool) error {
 	namespace := cc.MarklogicCluster.Namespace
+	owner := marklogicClusterAsOwner(cc.MarklogicCluster)
 	account := &corev1.ServiceAccount{
 		ObjectMeta:                   metav1.ObjectMeta{Name: haproxyReloaderAccount, Namespace: namespace},
 		AutomountServiceAccountToken: boolPtr(false),
 	}
 	AddOwnerRefToObject(account, owner)
-	if err := cc.Client.Create(cc.Ctx, account); err != nil && !apierrors.IsAlreadyExists(err) {
-		return fmt.Errorf("creating HAProxy reloader ServiceAccount: %w", err)
-	}
 
 	role := &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{Name: haproxyReloaderAccount, Namespace: namespace},
@@ -292,21 +299,6 @@ func (cc *ClusterContext) ensureHAProxyReloaderResources(config map[string]strin
 		},
 	}
 	AddOwnerRefToObject(role, owner)
-	if err := cc.Client.Create(cc.Ctx, role); err != nil {
-		if !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("creating HAProxy reloader Role: %w", err)
-		}
-		current := &rbacv1.Role{}
-		if err := cc.haproxyReader().Get(cc.Ctx, client.ObjectKeyFromObject(role), current); err != nil {
-			return err
-		}
-		if !equality.Semantic.DeepEqual(current.Rules, role.Rules) {
-			current.Rules = role.Rules
-			if err := cc.Client.Update(cc.Ctx, current); err != nil {
-				return fmt.Errorf("updating HAProxy reloader Role: %w", err)
-			}
-		}
-	}
 
 	binding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: haproxyReloaderAccount, Namespace: namespace},
@@ -314,36 +306,61 @@ func (cc *ClusterContext) ensureHAProxyReloaderResources(config map[string]strin
 		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: haproxyReloaderAccount, Namespace: namespace}},
 	}
 	AddOwnerRefToObject(binding, owner)
-	if err := cc.Client.Create(cc.Ctx, binding); err != nil {
-		if !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("creating HAProxy reloader RoleBinding: %w", err)
+
+	config := active.Data["haproxy.cfg"]
+	candidate := generateHAProxyConfigMap(
+		generateObjectMeta(haproxyCandidateConfigMap, namespace, cc.GetHAProxyLabels(cc.MarklogicCluster.Name), nil),
+		owner, map[string]string{
+			"phase": "idle", "transaction": "bootstrap", "attempt": "0", "hash": haproxyreload.Hash([]byte(config)),
+			"haproxy.cfg": config, "previous.cfg": config,
+		})
+	status := generateHAProxyConfigMap(
+		generateObjectMeta(haproxyReloadStatusMap, namespace, cc.GetHAProxyLabels(cc.MarklogicCluster.Name), nil),
+		owner, map[string]string{})
+
+	// Check all existing children before the first write. If a concurrent
+	// create wins, retry the whole ownership check on the next reconcile.
+	var missing []client.Object
+	if createActive {
+		missing = append(missing, active)
+	}
+	var updateRole *rbacv1.Role
+	for _, item := range []struct{ desired, live client.Object }{
+		{account, &corev1.ServiceAccount{}},
+		{role, &rbacv1.Role{}},
+		{binding, &rbacv1.RoleBinding{}},
+		{candidate, &corev1.ConfigMap{}},
+		{status, &corev1.ConfigMap{}},
+	} {
+		err := cc.getHAProxyResource(client.ObjectKeyFromObject(item.desired), item.live)
+		if apierrors.IsNotFound(err) {
+			missing = append(missing, item.desired)
+			continue
 		}
-		current := &rbacv1.RoleBinding{}
-		if err := cc.haproxyReader().Get(cc.Ctx, client.ObjectKeyFromObject(binding), current); err != nil {
+		if err != nil {
 			return err
 		}
-		if !equality.Semantic.DeepEqual(current.RoleRef, binding.RoleRef) ||
-			!equality.Semantic.DeepEqual(current.Subjects, binding.Subjects) {
-			return errors.New("existing HAProxy reloader RoleBinding has unexpected role or subjects")
+		switch current := item.live.(type) {
+		case *rbacv1.Role:
+			if !equality.Semantic.DeepEqual(current.Rules, role.Rules) {
+				current.Rules = role.Rules
+				updateRole = current
+			}
+		case *rbacv1.RoleBinding:
+			if !equality.Semantic.DeepEqual(current.RoleRef, binding.RoleRef) ||
+				!equality.Semantic.DeepEqual(current.Subjects, binding.Subjects) {
+				return errors.New("existing HAProxy reloader RoleBinding has unexpected role or subjects")
+			}
 		}
 	}
-
-	for _, desired := range []*corev1.ConfigMap{
-		generateHAProxyConfigMap(
-			generateObjectMeta(haproxyCandidateConfigMap, namespace, cc.GetHAProxyLabels(cc.MarklogicCluster.Name), nil),
-			owner,
-			map[string]string{
-				"phase": "idle", "transaction": "bootstrap", "attempt": "0", "hash": haproxyreload.Hash([]byte(config["haproxy.cfg"])),
-				"haproxy.cfg": config["haproxy.cfg"], "previous.cfg": config["haproxy.cfg"],
-			},
-		),
-		generateHAProxyConfigMap(
-			generateObjectMeta(haproxyReloadStatusMap, namespace, cc.GetHAProxyLabels(cc.MarklogicCluster.Name), nil),
-			owner, map[string]string{},
-		),
-	} {
-		if err := cc.Client.Create(cc.Ctx, desired); err != nil && !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("creating HAProxy reload coordination ConfigMap %s: %w", desired.Name, err)
+	for _, desired := range missing {
+		if err := cc.Client.Create(cc.Ctx, desired); err != nil {
+			return fmt.Errorf("creating HAProxy %T %s: %w", desired, desired.GetName(), err)
+		}
+	}
+	if updateRole != nil {
+		if err := cc.Client.Update(cc.Ctx, updateRole); err != nil {
+			return fmt.Errorf("updating HAProxy reloader Role: %w", err)
 		}
 	}
 	return nil
@@ -511,6 +528,11 @@ func hasHAProxyReloader(deployment *appsv1.Deployment) bool {
 	return false
 }
 
+// A drain still needs to be observed after the listener and Service have
+// committed. Unlike rollout and transaction waits, this poll allows Ingress
+// to follow the committed Service ports.
+type committedDrainPoll struct{ result.ReconcileResult }
+
 func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 	cr := cc.MarklogicCluster
 	hash := ""
@@ -521,37 +543,58 @@ func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 	if err := validateHAProxySpec(cr); err != nil {
 		return fail(err)
 	}
+	// Validate the public listeners before rendering a candidate. Drain
+	// observation can still verify an existing proxy with routing disabled.
+	objectMeta := generateObjectMeta("marklogic-haproxy", cr.Namespace, cc.GetHAProxyLabels(cr.Name), cc.GetClusterAnnotations())
+	desiredService, err := cc.generateHaproxyServiceDef(objectMeta)
+	if err != nil {
+		return fail(err)
+	}
 	data, committedDrain, err := generateDynamicDrainHAProxyData(cc.Ctx, cc.haproxyReader(), cr)
 	if err != nil {
 		return fail(err)
 	}
 	hash = haproxyreload.Hash([]byte(data["haproxy.cfg"]))
-	objectMeta := generateObjectMeta("marklogic-haproxy", cr.Namespace, cc.GetHAProxyLabels(cr.Name), cc.GetClusterAnnotations())
+	AddOwnerRefToObject(desiredService, marklogicClusterAsOwner(cr))
 	key := types.NamespacedName{Name: objectMeta.Name, Namespace: cr.Namespace}
 	desiredDeployment := cc.createHAProxyDeploymentDef(objectMeta)
 	if err := cc.configureHAProxyHotReload(desiredDeployment); err != nil {
 		return fail(err)
 	}
+	service := &corev1.Service{}
+	err = cc.getHAProxyResource(key, service)
+	serviceMissing := apierrors.IsNotFound(err)
+	if err != nil && !serviceMissing {
+		return fail(err)
+	}
+	if serviceMissing {
+		if _, _, err := syncNetworkMetadata(&desiredService.ObjectMeta, &desiredService.ObjectMeta, ""); err != nil {
+			return fail(err)
+		}
+	}
+	deployment := &appsv1.Deployment{}
+	err = cc.getHAProxyResource(key, deployment)
+	deploymentMissing := apierrors.IsNotFound(err)
+	if err != nil && !deploymentMissing {
+		return fail(err)
+	}
 	configmap := &corev1.ConfigMap{}
-	if err := cc.haproxyReader().Get(cc.Ctx, key, configmap); apierrors.IsNotFound(err) {
+	err = cc.getHAProxyResource(key, configmap)
+	configMissing := apierrors.IsNotFound(err)
+	if configMissing {
 		configmap = generateHAProxyConfigMap(objectMeta, marklogicClusterAsOwner(cr), data).DeepCopy()
 		if configmap.Annotations == nil {
 			configmap.Annotations = map[string]string{}
 		}
 		configmap.Annotations[haproxyBootstrapAnnotation] = "pending"
-		if err := cc.Client.Create(cc.Ctx, configmap); err != nil {
-			return fail(err)
-		}
 	} else if err != nil {
 		return fail(err)
 	}
-	owner := marklogicClusterAsOwner(cr)
-	if err := cc.ensureHAProxyReloaderResources(configmap.Data, owner); err != nil {
+	if err := cc.ensureHAProxyReloaderResources(configmap, configMissing); err != nil {
 		return fail(err)
 	}
-	deployment := &appsv1.Deployment{}
 	rolling := false
-	if err := cc.Client.Get(cc.Ctx, key, deployment); apierrors.IsNotFound(err) {
+	if deploymentMissing {
 		if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(desiredDeployment); err != nil {
 			return fail(err)
 		}
@@ -559,8 +602,6 @@ func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 			return fail(err)
 		}
 		rolling = true
-	} else if err != nil {
-		return fail(err)
 	} else {
 		if step, handled := cc.rotateHAProxyCertificate(desiredDeployment, deployment, configmap, data, hash); handled {
 			return step
@@ -583,17 +624,8 @@ func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 			rolling = true
 		}
 	}
-	service := &corev1.Service{}
-	desiredService := cc.generateHaproxyServiceDef(objectMeta)
-	AddOwnerRefToObject(desiredService, marklogicClusterAsOwner(cr))
-	serviceMissing := false
-	if err := cc.Client.Get(cc.Ctx, key, service); apierrors.IsNotFound(err) {
-		serviceMissing = true
-	} else if err != nil {
-		return fail(err)
-	}
 	if rolling {
-		if serviceMissing {
+		if serviceMissing && equality.Semantic.DeepEqual(configmap.Data, data) {
 			if err := cc.Client.Create(cc.Ctx, desiredService); err != nil {
 				return fail(err)
 			}
@@ -612,19 +644,33 @@ func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
 		}
 	} else {
 		before := service.DeepCopy()
+		// Merge patches replace the whole port list. Keep API allocations
+		// on surviving TCP listeners even if their ordering changed.
+		existing := make(map[int32]corev1.ServicePort, len(service.Spec.Ports))
+		for _, p := range service.Spec.Ports {
+			if p.Protocol == corev1.ProtocolTCP || p.Protocol == "" {
+				existing[p.Port] = p
+			}
+		}
 		service.Spec.Ports = desiredService.Spec.Ports
+		for i := range service.Spec.Ports {
+			p := &service.Spec.Ports[i]
+			previous := existing[p.Port]
+			p.NodePort, p.AppProtocol = previous.NodePort, previous.AppProtocol
+		}
 		service.Spec.Selector = desiredService.Spec.Selector
-		service.Labels = desiredService.Labels
-		service.Annotations = desiredService.Annotations
+		if _, _, err := syncNetworkMetadata(&service.ObjectMeta, &desiredService.ObjectMeta, ""); err != nil {
+			return fail(err)
+		}
 		// A merge patch preserves allocated ClusterIPs and other API defaults.
 		if !equality.Semantic.DeepEqual(before, service) {
-			if err := cc.Client.Patch(cc.Ctx, service, client.MergeFrom(before)); err != nil {
+			if err := cc.Client.Patch(cc.Ctx, service, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 				return fail(err)
 			}
 		}
 	}
 	if committedDrain {
-		return result.RequeueSoon(5)
+		return committedDrainPoll{result.RequeueSoon(5)}
 	}
 	return result.Continue()
 }
@@ -724,10 +770,10 @@ func (cc *ClusterContext) loadReloadRun(configmap *corev1.ConfigMap, desired map
 	// Uncached reads: acting on a stale candidate causes conflicting updates, and the
 	// acknowledgements are written by other processes.
 	r.candidate, r.statusMap = &corev1.ConfigMap{}, &corev1.ConfigMap{}
-	if err := cc.haproxyReader().Get(cc.Ctx, types.NamespacedName{Name: haproxyCandidateConfigMap, Namespace: namespace}, r.candidate); err != nil {
+	if err := cc.getHAProxyResource(types.NamespacedName{Name: haproxyCandidateConfigMap, Namespace: namespace}, r.candidate); err != nil {
 		return nil, r.fail(fmt.Errorf("reading HAProxy reload candidate: %w", err))
 	}
-	if err := cc.haproxyReader().Get(cc.Ctx, types.NamespacedName{Name: haproxyReloadStatusMap, Namespace: namespace}, r.statusMap); err != nil {
+	if err := cc.getHAProxyResource(types.NamespacedName{Name: haproxyReloadStatusMap, Namespace: namespace}, r.statusMap); err != nil {
 		return nil, r.fail(fmt.Errorf("reading HAProxy reload acknowledgements: %w", err))
 	}
 	pods := &corev1.PodList{}
@@ -1201,8 +1247,11 @@ func (cc *ClusterContext) commitHAProxyConfigMap(current *corev1.ConfigMap, desi
 		err := cc.Client.Update(cc.Ctx, next)
 		if apierrors.IsConflict(err) {
 			fresh := &corev1.ConfigMap{}
-			if getErr := cc.haproxyReader().Get(cc.Ctx, client.ObjectKeyFromObject(current), fresh); getErr != nil {
+			if getErr := cc.getHAProxyResource(client.ObjectKeyFromObject(current), fresh); getErr != nil {
 				return getErr
+			}
+			if fresh.UID != current.UID {
+				return errors.New("HAProxy ConfigMap was replaced during commit")
 			}
 			current = fresh
 		}
@@ -1211,26 +1260,39 @@ func (cc *ClusterContext) commitHAProxyConfigMap(current *corev1.ConfigMap, desi
 }
 
 // pruneHAProxyStatus removes acknowledgements of pods that no longer exist, so the
-// ConfigMap does not grow with every rollout. It is best effort: a merge patch only
-// touches the stale keys and cannot conflict with sidecars writing their own entries.
+// ConfigMap does not grow with every rollout. Fence the object and stale entries
+// without requiring live pods to stop reporting while pruning runs.
 func (cc *ClusterContext) pruneHAProxyStatus(statusMap *corev1.ConfigMap, pods []corev1.Pod) {
 	live := make(map[string]bool, len(pods))
 	for _, pod := range pods {
 		live[pod.Name] = true
 	}
-	before := statusMap.DeepCopy()
 	var stale []string
 	for name := range statusMap.Data {
 		if !live[name] {
 			stale = append(stale, name)
-			delete(statusMap.Data, name)
 		}
 	}
 	if len(stale) == 0 {
 		return
 	}
 	sort.Strings(stale)
-	if err := cc.Client.Patch(cc.Ctx, statusMap, client.MergeFrom(before)); err != nil {
+	ops := []map[string]any{
+		{"op": "test", "path": "/metadata/uid", "value": statusMap.UID},
+		{"op": "test", "path": "/metadata/ownerReferences", "value": statusMap.OwnerReferences},
+	}
+	for _, name := range stale {
+		// ConfigMap keys cannot contain '/' or '~', the JSON Pointer escapes.
+		path := "/data/" + name
+		ops = append(ops,
+			map[string]any{"op": "test", "path": path, "value": statusMap.Data[name]},
+			map[string]any{"op": "remove", "path": path})
+	}
+	data, err := json.Marshal(ops)
+	if err == nil {
+		err = cc.Client.Patch(cc.Ctx, statusMap, client.RawPatch(types.JSONPatchType, data))
+	}
+	if err != nil {
 		cc.ReqLogger.Error(err, "pruning HAProxy reload acknowledgements of deleted pods", "pods", stale)
 	}
 }
