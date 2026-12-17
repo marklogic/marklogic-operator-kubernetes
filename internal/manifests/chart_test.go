@@ -38,17 +38,56 @@ func renderManager(t *testing.T, wantError string, values ...string) (corev1.Con
 		t.Fatalf("helm template failed: %v: %s", err, stderr.String())
 	}
 	decoder := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(out), 4096)
+	return readManager(t, decoder), decoder
+}
+
+func readManager(t *testing.T, decoder *k8syaml.YAMLOrJSONDecoder) corev1.Container {
+	t.Helper()
 	var deployment appsv1.Deployment
-	if err := decoder.Decode(&deployment); err != nil {
-		t.Fatal(err)
+	// The Kustomize base includes a Namespace before the Deployment.
+	for {
+		if err := decoder.Decode(&deployment); err != nil {
+			t.Fatal(err)
+		}
+		if deployment.Kind != "Namespace" {
+			break
+		}
+	}
+	if deployment.Kind != "Deployment" {
+		t.Fatalf("expected manager Deployment, got %s", deployment.Kind)
 	}
 	for _, container := range deployment.Spec.Template.Spec.Containers {
 		if container.Name == "manager" {
-			return container, decoder
+			return container
 		}
 	}
 	t.Fatal("missing manager container")
-	return corev1.Container{}, nil
+	return corev1.Container{}
+}
+
+func TestManagerResources(t *testing.T) {
+	check := func(t *testing.T, resources corev1.ResourceRequirements, limit string) {
+		t.Helper()
+		requests, limits := resources.Requests, resources.Limits
+		if requests.Memory().String() != "64Mi" || limits.Memory().String() != limit ||
+			requests.Cpu().String() != "10m" || limits.Cpu().String() != "500m" {
+			t.Errorf("manager requests/limits: memory %s/%s, CPU %s/%s, want memory 64Mi/%s, CPU 10m/500m",
+				requests.Memory(), limits.Memory(), requests.Cpu(), limits.Cpu(), limit)
+		}
+	}
+	t.Run("KustomizeBase", func(t *testing.T) {
+		base := repoFile(t, "config", "manager", "manager.yaml")
+		decoder := k8syaml.NewYAMLOrJSONDecoder(strings.NewReader(base), 4096)
+		check(t, readManager(t, decoder).Resources, "512Mi")
+	})
+	t.Run("Helm", func(t *testing.T) {
+		manager, _ := renderManager(t, "")
+		check(t, manager.Resources, "512Mi")
+	})
+	t.Run("HelmUpgradeOverride", func(t *testing.T) {
+		manager, _ := renderManager(t, "", "--is-upgrade", "--set", "controllerManager.manager.resources.limits.memory=1Gi")
+		check(t, manager.Resources, "1Gi")
+	})
 }
 
 func TestStringManagerImageAndReloaderDefault(t *testing.T) {

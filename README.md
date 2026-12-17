@@ -73,6 +73,27 @@ kubectl get pods -n marklogic-operator-system
 kubectl get crd | grep 'marklogic'
 ```
 
+### Operator memory settings
+
+The operator's `manager` container requests `64Mi` of memory. In 1.4.0, its default
+memory limit increases from `128Mi` to `512Mi`. These settings apply only to the
+operator. MarkLogic Server and HAProxy have separate resource settings.
+
+For larger deployments, monitor peak memory during operator startup and concurrent
+cluster updates. To raise the limit to `1Gi`, include the following in the values
+file you pass to Helm with `-f` on installation or upgrade.
+
+```yaml
+controllerManager:
+  manager:
+    resources:
+      limits:
+        memory: 1Gi
+```
+
+With Kustomize, use an overlay to patch `resources.limits.memory` on the `manager`
+container of the base Deployment (`controller-manager` in namespace `system`).
+
 ### Upgrading from 1.3.x
 
 `helm upgrade` updates the CRDs, RBAC and operator in place; StatefulSets, PVCs and data are
@@ -115,6 +136,14 @@ preserved. Review the following before upgrading, because some existing pods are
   set `watchNamespaces: ""` under `scope` and review `metrics.secure` (default `true` for
   cluster scope). If only selected namespaces should be watched, use `scope.type=namespace` and
   `metrics.secure=false`. Restrict access to the HTTP metrics port.
+* **Check [operator memory](#operator-memory-settings) and namespace policies.**
+  The new `512Mi` limit must fit the namespace's LimitRange and ResourceQuota.
+  During a single-replica rolling upgrade, the old and new manager containers
+  can overlap, counting a combined `640Mi` against the `limits.memory` quota
+  with the default settings. Helm's `--reuse-values` can retain the old `128Mi`
+  limit. To adopt the new defaults, use `--reset-values -f reviewed-values.yaml`.
+  Include every override you want to keep in that file, including scope,
+  image settings and any custom memory limit.
 * **Check both image tags.** Reusing old Helm values can keep the manager and HAProxy
   installer on 1.3.x. Verify `controllerManager.manager.image.tag` and any
   `controllerManager.manager.haproxyReloaderImage` override in the rendered Deployment.
