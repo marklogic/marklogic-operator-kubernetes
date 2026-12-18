@@ -39,7 +39,7 @@ helm repo add marklogic-operator https://marklogic.github.io/marklogic-operator-
 helm repo update
 ```
 
-2. For a new installation, choose one scope below. For an existing release, review [Upgrading from 1.3.x](#upgrading-from-13x) and the [object storage upgrade sequence](#configure-object-storage-credentials) first.
+2. For a new installation, choose one scope below. For an existing release, review [Upgrading from 1.3.x](#upgrading-from-13x) and follow the [CRD upgrade steps](#install-and-upgrade-the-crds).
 
 **For cluster-scoped deployment (default - watches all namespaces):**
 ```sh
@@ -96,8 +96,8 @@ container of the base Deployment (`controller-manager` in namespace `system`).
 
 ### Upgrading from 1.3.x
 
-`helm upgrade` updates the CRDs, RBAC and operator in place; StatefulSets, PVCs and data are
-preserved. Review the following before upgrading, because some existing pods are restarted:
+Back up your databases, keep the MarkLogic Server image pinned and plan for pod restarts
+during the operator upgrade.
 
 * **Install the matching CRDs before starting the new controller.** Use the
   chart and controller from the same build, including when moving between
@@ -115,7 +115,8 @@ preserved. Review the following before upgrading, because some existing pods are
   registration is missing, preserve the PVC and contact Progress Support
   before upgrading. See
   [PVC restart recovery limits](docs/spec/Dynamic%20Host.md#pvc-backed-restart-recovery-handling).
-* **Verify management TLS before upgrading.** When TLS on default app servers uses
+* **Verify management TLS before upgrading.** The bootstrap group and all dynamic groups
+  must have the same effective `tls.enableOnDefaultAppServers` setting. When TLS uses
   `tls.caSecretName`, 1.4.0 verifies the server chain against the Secret's `cacert.pem`
   and the Pod DNS name against a DNS subject alternative name (SAN). A CN alone fails.
   Check the bootstrap Manage endpoint (8002) for dynamic groups and object storage,
@@ -144,12 +145,15 @@ preserved. Review the following before upgrading, because some existing pods are
   limit. To adopt the new defaults, use `--reset-values -f reviewed-values.yaml`.
   Include every override you want to keep in that file, including scope,
   image settings and any custom memory limit.
-* **Check both image tags.** Reusing old Helm values can keep the manager and HAProxy
-  installer on 1.3.x. Verify `controllerManager.manager.image.tag` and any
-  `controllerManager.manager.haproxyReloaderImage` override in the rendered Deployment.
+* **Check both image tags.** Verify the manager image and `HAPROXY_RELOADER_IMAGE`
+  in the rendered Deployment. Under `controllerManager.manager`, check `image.tag`,
+  `haproxyReloaderTag` and any `haproxyReloaderImage` override for stale 1.3.x tags.
   Quote numeric-looking image tags in values files. On the command line, use
   `--set-string controllerManager.manager.image.tag=12345`. Helm can otherwise
   interpret the tag as a number and render a different or invalid image.
+* **Check `spec.haproxy.image` on existing clusters.** The new default
+  `haproxytech/haproxy:alpine-3.4.9` does not replace a stored image such as the 1.3.1
+  default `haproxytech/haproxy-alpine:3.4.3`. Changing the image rolls the HAProxy pods.
 * **Review the HAProxy Service ports.** The Service now publishes the configured TCP
   and group-specific listeners. If you changed the Service to NodePort or LoadBalancer,
   review external access rules before upgrading. A port-based app server with
@@ -170,7 +174,9 @@ preserved. Review the following before upgrading, because some existing pods are
   kubectl -n prod get service data-cluster -o jsonpath='{.spec.clusterIP}{"\n"}'
   ```
 
-* **Check existing PVC requests before resizing.** For each claim template,
+* **Check existing PVC requests before resizing.** Expansion requires `OnDelete`.
+  Dynamic groups managed by a `MarklogicCluster` always use `RollingUpdate` and cannot
+  use this resize procedure. For each claim template,
   compare the desired size with the largest storage request among that template's
   PVCs, including expansions still in progress. If a single PVC was expanded
   outside the operator, a smaller group target is rejected as a shrink. Review
@@ -275,18 +281,16 @@ Kubernetes rolls every HAProxy pod once when the operator is upgraded. What to e
 * **Some existing connections are cut.** With the default HAProxy image, when Kubernetes stops an
   old pod, the pod stops receiving new connections once it is removed from the Service endpoints.
   Requests already in flight can finish, and HTTP keep-alive connections are closed after their
-  current response, so clients reconnect to another pod. TCP connections (for example the TCP
-  ports) stay open until the client closes them or the 30-second termination grace period ends, and
-  then they are cut. Requests that run longer than the grace period are cut too, and must be
-  retried by the client. A request that the client retries may run twice on MarkLogic, because
-  MarkLogic keeps processing the original request after the connection is cut; make such requests
-  safe to repeat or avoid running them during the upgrade.
+  current response. The grace period (30 seconds by default) starts when the pod begins
+  terminating. Connections still open at the deadline, including TCP sessions, can be cut.
+  MarkLogic may have processed a request even if the client received no response. Retry only
+  if the operation is safe to repeat or you have confirmed that it was not applied.
 * **A few new requests can fail.** While the new pods take over, a small number of new requests can
   fail with a connection error, usually only around the moment each pod is replaced. The number
   depends on your traffic and environment, so clients should retry idempotent requests.
 * **Single replica.** With one HAProxy replica, Kubernetes by default starts the replacement pod
-  first and stops the old pod only after the replacement is Ready, so new connections keep being
-  served. Every client connected to the one pod is affected at the same time, though. Use at least
+  first and stops the old pod only after the replacement is Ready. Clients connected to the
+  old pod may still need to reconnect. Use at least
   two replicas (`spec.haproxy.replicas`) and run the upgrade in a maintenance window.
 * **Pull failures stall, not break.** If the new pods cannot pull the reloader image, the rollout
   stalls and the pods that have not been replaced yet keep serving until you fix the image or the
@@ -463,14 +467,14 @@ nor infrastructure failure can be described as guaranteed connection-preserving.
 
 ### Install MarkLogic Cluster
 Once MarkLogic Operator Pod is running, use your custom manifests or choose from sample manifests from this repository located in the `./config/samples` directory.
-Optionally, create a dedicated namespace for new MarkLogic resources:
+Replace `<namespace-name>` with a namespace watched by the operator. Create it if needed.
 ```sh
 kubectl create namespace <namespace-name>
 ```
 
-To deploy a MarkLogic single group, use the `quick_start.yaml` from the `config/samples`: 
+From the repository root, deploy the [quick-start sample](./config/samples/quick-start.yaml) (`single-node`, two replicas in the `node` group).
 ```sh
-kubectl apply -f quick_start.yaml --namespace=<namespace-name>
+kubectl apply -f config/samples/quick-start.yaml --namespace=<namespace-name>
 ```
 
 Once the installation is complete and the pod is in a running state, the MarkLogic Admin UI can be accessed using the port-forwarding command:
@@ -518,6 +522,8 @@ unsupported, missing-class, and native modification failures.
 ### Configure Object Storage Credentials
 `spec.objectStorage` on a `MarklogicCluster` applies AWS S3 and/or Azure Blob credentials as a cluster-wide MarkLogic setting through the bootstrap host's Management API. Credentials always come from Secrets in the cluster's namespace; see [object-storage.yaml](./config/samples/object-storage.yaml).
 
+Before referencing real credentials, set `tls.enableOnDefaultAppServers: true` and configure `tls.caSecretName`. Verify HTTPS on the bootstrap Manage endpoint (8002) with a trusted CA and a certificate covering the pod DNS name. The sample uses the `default` namespace and omits TLS. Copy only the providers you need into your cluster manifest, preserving its TLS settings.
+
 | Provider | Required Secret keys | Optional keys |
 |---|---|---|
 | `aws` | `accessKey`, `secretKey` | `sessionToken` |
@@ -543,57 +549,72 @@ You can delete a provider's Secret after a successful application; the provider 
 
 After fixing an external problem, such as MarkLogic privileges, retry a failed provider by changing the value of the `marklogic.progress.com/reconcile-request` annotation on the `MarklogicCluster`. This annotation is not propagated to the MarkLogic pods, so it does not restart them. Do not put credentials in annotations or manifests.
 
-**Install and upgrade:** the expanded `MarklogicCluster` schema must be established before an operator that reconciles `spec.objectStorage` starts, because an older schema prunes the new status fields.
+### Install and upgrade the CRDs
 
-* **Fresh Helm install:** run `helm install` as usual; the chart creates its CRDs with the correct release ownership. Do not pre-apply a rendered CRD with `kubectl apply` on a fresh install: Helm then refuses to adopt it because the `meta.helm.sh/release-name` and `meta.helm.sh/release-namespace` annotations are missing.
-* **Helm upgrade of an existing release:** Prepare a reviewed 1.4.0 values file that preserves the release scope, watch list, metrics settings, image overrides and other customizations. Use the same release name and namespace. Review field ownership conflicts before forcing any changes. Then stop the old operator, apply the new CRD, wait until it is established, then upgrade (the upgrade restores the operator's replicas):
+Establish both 1.4.0 CRDs before starting the new controller. Older schemas can discard object storage status and dynamic host identity history. Stop on any error.
+
+* **Fresh Helm install.** Let Helm create both CRDs with the correct release ownership. Do not pre-apply them with `kubectl`.
+* **Helm upgrade.** Substitute your existing release name and namespace. Save all intended overrides in `reviewed-values.yaml`, including scope, watch list, metrics, images and manager replica count.
 ```sh
-kubectl -n <operator-namespace> scale deployment <operator-deployment> --replicas=0
-helm template <release> <chart> -n <operator-namespace> -f reviewed-values.yaml --show-only templates/marklogiccluster-crd.yaml | kubectl apply --server-side --force-conflicts -f -
-kubectl wait --for=condition=Established crd/marklogicclusters.marklogic.progress.com --timeout=60s
-helm upgrade <release> <chart> -n <operator-namespace> -f reviewed-values.yaml
+release=marklogic-operator
+ns=marklogic-operator-system
+chart=marklogic-operator/marklogic-operator-kubernetes
+helm template "$release" "$chart" --version 1.4.0 -n "$ns" -f reviewed-values.yaml --show-only templates/marklogiccluster-crd.yaml --show-only templates/marklogicgroup-crd.yaml > operator-crds.yaml &&
+kubectl get crd marklogicclusters.marklogic.progress.com marklogicgroups.marklogic.progress.com -o custom-columns='NAME:.metadata.name,RELEASE:.metadata.annotations.meta\.helm\.sh/release-name,NAMESPACE:.metadata.annotations.meta\.helm\.sh/release-namespace' &&
+kubectl apply --server-side --dry-run=server -f operator-crds.yaml
 ```
-Server-side apply keeps the Helm ownership annotations already on the CRD.
-* **Kustomize:** apply the CRD layer, wait, then apply the manager layer:
+Stop if either CRD's release name or namespace is missing or differs. Resolve conflicts with the field owner and repeat the dry run before stopping the manager. Add `--force-conflicts` to both the dry run and apply only if the owner approves transferring **all** conflicting fields.
 ```sh
-kubectl -n marklogic-operator-system scale deployment marklogic-operator-controller-manager --replicas=0
-kustomize build config/crd | kubectl apply --server-side --force-conflicts -f -
-kubectl wait --for=condition=Established crd/marklogicclusters.marklogic.progress.com crd/marklogicgroups.marklogic.progress.com --timeout=60s
-kustomize build config/default | kubectl apply --server-side --force-conflicts -f -
+kubectl -n "$ns" scale deployment/marklogic-operator-controller-manager --replicas=0 &&
+kubectl -n "$ns" get pods -l control-plane=controller-manager
+```
+Wait for the old manager pods to terminate, then apply both CRDs and restore the manager.
+```sh
+kubectl apply --server-side -f operator-crds.yaml &&
+kubectl wait --for=condition=Established crd/marklogicclusters.marklogic.progress.com crd/marklogicgroups.marklogic.progress.com --timeout=60s &&
+helm upgrade "$release" "$chart" --version 1.4.0 -n "$ns" --reset-values -f reviewed-values.yaml --wait
+```
+* **Kustomize upgrade.** Resolve conflicts before stopping the manager. Adapt these repository defaults to your reviewed 1.4.0 overlays.
+```sh
+kustomize build config/default | kubectl apply --server-side --dry-run=server -f - &&
+kubectl -n marklogic-operator-system scale deployment marklogic-operator-controller-manager --replicas=0 &&
+kubectl -n marklogic-operator-system get pods -l control-plane=controller-manager
+```
+After the old manager pods terminate, apply the CRDs first.
+```sh
+kustomize build config/crd | kubectl apply --server-side -f - &&
+kubectl wait --for=condition=Established crd/marklogicclusters.marklogic.progress.com crd/marklogicgroups.marklogic.progress.com --timeout=60s &&
+kustomize build config/default | kubectl apply --server-side -f -
 ```
 
-Keep the provider Secrets until each provider reports the checks above.
+After upgrading, verify HTTPS and reapply any [object storage settings](#configure-object-storage-credentials) pruned by the old schema. Keep each provider Secret until its status checks pass.
 
 ## Clean Up
 
 #### Cleaning up MarkLogic Cluster
-Use this step to delete the MarkLogic cluster and other resources created from the manifests used in the above [step](#install-marklogic-cluster):
+To remove the [quick-start example](#install-marklogic-cluster), confirm the context, namespace and cluster name (`single-node`). Back up your data and keep the operator running until finalizers complete.
 ```sh
-kubectl delete -f quick_start.yaml --namespace=<namespace-name>
+kubectl delete -f config/samples/quick-start.yaml --namespace=<namespace-name>
+kubectl get pvc -n <namespace-name>
 ```
 
-Manually delete the persistent volume claims:
-```sh
-kubectl delete pvc -n <namespace-name> -l app.kubernetes.io/name=marklogic
-```
+**Deleting a PVC can destroy its backing storage.** Check each claim's owner and the bound PV's reclaim policy before deleting a claim by name. The label `app.kubernetes.io/name=marklogic` can match other groups.
+
+Removing a dynamic group from `spec.markLogicGroups` leaves its child group and host registrations in place. Coordinate permanent retirement with Progress Support while the operator and bootstrap host are available.
 
 #### Deleting Helm chart
-Use these steps to delete the MarkLogic Operator Helm chart and the namespace created:
+Finish pending operations first. Uninstalling stops reconciliation. Use your release name and namespace, and keep the namespace if it contains other resources.
 ```sh
-helm delete marklogic-operator --namespace marklogic-operator-system
-kubectl delete namespace marklogic-operator-system
+helm uninstall marklogic-operator --namespace marklogic-operator-system
 ```
 
 > **Note for version 1.2.0 and later:** The MarkLogic Operator includes the `helm.sh/resource-policy: keep` annotation. When you delete the operator using the Helm command above, the Custom Resource Definitions (CRDs) and your existing MarkLogic deployments are preserved and will **not** be deleted automatically. 
 
 #### Deleting Custom Resource Definitions (CRDs)
-To perform a complete system wipe and manually delete the Custom Resource Definitions (CRDs):
-
-**Warning:** Deleting a CRD will automatically delete all Custom Resources of that type across the entire Kubernetes cluster. Only proceed if you are certain you want to permanently remove all MarkLogic resources.
+**Warning:** Deleting a CRD deletes all resources of that type across the Kubernetes cluster. Keep both CRDs unless you confirm that no instances remain in any namespace and no other installation needs them.
 
 ```sh
-kubectl delete crd marklogicclusters.marklogic.progress.com
-kubectl delete crd marklogicgroups.marklogic.progress.com
+kubectl get marklogicclusters,marklogicgroups --all-namespaces
 ```
 
 ## Pod Scheduling with Taints and Tolerations
@@ -724,4 +745,4 @@ For more information, see the [Kubernetes Taints and Tolerations documentation](
 
 1. The `fluent/fluent-bit:5.1.0` image has high security vulnerabilities. The default image is `fluent/fluent-bit:5.2.1`; review its security status and select an approved Fluent Bit or alternate image that meets your requirements before enabling log collection.
 2. Known Issues and Limitations for the MarkLogic Server Docker image can be viewed using the link: [https://github.com/marklogic/marklogic-docker?tab=readme-ov-file#Known-Issues-and-Limitations](https://github.com/marklogic/marklogic-docker?tab=readme-ov-file#Known-Issues-and-Limitations).
-3. If you're updating the group name configuration, ensure that you delete the pod to apply the changes, as we are using the OnDelete upgrade strategy.
+3. The cluster defaults to `OnDelete`, but pod template changes automatically roll its dynamic groups. Keep a dynamic group's `groupConfig.name` unchanged while its hosts are registered.
