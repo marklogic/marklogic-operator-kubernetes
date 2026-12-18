@@ -1,5 +1,5 @@
 
- Progress MarkLogic Operator for Kubernetes 1.3.1                                                      Updated September 2026
+ Progress MarkLogic Operator for Kubernetes 1.4.0                                                      Updated December 2026
 
  ----------------------------------------------------------------------------------------------------------------------------
  NOTICES REPORT
@@ -28,8 +28,8 @@
   GENERATIVE ARTIFICIAL INTELLIGENCE INTEGRATION
   If the Software documentation specifies integration with some form of generative artificial intelligence (AI), then the
   Software will include a configuration to connect to AI. You acknowledge that a separate license or subscription access
-  to AI governed by the terms and conditions of a license agreement from AI licensor will be required for use and access of
-  AI capabilities integrated with the Software. You will be responsible to comply with the terms of such license agreement
+  to AI governed by the terms and conditions of a license agreement from AI licensor will be required for use and access
+  of AI capabilities integrated with the Software. You will be responsible to comply with the terms of such license agreement
   for a valid use of AI. You acknowledge and accept that Progress is not a party to the license agreement between You
   and AI licensor for AI use, and as a result Progress does not have any control over AI and its availability, and Progress
   disclaims any and all liabilities for any output, error, damages, loss, etc., or any other result of Your use of AI
@@ -49,19 +49,10 @@
  handling charges for such distribution. Licensee may also obtain the source code for these third-party technologies through
  http://iue.progress.com/3dpartysoftwares/Pages/default.aspx by following the instructions set forth therein.
 
-  HAProxy | 3.4.3
+  HAProxy | 3.4.9
   Red Hat Universal Base Image 9 (UBI9) | 9.9
 
  ----------------------------------------------------------------------------------------------------------------------------
-
-OPTIONAL FEATURES - MarkLogic Operator for Kubernetes ships one Operator container image, and its logic can optionally cause Kubernetes to pull and run up to three other, entirely separate third-party images as additional containers at deployment time — depending solely on user’s own configuration choices. One such image is RedHat UBI Docker Base Image 9 and its components (collectively, “RedHat UBI”), licensed under the RedHat EULA found here (https://www.redhat.com/licenses/EULA_Red_Hat_Universal_Base_Image_English_20190422.pdf) and , together with the third-party licenses applicable to each component.
-
-Notwithstanding anything to the contrary in the Progress end user license agreement, Progress makes no representations or warranties and assumes no indemnification obligations in regard to RedHat UBI, its operation, or its security. User modifications to the version of RedHat UBI provided by Progress in the Docker Image, while permitted under The RedHat EULA, may result in errors or instability in performance of the Product, which are not covered by Progress under warranty or maintenance terms. The source code for RedHat UBI Docker Base Image 9 may be obtained at http://iue.progress.com/3dpartysoftwares/Pages/default.aspx, and source code for any of its third-party components covered by a license requiring that source code be made available may be obtained at https://catalog.redhat.com/software/containers/ubi9/ubi/615bcf606feffc5384e8452e?container-tabs=packages.
-
-Licensee is responsible for obtaining, at its own expense, any required licenses from Docker to deploy the Docker container image that contains the Product and RedHat UBI and any such deployment of the Product must comply with the terms and conditions of this Agreement.
-
-----------------------------------------------------------------------------------------------------------------------------
-
 
 Components: 
 
@@ -78,60 +69,75 @@ Components:
 |                                        |   go                                  |                                          |
 | client_golang v1.23.2                  | https://github.com/prometheus/client_ | Apache License 2.0                       |
 |                                        |   golang                              |                                          |
+| CoreOS v0.3.1                          | https://coreos.com/                   | Apache License 2.0                       |
 | emperror/errors v0.8.1                 |                                       | MIT License                              |
 | evanphx/json-patch v4.13.0             | https://github.com/evanphx/json-patch | BSD 3-clause "New" or "Revised" License  |
 | evanphx/json-patch v5.9.11             | https://github.com/evanphx/json-patch | BSD 3-clause "New" or "Revised" License  |
 | exp 20240711-snapshot-8a7402ab         | http://code.google.com/p/go.exp       | BSD 3-clause "New" or "Revised" License  |
-| felixge/httpsnoop v1.0.4               | https://github.com/felixge/httpsnoop  | MIT License                              |
-| Fluent Bit 5.1.0                       |                                       | Apache License 2.0                       |
+| felixge/httpsnoop v1.1.0               | https://github.com/felixge/httpsnoop  | MIT License                              |
+| Fluent Bit 5.2.1                       |                                       | Apache License 2.0                       |
 | fsnotify-fsnotify v1.9.0               | https://fsnotify.org                  | BSD 3-clause "New" or "Revised" License  |
 | fxamacker/cbor v2.9.0                  | https://github.com/fxamacker/cbor     | MIT License                              |
+| GehirnInc/crypt                        | https://github.com/GehirnInc/crypt    | BSD 2-clause "Simplified" License        |
+|   20230320-snapshot-8cc1b520           |                                       |                                          |
 | github.com/antlr4-go/antlr v4.13.0     | https://github.com/antlr4-go/antlr    | BSD 3-clause "New" or "Revised" License  |
 | github.com/go-logr/zapr v1.3.0         | https://github.com/go-logr/zapr       | Apache License 2.0                       |
-| github.com/google/cel-spec v0.25.1     | https://github.com/google/cel-spec    | Apache License 2.0                       |
+| github.com/google/cel-spec v0.25.2     | https://github.com/google/cel-spec    | Apache License 2.0                       |
 | github.com/munnerz/goautoneg           | https://github.com/munnerz/goautoneg  | BSD 3-clause "New" or "Revised" License  |
 |   20191010-snapshot-a7dc8b61           |                                       |                                          |
+| go-etcd api/v3.6.4                     | https://github.com/etcd-io/etcd       | Apache License 2.0                       |
+| go-etcd client/pkg/v3.6.4              | https://github.com/etcd-io/etcd       | Apache License 2.0                       |
+| go-etcd client/v3.6.4                  | https://github.com/etcd-io/etcd       | Apache License 2.0                       |
 | gogo/protobuf v1.3.2                   | http://github.com/gogo/protobuf/      | BSD 3-clause "New" or "Revised" License  |
 | go-inf-inf v0.9.1                      | https://godoc.org/gopkg.in/inf.v0     | BSD 3-clause "New" or "Revised" License  |
 | golang-github-spf13-pflag-dev v1.0.10  | https://github.com/spf13/pflag        | BSD 3-clause "New" or "Revised" License  |
-| golang/net v0.56.0                     | https://github.com/golang/net         | BSD 3-clause "New" or "Revised" License  |
+| golang/net v0.64.0                     | https://github.com/golang/net         | BSD 3-clause "New" or "Revised" License  |
 | golang/oauth2 v0.36.0                  | https://pkg.go.dev/golang.org/x/oauth | BSD 3-clause "New" or "Revised" License  |
 |                                        |   2                                   |                                          |
-| golang.org/x/sys v0.47.0               | https://pkg.go.dev/golang.org/x/sys   | BSD 3-clause "New" or "Revised" License  |
-| golang.org/x/term v0.45.0              | https://go.googlesource.com/term      | BSD 3-clause "New" or "Revised" License  |
+| golang.org/x/mod v0.42.0               | https://go.googlesource.com/mod       | BSD 3-clause "New" or "Revised" License  |
+| golang.org/x/sys v0.50.0               | https://pkg.go.dev/golang.org/x/sys   | BSD 3-clause "New" or "Revised" License  |
+| golang.org/x/term v0.48.0              | https://go.googlesource.com/term      | BSD 3-clause "New" or "Revised" License  |
 | golang.org/x/time v0.14.0              | https://pkg.go.dev/golang.org/x/time  | BSD 3-clause "New" or "Revised" License  |
-| golang/sync v0.22.0                    | https://pkg.go.dev/golang.org/x/sync  | BSD 3-clause "New" or "Revised" License  |
-| golang/text v0.39.0                    | https://github.com/golang/text        | BSD 3-clause "New" or "Revised" License  |
-| go-logr/logr v1.4.3                    | https://github.com/go-logr/logr       | Apache License 2.0                       |
+| golang.org/x/tools 0.52.0              | https://pkg.go.dev/golang.org/x/tools | BSD 3-clause "New" or "Revised" License  |
+| Golang Protobuf v1.36.12               | https://github.com/golang/protobuf    | BSD 3-clause "New" or "Revised" License  |
+| golang/sync v0.25.0                    | https://pkg.go.dev/golang.org/x/sync  | BSD 3-clause "New" or "Revised" License  |
+| golang/text v0.44.0                    | https://github.com/golang/text        | BSD 3-clause "New" or "Revised" License  |
+| go-logr/logr v1.4.4                    | https://github.com/go-logr/logr       | Apache License 2.0                       |
 | go-logr/stdr v1.2.2                    | https://github.com/go-logr/stdr       | Apache License 2.0                       |
 | gomodules/jsonpatch v2.5.0             | https://github.com/gomodules/jsonpatc | Apache License 2.0                       |
 |                                        |   h                                   |                                          |
 | googleapis/go-genproto                 | https://godoc.org/google.golang.org/g | Apache License 2.0                       |
-|   20260526-snapshot-3dc84a4a           |   enproto                             |                                          |
+|   20260928-snapshot-8a89bd63           |   enproto                             |                                          |
 | google/cel-go v0.26.0                  | https://github.com/google/cel-go      | Apache License 2.0                       |
 | google/gnostic-models v0.7.0           | https://github.com/google/gnostic-mod | Apache License 2.0                       |
 |                                        |   els                                 |                                          |
 | Googleuuid v1.6.0                      | https://github.com/google/uuid        | BSD 3-clause "New" or "Revised" License  |
-| go-openapi/jsonpointer v0.22.1         | https://github.com/go-openapi/jsonpoi | Apache License 2.0                       |
+| go-openapi/jsonpointer v1.0.0          | https://github.com/go-openapi/jsonpoi | Apache License 2.0                       |
 |                                        |   nter                                |                                          |
-| go.opentelemetry.io/proto otlp/v1.10.0 | https://github.com/open-telemetry/ope | Apache License 2.0                       |
+| go.opentelemetry.io/proto otlp/v1.11.0 | https://github.com/open-telemetry/ope | Apache License 2.0                       |
 |                                        |   ntelemetry-proto-go                 |                                          |
 | go-restful v3.13.0                     | https://github.com/emicklei/go-restfu | MIT License                              |
 |                                        |   l                                   |                                          |
 | go-spew 20180930-snapshot-d8f796af     | https://github.com/davecgh/go-spew    | ISC License                              |
+| go-systemd v22.5.0                     | https://github.com/coreos/go-systemd  | Apache License 2.0                       |
+| Go Testify enable/yaml/v2.6.0          | https://github.com/stretchr/testify   | Apache License 2.0                       |
+| Go Testify v1.12.1                     | https://github.com/stretchr/testify   | MIT License                              |
+| Go Testify v2.6.0                      | https://github.com/stretchr/testify   | Apache License 2.0                       |
 | go.uber.org/multierr v1.11.0           | https://github.com/uber-go/multierr   | MIT License                              |
 | go.yaml.in/yaml/v2 v2.4.3              | https://github.com/yaml/go-yaml       | Apache License 2.0                       |
-| go.yaml.in/yaml/v2 v3.0.4              | https://github.com/yaml/go-yaml       | MIT License                              |
+| go.yaml.in/yaml/v2 v3.0.5              | https://github.com/yaml/go-yaml       | Apache License 2.0                       |
 | go-zap v1.27.0                         | https://godoc.org/go.uber.org/zap     | MIT License                              |
-| grpc-gateway v2.29.0                   | https://github.com/grpc-ecosystem/grp | BSD 3-clause "New" or "Revised" License  |
+| grpc-ecosystem/go-grpc-prometheus      | https://github.com/grpc-ecosystem/go- | Apache License 2.0                       |
+|   v1.2.0                               |   grpc-prometheus                     |                                          |
+| grpc-gateway v2.30.0                   | https://github.com/grpc-ecosystem/grp | BSD 3-clause "New" or "Revised" License  |
 |                                        |   c-gateway                           |                                          |
-| grpc-go v1.82.0                        | https://github.com/grpc/grpc-go       | Apache License 2.0                       |
-| HAProxy 3.4.3                          |                                       | GNU General Public License v2.0 with     |
+| grpc-go v1.83.2                        | https://github.com/grpc/grpc-go       | Apache License 2.0                       |
+| HAProxy 3.4.9                          |                                       | GNU General Public License v2.0 with     |
 |                                        |                                       |   OpenSSL Exception                      |
 | inconshreveable/mousetrap v1.1.0       | https://github.com/inconshreveable/mo | Apache License 2.0                       |
 |                                        |   usetrap                             |                                          |
 | jsoniter-go v1.1.12                    | http://jsoniter.com/                  | MIT License                              |
-| jsonreference v0.21.2                  | https://github.com/go-openapi/jsonref | Apache License 2.0                       |
+| jsonreference v1.0.0                   | https://github.com/go-openapi/jsonref | Apache License 2.0                       |
 |                                        |   erence                              |                                          |
 | k8s.io/klog 2.130.1                    | https://github.com/kubernetes/klog    | Apache License 2.0                       |
 | k8s.io/kube-openapi                    | https://github.com/kubernetes/kube-op | Apache License 2.0                       |
@@ -139,12 +145,12 @@ Components:
 | k8s.io/utils                           | https://github.com/kubernetes/utils   | Apache License 2.0                       |
 |   20251002-snapshot-bc988d57           |                                       |                                          |
 | kr/pretty v0.3.1                       | https://github.com/kr/pretty          | MIT License                              |
-| kubernetes/api v0.34.1                 | https://github.com/kubernetes/api     | Apache License 2.0                       |
+| kubernetes/api v0.34.13                | https://github.com/kubernetes/api     | Apache License 2.0                       |
 | kubernetes/apiextensions-apiserver     | https://github.com/kubernetes/apiexte | Apache License 2.0                       |
 |   v0.34.1                              |   nsions-apiserver                    |                                          |
 | kubernetes/apimachinery v0.34.11       | https://github.com/kubernetes/apimach | Apache License 2.0                       |
 |                                        |   inery                               |                                          |
-| kubernetes/apiserver v0.34.11          | https://github.com/kubernetes/apiserv | Apache License 2.0                       |
+| kubernetes/apiserver v0.34.13          | https://github.com/kubernetes/apiserv | Apache License 2.0                       |
 |                                        |   er                                  |                                          |
 | kubernetes/component-base v0.34.1      | https://github.com/kubernetes/compone | Apache License 2.0                       |
 |                                        |   nt-base                             |                                          |
@@ -158,23 +164,29 @@ Components:
 |   20250322-snapshot-35a7c28c           |                                       |                                          |
 | open-telemetry/opentelemetry-go        | https://github.com/open-telemetry/ope | Apache License 2.0                       |
 |   exporters/otlp/otlptrace/otlptracegr |   ntelemetry-go                       |                                          |
-|   pc/v1.44.0                           |                                       |                                          |
+|   pc/v1.47.0                           |                                       |                                          |
 | open-telemetry/opentelemetry-go        | https://github.com/open-telemetry/ope | Apache License 2.0                       |
-|   exporters/otlp/otlptrace/v1.44.0     |   ntelemetry-go                       |                                          |
+|   exporters/otlp/otlptrace/v1.47.0     |   ntelemetry-go                       |                                          |
 | open-telemetry/opentelemetry-go        | https://github.com/open-telemetry/ope | Apache License 2.0                       |
-|   metric/v1.44.0                       |   ntelemetry-go                       |                                          |
+|   log/v1.47.0                          |   ntelemetry-go                       |                                          |
 | open-telemetry/opentelemetry-go        | https://github.com/open-telemetry/ope | Apache License 2.0                       |
-|   sdk/metric/v1.44.0                   |   ntelemetry-go                       |                                          |
+|   metric/v1.47.0-rc.1                  |   ntelemetry-go                       |                                          |
 | open-telemetry/opentelemetry-go        | https://github.com/open-telemetry/ope | Apache License 2.0                       |
-|   sdk/v1.44.0                          |   ntelemetry-go                       |                                          |
+|   sdk/metric/v1.47.0-rc.1              |   ntelemetry-go                       |                                          |
 | open-telemetry/opentelemetry-go        | https://github.com/open-telemetry/ope | Apache License 2.0                       |
-|   trace/v1.44.0                        |   ntelemetry-go                       |                                          |
+|   sdk/v1.47.0-rc.1                     |   ntelemetry-go                       |                                          |
 | open-telemetry/opentelemetry-go        | https://github.com/open-telemetry/ope | Apache License 2.0                       |
-|   v1.44.0                              |   ntelemetry-go                       |                                          |
+|   trace/v1.47.0-rc.1                   |   ntelemetry-go                       |                                          |
+| open-telemetry/opentelemetry-go        | https://github.com/open-telemetry/ope | Apache License 2.0                       |
+|   v1.47.0-rc.1                         |   ntelemetry-go                       |                                          |
+| open-telemetry/opentelemetry-go-contri | https://pkg.go.dev/go.opentelemetry.i | Apache License 2.0                       |
+|   b                                    |   o/contrib                           |                                          |
+|   instrumentation/google.golang.org/gr |                                       |                                          |
+|   pc/otelgrpc/v0.70.0                  |                                       |                                          |
 | open-telemetry/opentelemetry-go-contri | https://pkg.go.dev/go.opentelemetry.i | Apache License 2.0                       |
 |   b                                    |   o/contrib                           |                                          |
 |   instrumentation/net/http/otelhttp/v0 |                                       |                                          |
-|   .68.0                                |                                       |                                          |
+|   .70.0                                |                                       |                                          |
 | open-telemetry/opentelemetry-go-instru | https://github.com/open-telemetry/ope | Apache License 2.0                       |
 |   mentation sdk/v1.2.1                 |   ntelemetry-go-instrumentation       |                                          |
 | pkg/errors v0.9.1                      | https://github.com/pkg/errors         | BSD 2-clause "Simplified" License        |
@@ -186,7 +198,7 @@ Components:
 | prometheus-procfs v0.19.1              | https://github.com/prometheus/procfs. | Apache License 2.0                       |
 |                                        |   git                                 |                                          |
 | Red Hat Universal Base Image 9 (UBI9)  |                                       | Red Hat Universal Base Image End User    |
-|   9.8                                  |                                       |   License Agreement                      |
+|   9.9                                  |                                       |   License Agreement                      |
 | rogpeppe/go-internal v1.14.1           | http://github.com/rogpeppe/go-interna | BSD 3-clause "New" or "Revised" License  |
 |                                        |   l/                                  |                                          |
 | sigs.k8s.io/controller-runtime v0.22.3 | https://github.com/kubernetes-sigs/co | Apache License 2.0                       |
@@ -201,23 +213,24 @@ Components:
 | spf13-cobra 1.9.1                      | https://github.com/spf13/cobra        | Apache License 2.0                       |
 | stoewer/go-strcase v1.3.0              | https://github.com/stoewer/go-strcase | MIT License                              |
 | stretchr/objx v0.5.2                   | https://github.com/stretchr/objx      | MIT License                              |
-| swag cmdutils/v0.25.1                  | https://github.com/go-openapi/swag    | Apache License 2.0                       |
-| swag conv/v0.25.1                      | https://github.com/go-openapi/swag    | Apache License 2.0                       |
-| swag fileutils/v0.25.1                 | https://github.com/go-openapi/swag    | Apache License 2.0                       |
-| swag jsonname/v0.25.1                  | https://github.com/go-openapi/swag    | Apache License 2.0                       |
-| swag jsonutils/fixtures_test/v0.25.1   | https://github.com/go-openapi/swag    | Apache License 2.0                       |
-| swag jsonutils/v0.25.1                 | https://github.com/go-openapi/swag    | Apache License 2.0                       |
-| swag loading/v0.25.1                   | https://github.com/go-openapi/swag    | Apache License 2.0                       |
-| swag mangling/v0.25.1                  | https://github.com/go-openapi/swag    | Apache License 2.0                       |
-| swag netutils/v0.25.1                  | https://github.com/go-openapi/swag    | Apache License 2.0                       |
-| swag stringutils/v0.25.1               | https://github.com/go-openapi/swag    | Apache License 2.0                       |
-| swag typeutils/v0.25.1                 | https://github.com/go-openapi/swag    | Apache License 2.0                       |
-| swag v0.25.1                           | https://github.com/go-openapi/swag    | Apache License 2.0                       |
-| swag yamlutils/v0.25.1                 | https://github.com/go-openapi/swag    | Apache License 2.0                       |
+| swag cmdutils/v0.28.0                  | https://github.com/go-openapi/swag    | Apache License 2.0                       |
+| swag conv/v0.28.0                      | https://github.com/go-openapi/swag    | Apache License 2.0                       |
+| swag fileutils/v0.28.0                 | https://github.com/go-openapi/swag    | Apache License 2.0                       |
+| swag jsonutils/fixtures_test/v0.28.0   | https://github.com/go-openapi/swag    | Apache License 2.0                       |
+| swag jsonutils/v0.28.0                 | https://github.com/go-openapi/swag    | Apache License 2.0                       |
+| swag loading/v0.28.0                   | https://github.com/go-openapi/swag    | Apache License 2.0                       |
+| swag mangling/v0.28.0                  | https://github.com/go-openapi/swag    | Apache License 2.0                       |
+| swag netutils/v0.28.0                  | https://github.com/go-openapi/swag    | Apache License 2.0                       |
+| swag pools/v0.28.0                     | https://github.com/go-openapi/swag    | Apache License 2.0                       |
+| swag stringutils/v0.28.0               | https://github.com/go-openapi/swag    | Apache License 2.0                       |
+| swag typeutils/v0.28.0                 | https://github.com/go-openapi/swag    | Apache License 2.0                       |
+| swag v0.28.0                           | https://github.com/go-openapi/swag    | Apache License 2.0                       |
+| swag yamlutils/v0.28.0                 | https://github.com/go-openapi/swag    | Apache License 2.0                       |
 | tidwall/sjson v1.2.5                   | http://github.com/tidwall/sjson/      | MIT License                              |
 | vladimirvivien/gexe v0.5.0             |                                       | MIT License                              |
 | x448/float16 v0.8.4                    | https://github.com/x448/float16       | MIT License                              |
-| yaml for Go v3.0.1                     | https://github.com/go-yaml/yaml       | (MIT License AND Apache License 2.0)     |
+| yaml for Go v3.0.1                     | https://github.com/go-yaml/yaml/tree/ | (MIT License AND Apache License 2.0)     |
+|                                        |   v2                                  |                                          |
 | -------------------------------------- | ------------------------------------- | ---------------------------------------- |
 
 -------------------------------------------------------------------------------------------------------------------------
@@ -225,7 +238,7 @@ License Data and Text:
 -------------------------------------------------------------------------------------------------------------------------
 
 Apache License 2.0
-(btree v1.1.3, cisco-open/k8s-objectmatcher v1.10.0, client-go v0.34.1, client_golang v1.23.2, Fluent Bit 5.1.0, github.com/go-logr/zapr v1.3.0, github.com/google/cel-spec v0.25.1, go-logr/logr v1.4.3, go-logr/stdr v1.2.2, go-openapi/jsonpointer v0.22.1, go.opentelemetry.io/proto otlp/v1.10.0, go.yaml.in/yaml/v2 v2.4.3, gomodules/jsonpatch v2.5.0, google/cel-go v0.26.0, google/gnostic-models v0.7.0, googleapis/go-genproto 20260526-snapshot-3dc84a4a, grpc-go v1.82.0, inconshreveable/mousetrap v1.1.0, jsonreference v0.21.2, k8s.io/klog 2.130.1, k8s.io/kube-openapi 20250910-snapshot-589584f1, k8s.io/utils 20251002-snapshot-bc988d57, kubernetes-sigs/apiserver-network-proxy konnectivity-client/v0.31.2, kubernetes-sigs/structured-merge-diff v6.3.0, kubernetes/api v0.34.1, kubernetes/apiextensions-apiserver v0.34.1, kubernetes/apimachinery v0.34.11, kubernetes/apiserver v0.34.11, kubernetes/component-base v0.34.1, modern-go/concurrent 20180305-snapshot-bacd9c7e, modern-go/reflect2 20250322-snapshot-35a7c28c, open-telemetry/opentelemetry-go exporters/otlp/otlptrace/otlptracegrpc/v1.44.0, open-telemetry/opentelemetry-go exporters/otlp/otlptrace/v1.44.0, open-telemetry/opentelemetry-go metric/v1.44.0, open-telemetry/opentelemetry-go sdk/metric/v1.44.0, open-telemetry/opentelemetry-go sdk/v1.44.0, open-telemetry/opentelemetry-go trace/v1.44.0, open-telemetry/opentelemetry-go v1.44.0, open-telemetry/opentelemetry-go-contrib instrumentation/net/http/otelhttp/v0.68.0, open-telemetry/opentelemetry-go-instrumentation sdk/v1.2.1, pmezard-go-difflib 20190219-snapshot-5d4384ee, prometheus-client_model v0.6.2, prometheus-common v0.67.1, prometheus-procfs v0.19.1, sigs.k8s.io/controller-runtime v0.22.3, sigs.k8s.io/json 20250730-snapshot-2d320260, sigs.k8s.io/randfill v1.0.0, sigs.k8s.io/yaml v1.6.0, spf13-cobra 1.9.1, swag cmdutils/v0.25.1, swag conv/v0.25.1, swag fileutils/v0.25.1, swag jsonname/v0.25.1, swag jsonutils/fixtures_test/v0.25.1, swag jsonutils/v0.25.1, swag loading/v0.25.1, swag mangling/v0.25.1, swag netutils/v0.25.1, swag stringutils/v0.25.1, swag typeutils/v0.25.1, swag v0.25.1, swag yamlutils/v0.25.1, yaml for Go v3.0.1)
+(btree v1.1.3, cisco-open/k8s-objectmatcher v1.10.0, client-go v0.34.1, client_golang v1.23.2, CoreOS v0.3.1, Fluent Bit 5.2.1, github.com/go-logr/zapr v1.3.0, github.com/google/cel-spec v0.25.2, Go Testify enable/yaml/v2.6.0, Go Testify v2.6.0, go-etcd api/v3.6.4, go-etcd client/pkg/v3.6.4, go-etcd client/v3.6.4, go-logr/logr v1.4.4, go-logr/stdr v1.2.2, go-openapi/jsonpointer v1.0.0, go-systemd v22.5.0, go.opentelemetry.io/proto otlp/v1.11.0, go.yaml.in/yaml/v2 v2.4.3, go.yaml.in/yaml/v2 v3.0.5, gomodules/jsonpatch v2.5.0, google/cel-go v0.26.0, google/gnostic-models v0.7.0, googleapis/go-genproto 20260928-snapshot-8a89bd63, grpc-ecosystem/go-grpc-prometheus v1.2.0, grpc-go v1.83.2, inconshreveable/mousetrap v1.1.0, jsonreference v1.0.0, k8s.io/klog 2.130.1, k8s.io/kube-openapi 20250910-snapshot-589584f1, k8s.io/utils 20251002-snapshot-bc988d57, kubernetes-sigs/apiserver-network-proxy konnectivity-client/v0.31.2, kubernetes-sigs/structured-merge-diff v6.3.0, kubernetes/api v0.34.13, kubernetes/apiextensions-apiserver v0.34.1, kubernetes/apimachinery v0.34.11, kubernetes/apiserver v0.34.13, kubernetes/component-base v0.34.1, modern-go/concurrent 20180305-snapshot-bacd9c7e, modern-go/reflect2 20250322-snapshot-35a7c28c, open-telemetry/opentelemetry-go exporters/otlp/otlptrace/otlptracegrpc/v1.47.0, open-telemetry/opentelemetry-go exporters/otlp/otlptrace/v1.47.0, open-telemetry/opentelemetry-go log/v1.47.0, open-telemetry/opentelemetry-go metric/v1.47.0-rc.1, open-telemetry/opentelemetry-go sdk/metric/v1.47.0-rc.1, open-telemetry/opentelemetry-go sdk/v1.47.0-rc.1, open-telemetry/opentelemetry-go trace/v1.47.0-rc.1, open-telemetry/opentelemetry-go v1.47.0-rc.1, open-telemetry/opentelemetry-go-contrib instrumentation/google.golang.org/grpc/otelgrpc/v0.70.0, open-telemetry/opentelemetry-go-contrib instrumentation/net/http/otelhttp/v0.70.0, open-telemetry/opentelemetry-go-instrumentation sdk/v1.2.1, pmezard-go-difflib 20190219-snapshot-5d4384ee, prometheus-client_model v0.6.2, prometheus-common v0.67.1, prometheus-procfs v0.19.1, sigs.k8s.io/controller-runtime v0.22.3, sigs.k8s.io/json 20250730-snapshot-2d320260, sigs.k8s.io/randfill v1.0.0, sigs.k8s.io/yaml v1.6.0, spf13-cobra 1.9.1, swag cmdutils/v0.28.0, swag conv/v0.28.0, swag fileutils/v0.28.0, swag jsonutils/fixtures_test/v0.28.0, swag jsonutils/v0.28.0, swag loading/v0.28.0, swag mangling/v0.28.0, swag netutils/v0.28.0, swag pools/v0.28.0, swag stringutils/v0.28.0, swag typeutils/v0.28.0, swag v0.28.0, swag yamlutils/v0.28.0, yaml for Go v3.0.1)
 
 Apache License
 Version 2.0, January 2004
@@ -411,7 +424,7 @@ third-party archives.
 ---
 
 BSD 2-clause "Simplified" License
-(pkg/errors v0.9.1)
+(GehirnInc/crypt 20230320-snapshot-8cc1b520, pkg/errors v0.9.1)
 
 BSD Two Clause License
 ======================
@@ -437,7 +450,7 @@ DAMAGE.
 ---
 
 BSD 3-clause "New" or "Revised" License
-(evanphx/json-patch v4.13.0, evanphx/json-patch v5.9.11, exp 20240711-snapshot-8a7402ab, fsnotify-fsnotify v1.9.0, github.com/antlr4-go/antlr v4.13.0, github.com/munnerz/goautoneg 20191010-snapshot-a7dc8b61, go-inf-inf v0.9.1, gogo/protobuf v1.3.2, golang-github-spf13-pflag-dev v1.0.10, golang.org/x/sys v0.47.0, golang.org/x/term v0.45.0, golang.org/x/time v0.14.0, golang/net v0.56.0, golang/oauth2 v0.36.0, golang/sync v0.22.0, golang/text v0.39.0, Googleuuid v1.6.0, grpc-gateway v2.29.0, rogpeppe/go-internal v1.14.1, sigs.k8s.io/yaml v1.6.0)
+(evanphx/json-patch v4.13.0, evanphx/json-patch v5.9.11, exp 20240711-snapshot-8a7402ab, fsnotify-fsnotify v1.9.0, github.com/antlr4-go/antlr v4.13.0, github.com/munnerz/goautoneg 20191010-snapshot-a7dc8b61, go-inf-inf v0.9.1, gogo/protobuf v1.3.2, Golang Protobuf v1.36.12, golang-github-spf13-pflag-dev v1.0.10, golang.org/x/mod v0.42.0, golang.org/x/sys v0.50.0, golang.org/x/term v0.48.0, golang.org/x/time v0.14.0, golang.org/x/tools 0.52.0, golang/net v0.64.0, golang/oauth2 v0.36.0, golang/sync v0.25.0, golang/text v0.44.0, Googleuuid v1.6.0, grpc-gateway v2.30.0, rogpeppe/go-internal v1.14.1, sigs.k8s.io/yaml v1.6.0)
 
 [Copyright notice for each component version subject to this license can be located via the origin url provided in the Component Summary above]
 
@@ -469,7 +482,7 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ---
 
 GNU General Public License v2.0 with OpenSSL Exception
-(HAProxy 3.4.3)
+(HAProxy 3.4.9)
 
 As a special exception, the authors give permission to link this program
 with the OpenSSL library and distribute the resulting binary.
@@ -838,7 +851,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE
 ---
 
 MIT License
-(beorn7-perks v1.0.1, blang-semver v4.0.0, cenkalti/backoff v5.0.3, cespare/xxhash v2.3.0, emperror/errors v0.8.1, felixge/httpsnoop v1.0.4, fxamacker/cbor v2.9.0, go-restful v3.13.0, go-zap v1.27.0, go.uber.org/multierr v1.11.0, go.yaml.in/yaml/v2 v3.0.4, jsoniter-go v1.1.12, kr/pretty v0.3.1, sigs.k8s.io/yaml v1.6.0, stoewer/go-strcase v1.3.0, stretchr/objx v0.5.2, tidwall/sjson v1.2.5, vladimirvivien/gexe v0.5.0, x448/float16 v0.8.4, yaml for Go v3.0.1)
+(beorn7-perks v1.0.1, blang-semver v4.0.0, cenkalti/backoff v5.0.3, cespare/xxhash v2.3.0, emperror/errors v0.8.1, felixge/httpsnoop v1.1.0, fxamacker/cbor v2.9.0, Go Testify v1.12.1, go-restful v3.13.0, go-zap v1.27.0, go.uber.org/multierr v1.11.0, jsoniter-go v1.1.12, kr/pretty v0.3.1, sigs.k8s.io/yaml v1.6.0, stoewer/go-strcase v1.3.0, stretchr/objx v0.5.2, tidwall/sjson v1.2.5, vladimirvivien/gexe v0.5.0, x448/float16 v0.8.4, yaml for Go v3.0.1)
 
 The MIT License
 ===============
