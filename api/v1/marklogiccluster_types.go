@@ -36,7 +36,7 @@ type MarklogicClusterSpec struct {
 	// +kubebuilder:default:="cluster.local"
 	ClusterDomain string `json:"clusterDomain,omitempty"`
 
-	// +kubebuilder:default:="progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6"
+	// +kubebuilder:default:="progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0"
 	// +kubebuilder:validation:MaxLength=256
 	Image string `json:"image"`
 	// +kubebuilder:default:="IfNotPresent"
@@ -62,19 +62,23 @@ type MarklogicClusterSpec struct {
 	ContainerSecurityContext  *corev1.SecurityContext              `json:"securityContext,omitempty"`
 	Affinity                  *corev1.Affinity                     `json:"affinity,omitempty"`
 	NodeSelector              map[string]string                    `json:"nodeSelector,omitempty"`
+	Tolerations               []corev1.Toleration                  `json:"tolerations,omitempty"`
 	TopologySpreadConstraints []corev1.TopologySpreadConstraint    `json:"topologySpreadConstraints,omitempty"`
 	PriorityClassName         string                               `json:"priorityClassName,omitempty"`
 	License                   *License                             `json:"license,omitempty"`
 	EnableConverters          bool                                 `json:"enableConverters,omitempty"`
 	// +kubebuilder:default:={enabled: false, mountPath: "/dev/hugepages"}
 	HugePages *HugePages `json:"hugePages,omitempty"`
-	// +kubebuilder:default:={enabled: false, image: "fluent/fluent-bit:5.1.0", resources: {requests: {cpu: "100m", memory: "200Mi"}, limits: {cpu: "200m", memory: "500Mi"}}, files: {errorLogs: true, accessLogs: true, requestLogs: true}, outputs: "stdout"}
+	// +kubebuilder:default:={enabled: false, image: "fluent/fluent-bit:5.2.1", resources: {requests: {cpu: "100m", memory: "200Mi"}, limits: {cpu: "200m", memory: "500Mi"}}, files: {errorLogs: true, accessLogs: true, requestLogs: true}, outputs: "stdout"}
 	LogCollection                  *LogCollection                  `json:"logCollection,omitempty"`
 	HAProxy                        *HAProxy                        `json:"haproxy,omitempty"`
 	Tls                            *Tls                            `json:"tls,omitempty"`
 	AdditionalVolumes              *[]corev1.Volume                `json:"additionalVolumes,omitempty"`
 	AdditionalVolumeMounts         *[]corev1.VolumeMount           `json:"additionalVolumeMounts,omitempty"`
 	AdditionalVolumeClaimTemplates *[]corev1.PersistentVolumeClaim `json:"additionalVolumeClaimTemplates,omitempty"`
+
+	// ObjectStorage configures cluster-wide AWS S3 and Azure Blob credentials from Secrets.
+	ObjectStorage *ObjectStorageConfig `json:"objectStorage,omitempty"`
 
 	// +kubebuilder:validation:MaxItems=100
 	// +kubebuilder:validation:MinItems=1
@@ -96,6 +100,7 @@ type MarklogicClusterSpec struct {
 // +kubebuilder:validation:XValidation:rule="!self.isDynamic || !has(self.image) || size(self.image) == 0 || self.image.matches('^.+:(latest.*|((1[2-9]|[2-9][0-9])[.][0-9]+[.][0-9]+.*))$')", message="dynamic host group image override must use tag latest or MarkLogic major version 12+"
 type MarklogicGroups struct {
 	// +kubebuilder:default:=1
+	// +kubebuilder:validation:Minimum=0
 	Replicas *int32 `json:"replicas,omitempty"`
 	// +kubebuilder:validation:Required
 	Name        string            `json:"name,omitempty"`
@@ -111,6 +116,7 @@ type MarklogicGroups struct {
 	Service                   Service                           `json:"service,omitempty"`
 	Resources                 *corev1.ResourceRequirements      `json:"resources,omitempty"`
 	Affinity                  *corev1.Affinity                  `json:"affinity,omitempty"`
+	Tolerations               []corev1.Toleration               `json:"tolerations,omitempty"`
 	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
 	NodeSelector              map[string]string                 `json:"nodeSelector,omitempty"`
 	PriorityClassName         string                            `json:"priorityClassName,omitempty"`
@@ -147,6 +153,20 @@ type MarklogicClusterStatus struct {
 	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	Storage    *StorageStatus     `json:"storage,omitempty"`
+	// ObjectStorage reports the per-provider object storage credential results.
+	ObjectStorage *ObjectStorageStatus `json:"objectStorage,omitempty"`
+	HAProxyReload *HAProxyReloadStatus `json:"haproxyReload,omitempty"`
+}
+
+// HAProxyReloadStatus describes the last observed configuration transaction.
+type HAProxyReloadStatus struct {
+	// +kubebuilder:validation:Enum=Pending;Success;Failed
+	Phase              string      `json:"phase"`
+	ObservedGeneration int64       `json:"observedGeneration"`
+	ConfigurationHash  string      `json:"configurationHash"`
+	LastAttemptTime    metav1.Time `json:"lastAttemptTime"`
+	Message            string      `json:"message,omitempty"`
 }
 
 //+kubebuilder:object:root=true

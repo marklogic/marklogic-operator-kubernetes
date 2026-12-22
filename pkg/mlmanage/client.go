@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -18,12 +19,16 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 type Client interface {
+	WorkloadClient
+	HostRetirementClient
 	ListHostsStatus(ctx context.Context) ([]HostStatus, error)
 	GetHostGroupName(ctx context.Context, hostName string) (string, error)
 	GetGroup(ctx context.Context, groupName string) (GroupInfo, error)
@@ -33,8 +38,9 @@ type Client interface {
 	EnsureManageAdminUser(ctx context.Context, username, password string) error
 	ResolveClusterName(ctx context.Context) (string, error)
 	RequestDynamicHostToken(ctx context.Context, clusterName, groupName, hostFQDN, duration string) (string, error)
-	JoinDynamicHost(ctx context.Context, hostFQDN, token string) error
+	JoinDynamicHost(ctx context.Context, hostFQDN, podIP, token string) error
 	ListGroupHosts(ctx context.Context, groupName string) ([]GroupHost, error)
+	GetHostOnline(ctx context.Context, hostID string) (bool, error)
 	RemoveDynamicHost(ctx context.Context, clusterName, hostID string) error
 	ImportCertificateAuthority(ctx context.Context, authorityPEM string) error
 	EnsureOAuthExternalSecurity(ctx context.Context, config OAuthExternalSecurityConfig) error
@@ -47,7 +53,10 @@ type ClientOptions struct {
 	Password           string
 	UseTLS             bool
 	InsecureSkipVerify bool
-	HTTPClient         *http.Client
+	RootCAs            *x509.CertPool
+	// AllowBasicAuth is only for bootstrap servers configured for Basic authentication.
+	AllowBasicAuth bool
+	HTTPClient     *http.Client
 }
 
 type HostStatus struct {
@@ -98,18 +107,24 @@ type OAuthAppServerConfig struct {
 }
 
 type managementClient struct {
-	baseURL    string
-	username   string
-	password   string
-	httpClient *http.Client
+	allowBasicAuth bool
+	baseURL        string
+	username       string
+	password       string
+	httpClient     *http.Client
 }
 
 func NewClient(opts ClientOptions) Client {
+	return newManagementClient(opts)
+}
+
+func newManagementClient(opts ClientOptions) *managementClient {
 	return &managementClient{
-		baseURL:    buildBaseURL(opts.Host, opts.UseTLS),
-		username:   opts.Username,
-		password:   opts.Password,
-		httpClient: buildHTTPClient(opts),
+		allowBasicAuth: opts.AllowBasicAuth,
+		baseURL:        buildBaseURL(opts.Host, opts.UseTLS),
+		username:       opts.Username,
+		password:       opts.Password,
+		httpClient:     buildHTTPClient(opts),
 	}
 }
 
@@ -119,9 +134,10 @@ func buildHTTPClient(opts ClientOptions) *http.Client {
 	}
 	transport := &http.Transport{}
 	if opts.UseTLS {
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: opts.InsecureSkipVerify}
+		transport.TLSClientConfig = &tls.Config{RootCAs: opts.RootCAs, InsecureSkipVerify: opts.InsecureSkipVerify && opts.RootCAs == nil}
 	}
-	return &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	// Management credentials and join tokens are scoped to the requested endpoint.
+	return &http.Client{Timeout: 15 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func buildBaseURL(host string, useTLS bool) string {
@@ -404,7 +420,32 @@ func (c *managementClient) RequestDynamicHostToken(ctx context.Context, clusterN
 	return token, nil
 }
 
-func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, token string) error {
+// A URL error names the init endpoint even when the transport failed before
+// it could write anything. Keep that distinction through wrapping and retries.
+type dynamicInitError struct {
+	error
+	notSent bool
+}
+
+func (e *dynamicInitError) Unwrap() error { return e.error }
+
+// IsDynamicInitRequestError identifies a failure to build or complete the
+// request. A diagnostic quoting invalid HTTP data cannot establish rejection.
+func IsDynamicInitRequestError(err error) bool {
+	var initErr *dynamicInitError
+	return errors.As(err, &initErr)
+}
+
+func IsDynamicInitNotSent(err error) bool {
+	var initErr *dynamicInitError
+	if errors.As(err, &initErr) {
+		return initErr.notSent
+	}
+	// Clients predating the dispatch marker can report a bare TLS rejection.
+	return IsCertificateVerificationError(err)
+}
+
+func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, podIP, token string) error {
 	scheme := "http"
 	if strings.HasPrefix(c.baseURL, "https://") {
 		scheme = "https"
@@ -413,28 +454,72 @@ func (c *managementClient) JoinDynamicHost(ctx context.Context, hostFQDN, token 
 	if parsedHost, _, err := net.SplitHostPort(hostFQDN); err == nil {
 		host = parsedHost
 	}
-	joinURL := fmt.Sprintf("%s://%s:8001/admin/v1/init", scheme, host)
+	address := host
+	if podIP != "" {
+		if net.ParseIP(podIP) == nil {
+			return &dynamicInitError{error: fmt.Errorf("invalid dynamic host Pod IP %q", podIP), notSent: true}
+		}
+		address = podIP
+	}
+	joinURL := fmt.Sprintf("%s://%s/admin/v1/init", scheme, net.JoinHostPort(address, "8001"))
 	body := fmt.Sprintf("<init xmlns=\"http://marklogic.com/manage\"><dynamic-host-token>%s</dynamic-host-token></init>", token)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, joinURL, strings.NewReader(body))
 	if err != nil {
-		return err
+		return &dynamicInitError{error: err, notSent: true}
 	}
 	req.Header.Set("Content-Type", "application/xml")
 	req.Header.Set("Accept", "application/xml")
 
-	resp, err := c.httpClient.Do(req)
+	httpClient := c.httpClient
+	if podIP != "" {
+		req.Host = net.JoinHostPort(host, "8001")
+		pinnedClient := *httpClient
+		// Preserve the Pod DNS name for SNI and, when enabled, certificate verification.
+		if tr, ok := httpClient.Transport.(*http.Transport); ok && scheme == "https" && tr.TLSClientConfig != nil {
+			pinned := tr.Clone()
+			pinned.TLSClientConfig.ServerName = host
+			pinnedClient.Transport = pinned
+			defer pinned.CloseIdleConnections()
+		}
+		pinnedClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		httpClient = &pinnedClient
+	}
+	// The standard transport acquires a connection (including TLS) before
+	// writing the request. Keep GotConn sticky across transparent retries.
+	// A partial write, a reused connection or an untraced transport cannot
+	// prove the POST was never sent.
+	var acquiring, connected atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GetConn: func(string) { acquiring.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	sent := func(err error) error {
+		if err == nil {
+			return nil
+		}
+		return &dynamicInitError{error: fmt.Errorf("dynamic host init POST /admin/v1/init: %w", err)}
+	}
+	if err := ctx.Err(); err != nil {
+		return &dynamicInitError{error: err, notSent: true}
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		err = certificateDiagnosis(host, err)
+		if acquiring.Load() && !connected.Load() {
+			return &dynamicInitError{error: err, notSent: true}
+		}
+		return sent(err)
 	}
 
 	respBody, readErr := io.ReadAll(resp.Body)
 	closeErr := resp.Body.Close()
 	if readErr != nil {
-		return errors.Join(readErr, closeErr)
+		return sent(errors.Join(readErr, closeErr))
 	}
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
-		return closeErr
+		return sent(closeErr)
 	}
 
 	return errors.Join(
@@ -454,7 +539,15 @@ func (c *managementClient) ListGroupHosts(ctx context.Context, groupName string)
 	}
 
 	var payload any
-	if err := json.Unmarshal(data, &payload); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&payload); err != nil {
+		return nil, err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("unexpected extra JSON value in group hosts response")
+		}
 		return nil, err
 	}
 	items := extractHostItems(payload)
@@ -760,6 +853,20 @@ func (c *managementClient) doPlainText(ctx context.Context, method, path string,
 	)
 }
 
+// IsCertificateVerificationError identifies a rejected TLS handshake even
+// when net/http wraps it in a URL error containing the init endpoint.
+func IsCertificateVerificationError(err error) bool {
+	var verification *tls.CertificateVerificationError
+	return errors.As(err, &verification)
+}
+
+func certificateDiagnosis(host string, err error) error {
+	if !IsCertificateVerificationError(err) {
+		return err
+	}
+	return fmt.Errorf("TLS verification failed for %s (check the CA chain and certificate DNS SAN): %w", host, err)
+}
+
 func (c *managementClient) doRequestWithAuth(ctx context.Context, method, endpoint string, headers map[string]string, body []byte) (*http.Response, error) {
 	req, err := newRequest(ctx, method, endpoint, headers, body)
 	if err != nil {
@@ -768,26 +875,111 @@ func (c *managementClient) doRequestWithAuth(ctx context.Context, method, endpoi
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, certificateDiagnosis(req.URL.Hostname(), err)
 	}
 	if resp.StatusCode != http.StatusUnauthorized {
 		return resp, nil
 	}
 
-	digestHeader := buildDigestAuthorizationHeader(resp.Header.Get("WWW-Authenticate"), method, req.URL.RequestURI(), c.username, c.password)
-	if digestHeader == "" {
+	digestHeader := ""
+	basicOffered := false
+	for _, field := range resp.Header.Values("WWW-Authenticate") {
+		for _, challenge := range splitAuthChallenges(field) {
+			digestHeader = buildDigestAuthorizationHeader(challenge, method, req.URL.RequestURI(), c.username, c.password)
+			if digestHeader != "" {
+				break
+			}
+			scheme := strings.Fields(challenge)
+			if len(scheme) > 0 && strings.EqualFold(scheme[0], "Basic") {
+				basicOffered = true
+			}
+		}
+		if digestHeader != "" {
+			break
+		}
+	}
+	if digestHeader == "" && (!basicOffered || !c.allowBasicAuth) {
 		return resp, nil
 	}
 	if closeErr := resp.Body.Close(); closeErr != nil {
 		return nil, closeErr
 	}
 
-	digestReq, err := newRequest(ctx, method, endpoint, headers, body)
+	authReq, err := newRequest(ctx, method, endpoint, headers, body)
 	if err != nil {
 		return nil, err
 	}
-	digestReq.Header.Set("Authorization", digestHeader)
-	return c.httpClient.Do(digestReq)
+	if digestHeader != "" {
+		authReq.Header.Set("Authorization", digestHeader)
+	} else {
+		authReq.SetBasicAuth(c.username, c.password)
+	}
+	resp, err = c.httpClient.Do(authReq)
+	return resp, certificateDiagnosis(authReq.URL.Hostname(), err)
+}
+
+// Commas separate both challenges and their parameters; only a token not followed
+// by '=' starts a new challenge.
+func splitAuthChallenges(field string) []string {
+	parts, ok := splitAuthCommaList(field)
+	if !ok {
+		return nil
+	}
+	var challenges []string
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		end := 0
+		for end < len(part) && isAuthTokenChar(part[end]) {
+			end++
+		}
+		if end == 0 {
+			return nil
+		}
+		rest := strings.TrimLeft(part[end:], " \t")
+		if strings.HasPrefix(rest, "=") {
+			if len(challenges) == 0 {
+				return nil
+			}
+			challenges[len(challenges)-1] += ", " + part
+			continue
+		}
+		if end < len(part) && part[end] != ' ' && part[end] != '\t' {
+			return nil
+		}
+		challenges = append(challenges, part)
+	}
+	return challenges
+}
+
+func isAuthTokenChar(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' ||
+		strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c))
+}
+
+func splitAuthCommaList(value string) ([]string, bool) {
+	var parts []string
+	start := 0
+	quoted, escaped := false, false
+	for i := 0; i < len(value); i++ {
+		switch {
+		case escaped:
+			escaped = false
+		case quoted && value[i] == '\\':
+			escaped = true
+		case value[i] == '"':
+			quoted = !quoted
+		case value[i] == ',' && !quoted:
+			parts = append(parts, value[start:i])
+			start = i + 1
+		}
+	}
+	if quoted || escaped {
+		return nil, false
+	}
+	return append(parts, value[start:]), true
 }
 
 func newRequest(ctx context.Context, method, endpoint string, headers map[string]string, body []byte) (*http.Request, error) {
@@ -825,7 +1017,7 @@ func buildDigestAuthorizationHeader(wwwAuthenticate, method, uri, username, pass
 		return ""
 	}
 	qop := chooseQOP(params["qop"])
-	if qop != "" && qop != "auth" {
+	if _, offered := params["qop"]; offered && qop == "" {
 		return ""
 	}
 
@@ -848,17 +1040,17 @@ func buildDigestAuthorizationHeader(wwwAuthenticate, method, uri, username, pass
 	}
 
 	fields := []string{
-		`Digest username="` + username + `"`,
-		`realm="` + realm + `"`,
-		`nonce="` + nonce + `"`,
-		`uri="` + uri + `"`,
-		`response="` + response + `"`,
+		"Digest username=" + quoteAuthValue(username),
+		"realm=" + quoteAuthValue(realm),
+		"nonce=" + quoteAuthValue(nonce),
+		"uri=" + quoteAuthValue(uri),
+		"response=" + quoteAuthValue(response),
 	}
 	if qop != "" {
 		fields = append(fields, "qop="+qop, "nc="+nc, `cnonce="`+cnonce+`"`)
 	}
 	if opaque := params["opaque"]; opaque != "" {
-		fields = append(fields, `opaque="`+opaque+`"`)
+		fields = append(fields, "opaque="+quoteAuthValue(opaque))
 	}
 	if algorithm != "" {
 		fields = append(fields, "algorithm="+algorithm)
@@ -866,13 +1058,22 @@ func buildDigestAuthorizationHeader(wwwAuthenticate, method, uri, username, pass
 	return strings.Join(fields, ", ")
 }
 
+func quoteAuthValue(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	value = strings.ReplaceAll(value, `"`, `\"`)
+	return `"` + value + `"`
+}
+
 func parseDigestChallenge(header string) map[string]string {
 	header = strings.TrimSpace(header)
-	if !strings.HasPrefix(strings.ToLower(header), "digest ") {
+	separator := strings.IndexAny(header, " \t")
+	if separator < 0 || !strings.EqualFold(header[:separator], "digest") {
 		return nil
 	}
-	header = strings.TrimSpace(header[len("Digest "):])
-	parts := strings.Split(header, ",")
+	parts, ok := splitAuthCommaList(header[separator+1:])
+	if !ok {
+		return nil
+	}
 	params := make(map[string]string, len(parts))
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
@@ -881,11 +1082,34 @@ func parseDigestChallenge(header string) map[string]string {
 		}
 		key, value, ok := strings.Cut(part, "=")
 		if !ok {
-			continue
+			return nil
 		}
 		key = strings.ToLower(strings.TrimSpace(key))
 		value = strings.TrimSpace(value)
-		value = strings.Trim(value, `"`)
+		if key == "" || value == "" {
+			return nil
+		}
+		if value[0] == '"' {
+			if len(value) < 2 || value[len(value)-1] != '"' {
+				return nil
+			}
+			decoded := make([]byte, 0, len(value)-2)
+			for i := 1; i < len(value)-1; i++ {
+				if value[i] == '\\' {
+					i++
+					if i >= len(value)-1 {
+						return nil
+					}
+				} else if value[i] == '"' {
+					return nil
+				}
+				decoded = append(decoded, value[i])
+			}
+			value = string(decoded)
+		}
+		if _, exists := params[key]; exists {
+			return nil
+		}
 		params[key] = value
 	}
 	if len(params) == 0 {
@@ -1105,6 +1329,8 @@ func toString(value any) string {
 	switch v := value.(type) {
 	case string:
 		return v
+	case json.Number:
+		return v.String()
 	case float64:
 		return fmt.Sprintf("%g", v)
 	case bool:

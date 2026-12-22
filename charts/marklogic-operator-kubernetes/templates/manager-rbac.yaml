@@ -9,6 +9,12 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - persistentvolumes
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
   - configmaps
   - pods
   - secrets
@@ -23,10 +29,29 @@ rules:
   - update
   - watch
 - apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - roles
+  - rolebindings
+  verbs:
+  - create
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - marklogic-haproxy-reloader
+  resources:
+  - roles
+  - rolebindings
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
   - ""
   resources:
   - persistentvolumeclaims
   verbs:
+  - create
   - get
   - list
   - patch
@@ -95,6 +120,7 @@ rules:
   - networking.k8s.io
   resources:
   - ingresses
+  - networkpolicies
   verbs:
   - create
   - delete
@@ -111,6 +137,12 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - storage.k8s.io
+  resources:
+  - volumeattributesclasses
+  verbs:
+  - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -137,18 +169,7 @@ The operator's own namespace (.Release.Namespace) is always included because
 cmd/main.go adds it to the controller-runtime cache DefaultNamespaces for
 leader-election and CRD informer syncing.
 */}}
-{{- $namespaces := list }}
-{{- if .Values.scope.watchNamespaces }}
-  {{- if kindIs "string" .Values.scope.watchNamespaces }}
-    {{- range $ns := splitList "," .Values.scope.watchNamespaces }}
-      {{- $namespaces = append $namespaces (trim $ns) }}
-    {{- end }}
-  {{- else if kindIs "slice" .Values.scope.watchNamespaces }}
-    {{- $namespaces = .Values.scope.watchNamespaces }}
-  {{- end }}
-{{- else }}
-  {{- $namespaces = list .Release.Namespace }}
-{{- end }}
+{{- $namespaces := splitList "," (include "marklogic-operator-kubernetes.watchNamespaces" .) }}
 {{- /* Always include the operator's own namespace so its cache can watch CRs there */}}
 {{- if not (has .Release.Namespace $namespaces) }}
   {{- $namespaces = append $namespaces .Release.Namespace }}
@@ -159,7 +180,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: marklogic-operator-manager-role
-  namespace: {{ $ns }}
+  namespace: {{ $ns | quote }}
   labels:
   {{- include "marklogic-operator-kubernetes.labels" $ | nindent 4 }}
 rules:
@@ -180,10 +201,29 @@ rules:
   - update
   - watch
 - apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - roles
+  - rolebindings
+  verbs:
+  - create
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - marklogic-haproxy-reloader
+  resources:
+  - roles
+  - rolebindings
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
   - ""
   resources:
   - persistentvolumeclaims
   verbs:
+  - create
   - get
   - list
   - patch
@@ -252,6 +292,7 @@ rules:
   - networking.k8s.io
   resources:
   - ingresses
+  - networkpolicies
   verbs:
   - create
   - delete
@@ -265,7 +306,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: marklogic-operator-manager-rolebinding
-  namespace: {{ $ns }}
+  namespace: {{ $ns | quote }}
   labels:
     app.kubernetes.io/component: rbac
     app.kubernetes.io/created-by: marklogic-operator-kubernetes
@@ -281,9 +322,9 @@ subjects:
   namespace: '{{ $.Release.Namespace }}'
 {{- end }}
 {{- /*
-storageclass is a cluster-scoped resource; a namespaced Role cannot grant access
-to it. A dedicated ClusterRole + ClusterRoleBinding is required in namespace mode
-so the operator can read allowVolumeExpansion and perform PVC resize operations.
+PersistentVolumes, StorageClasses and VolumeAttributesClasses are cluster-scoped.
+A dedicated ClusterRole + ClusterRoleBinding grants storage validation reads
+in namespace mode.
 */}}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -294,6 +335,12 @@ metadata:
   {{- include "marklogic-operator-kubernetes.labels" . | nindent 4 }}
 rules:
 - apiGroups:
+  - ""
+  resources:
+  - persistentvolumes
+  verbs:
+  - get
+- apiGroups:
   - storage.k8s.io
   resources:
   - storageclasses
@@ -301,6 +348,12 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - storage.k8s.io
+  resources:
+  - volumeattributesclasses
+  verbs:
+  - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

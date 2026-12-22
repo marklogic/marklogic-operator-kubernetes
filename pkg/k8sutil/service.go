@@ -3,7 +3,8 @@
 package k8sutil
 
 import (
-	"strings"
+	"fmt"
+	"maps"
 
 	"github.com/cisco-open/k8s-objectmatcher/patch"
 	corev1 "k8s.io/api/core/v1"
@@ -30,7 +31,7 @@ func generateServiceParams(cr *marklogicv1.MarklogicGroup) serviceParameters {
 		IsDynamic:   cr.Spec.IsDynamic,
 		Type:        cr.Spec.Service.Type,
 		Ports:       cr.Spec.Service.AdditionalPorts,
-		Annotations: cr.Spec.Service.Annotations,
+		Annotations: maps.Clone(cr.Spec.Service.Annotations),
 	}
 }
 
@@ -80,7 +81,7 @@ func generateServiceDef(serviceMeta metav1.ObjectMeta, ownerRef metav1.OwnerRefe
 		Selector: getSelectorLabelsByComponent(params.StsName, params.IsDynamic),
 		Ports:    append(params.Ports, generateServicePorts()...),
 	}
-	if strings.HasSuffix(serviceMeta.Name, "-cluster") {
+	if serviceMeta.Name == params.StsName+"-cluster" {
 		svcSpec.Type = params.Type
 	} else {
 		svcSpec.ClusterIP = "None"
@@ -116,11 +117,11 @@ func (oc *OperatorContext) ReconcileServices() result.ReconcileResult {
 	logger.Info("service::Reconciling MarkLogic Service")
 	client := oc.Client
 	cr := oc.MarklogicGroup
-	currentSvc := &corev1.Service{}
 	headlessSvcName := cr.Spec.Name
 	svcName := cr.Spec.Name + "-cluster"
 	services := []string{headlessSvcName, svcName}
 	for _, service := range services {
+		currentSvc := &corev1.Service{}
 		svcNsName := types.NamespacedName{Name: service, Namespace: cr.Namespace}
 		err := client.Get(oc.Ctx, svcNsName, currentSvc)
 		svcDef := oc.generateService(service, cr)
@@ -141,10 +142,16 @@ func (oc *OperatorContext) ReconcileServices() result.ReconcileResult {
 				return result.Error(err)
 			}
 		} else {
+			if err := oc.verifyGroupResource(currentSvc, "Service"); err != nil {
+				return result.Error(err)
+			}
+			if service == headlessSvcName && currentSvc.Spec.ClusterIP != corev1.ClusterIPNone {
+				return result.Error(fmt.Errorf("governing Service %s/%s must be headless; its ClusterIP is immutable, plan a controlled Service replacement", cr.Namespace, service))
+			}
 			patchDiff, err := patch.DefaultPatchMaker.Calculate(currentSvc, svcDef,
 				patch.IgnoreStatusFields(),
 				patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
-				patch.IgnoreField("kind"))
+				patch.IgnoreField("kind"), patch.IgnoreField("apiVersion"))
 
 			if err != nil {
 				logger.Error(err, "Error calculating patch")
@@ -152,12 +159,14 @@ func (oc *OperatorContext) ReconcileServices() result.ReconcileResult {
 			}
 			if !patchDiff.IsEmpty() {
 				logger.Info("MarkLogic service spec is different from the MarkLogicGroup spec, updating the service")
-				currentSvc.Spec = svcDef.Spec
-				currentSvc.ObjectMeta.Annotations = svcDef.ObjectMeta.Annotations
-				currentSvc.ObjectMeta.Labels = svcDef.ObjectMeta.Labels
-				if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(currentSvc); err != nil {
-					logger.Error(err, "Failed to set last applied annotation for MarkLogic service")
+				// Recording a live resourceVersion as desired state makes every
+				// subsequent reconcile update the same Service again.
+				if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(svcDef); err != nil {
+					return result.Error(err)
 				}
+				currentSvc.Spec = svcDef.Spec
+				currentSvc.Annotations = svcDef.Annotations
+				currentSvc.Labels = svcDef.Labels
 				err := oc.Client.Update(oc.Ctx, currentSvc)
 				if err != nil {
 					logger.Error(err, "Error updating MarkLogic service")

@@ -5,7 +5,8 @@ package e2e
 import (
 	"context"
 	"fmt"
-	"slices"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,9 +15,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	"github.com/marklogic/marklogic-operator-kubernetes/test/utils"
-	"github.com/tidwall/gjson"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
 	"sigs.k8s.io/e2e-framework/klient/wait"
 	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
@@ -25,8 +26,43 @@ import (
 	e2eutils "sigs.k8s.io/e2e-framework/pkg/utils"
 )
 
+func newTLSCertWorkspace(t *testing.T, prefix string) string {
+	t.Helper()
+	workspace := filepath.Join("test", "test_data", fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano()))
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatalf("Failed to create TLS cert workspace %s: %v", workspace, err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(workspace); err != nil {
+			t.Logf("Warning: failed to remove TLS cert workspace %s: %v", workspace, err)
+		}
+	})
+	return workspace
+}
+
+func prepareTLSCertDir(t *testing.T, dirPath, serverConfigTemplate string) {
+	t.Helper()
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		t.Fatalf("Failed to create cert directory %s: %v", dirPath, err)
+	}
+
+	if serverConfigTemplate == "" {
+		return
+	}
+
+	content, err := os.ReadFile(serverConfigTemplate)
+	if err != nil {
+		t.Fatalf("Failed to read server config template %s: %v", serverConfigTemplate, err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dirPath, "server.cnf"), content, 0o644); err != nil {
+		t.Fatalf("Failed to write server.cnf in %s: %v", dirPath, err)
+	}
+}
+
 func TestTlsWithSelfSigned(t *testing.T) {
 	trackTest(t)
+	runTopLevelParallel(t)
 	feature := features.New("TLS with Self Signed Certificate").WithLabel("type", "tls-self-signed")
 	namespace := "tls-self-signed"
 	releaseName := "ml"
@@ -63,13 +99,7 @@ func TestTlsWithSelfSigned(t *testing.T) {
 	// Assessment for MarklogicCluster creation
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
-		client.Resources(namespace).Create(ctx, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   namespace,
-				Labels: namespaceLabels(),
-			},
-		})
-		marklogicv1.AddToScheme(client.Resources(namespace).GetScheme())
+		createFixtureNamespace(ctx, t, client, namespace)
 
 		if err := client.Resources(namespace).Create(ctx, cr); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
@@ -164,8 +194,8 @@ func TestTlsWithSelfSigned(t *testing.T) {
 	})
 
 	// Using feature.Teardown to clean up
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		utils.DeleteNS(ctx, c, namespace)
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		_ = utils.DeleteNS(ctx, c, namespace)
 		return ctx
 	})
 
@@ -175,10 +205,15 @@ func TestTlsWithSelfSigned(t *testing.T) {
 
 func TestTlsWithNamedCert(t *testing.T) {
 	trackTest(t)
+	runTopLevelParallel(t)
 	feature := features.New("TLS with Named Certificate").WithLabel("type", "tls-named-cert")
 	namespace := "marklogic-tlsnamed"
 	releaseName := "marklogic"
 	replicas := int32(2)
+	certWorkspace := newTLSCertWorkspace(t, "tls-named-certs")
+	caCertDir := filepath.Join(certWorkspace, "ca-cert")
+	podZeroCertDir := filepath.Join(certWorkspace, "pod-zero-certs")
+	podOneCertDir := filepath.Join(certWorkspace, "pod-one-certs")
 
 	cr := &marklogicv1.MarklogicCluster{
 		TypeMeta: metav1.TypeMeta{
@@ -212,41 +247,39 @@ func TestTlsWithNamedCert(t *testing.T) {
 
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
-		client.Resources(namespace).Create(ctx, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   namespace,
-				Labels: namespaceLabels(),
-			},
-		})
-		marklogicv1.AddToScheme(client.Resources(namespace).GetScheme())
+		createFixtureNamespace(ctx, t, client, namespace)
+		prepareTLSCertDir(t, caCertDir, "")
+		prepareTLSCertDir(t, podZeroCertDir, filepath.Join("test", "test_data", "pod_zero_certs", "server.cnf"))
+		prepareTLSCertDir(t, podOneCertDir, filepath.Join("test", "test_data", "pod_one_certs", "server.cnf"))
 
 		// Generate certificates and create secrets BEFORE creating MarklogicCluster
-		err := utils.GenerateCACertificate("test/test_data/ca_cert")
+		err := utils.GenerateCACertificate(caCertDir)
 		if err != nil {
 			t.Fatalf("Failed to generate CA certificate: %s", err)
 		}
-		err = utils.GenerateCertificates("test/test_data/pod_zero_certs", "test/test_data/ca_cert")
+		err = utils.GenerateCertificates(podZeroCertDir, caCertDir)
 		if err != nil {
 			t.Fatalf("Failed to generate pod_zero_certs TLS certificates: %s", err)
 		}
-		err = utils.GenerateCertificates("test/test_data/pod_one_certs", "test/test_data/ca_cert")
+		err = utils.GenerateCertificates(podOneCertDir, caCertDir)
 		if err != nil {
 			t.Fatalf("Failed to generate pod_one_certs TLS certificates: %s", err)
 		}
-		// Delete existing secrets if they exist (cleanup from previous failed runs)
-		e2eutils.RunCommand("kubectl -n marklogic-tlsnamed delete secret ca-cert --ignore-not-found=true")
-		e2eutils.RunCommand("kubectl -n marklogic-tlsnamed delete secret marklogic-0-cert --ignore-not-found=true")
-		e2eutils.RunCommand("kubectl -n marklogic-tlsnamed delete secret marklogic-1-cert --ignore-not-found=true")
+		if !isEKS() {
+			e2eutils.RunCommand("kubectl -n " + namespace + " delete secret ca-cert --ignore-not-found=true")
+			e2eutils.RunCommand("kubectl -n " + namespace + " delete secret marklogic-0-cert --ignore-not-found=true")
+			e2eutils.RunCommand("kubectl -n " + namespace + " delete secret marklogic-1-cert --ignore-not-found=true")
+		}
 
-		p := e2eutils.RunCommand("kubectl -n marklogic-tlsnamed create secret generic ca-cert --from-file=test/test_data/ca_cert/cacert.pem")
+		p := e2eutils.RunCommand(fmt.Sprintf("kubectl -n %s create secret generic ca-cert --from-file=%s", namespace, filepath.Join(caCertDir, "cacert.pem")))
 		if p.Err() != nil {
 			t.Fatalf("Failed to create ca-cert secret: %s. Output: %s", p.Err(), p.Result())
 		}
-		p = e2eutils.RunCommand("kubectl -n marklogic-tlsnamed create secret generic marklogic-0-cert --from-file=test/test_data/pod_zero_certs/tls.crt --from-file=test/test_data/pod_zero_certs/tls.key")
+		p = e2eutils.RunCommand(fmt.Sprintf("kubectl -n %s create secret generic marklogic-0-cert --from-file=%s --from-file=%s", namespace, filepath.Join(podZeroCertDir, "tls.crt"), filepath.Join(podZeroCertDir, "tls.key")))
 		if p.Err() != nil {
 			t.Fatalf("Failed to create marklogic-0-cert secret: %s. Output: %s", p.Err(), p.Result())
 		}
-		p = e2eutils.RunCommand("kubectl -n marklogic-tlsnamed create secret generic marklogic-1-cert --from-file=test/test_data/pod_one_certs/tls.crt --from-file=test/test_data/pod_one_certs/tls.key")
+		p = e2eutils.RunCommand(fmt.Sprintf("kubectl -n %s create secret generic marklogic-1-cert --from-file=%s --from-file=%s", namespace, filepath.Join(podOneCertDir, "tls.crt"), filepath.Join(podOneCertDir, "tls.key")))
 		if p.Err() != nil {
 			t.Fatalf("Failed to create marklogic-1-cert secret: %s. Output: %s", p.Err(), p.Result())
 		}
@@ -289,49 +322,15 @@ func TestTlsWithNamedCert(t *testing.T) {
 	feature.Assess("Verify Named Certificate", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		podName := "marklogic-1"
 		hostnamesSlice := []string{"marklogic-0.marklogic.marklogic-tlsnamed.svc.cluster.local", "marklogic-1.marklogic.marklogic-tlsnamed.svc.cluster.local"}
-		time.Sleep(5 * time.Second)
-		url := "https://localhost:8002/manage/v2/certificates?format=json"
-		command := fmt.Sprintf("curl -k --anyauth -u %s:%s %s", adminUsername, adminPassword, url)
-		certs, err := utils.ExecCmdInPod(podName, namespace, mlContainerName, command)
-		if err != nil {
-			t.Fatalf("Failed to get certificates list: %v", err)
-		}
-		certURIs := gjson.Get(certs, `certificate-default-list.list-items.list-item.#.uriref`).Array()
-		t.Log("Certificates URL list", certURIs)
-		if len(certURIs) < 2 {
-			t.Fatalf("Expected at least 2 certificates, found %d", len(certURIs))
-		}
-		cert0Url := fmt.Sprintf("https://localhost:8002%s?format=json", certURIs[0])
-		cert1Url := fmt.Sprintf("https://localhost:8002%s?format=json", certURIs[1])
-		command = fmt.Sprintf("curl -k --anyauth -u %s:%s %s", adminUsername, adminPassword, cert0Url)
-		cert0Detail, err := utils.ExecCmdInPod(podName, namespace, mlContainerName, command)
-		if err != nil {
-			t.Fatalf("Failed to execute and get first certificate: %v", err)
-		}
-		cert0Temporary := gjson.Get(cert0Detail, `certificate-default.temporary`).Bool()
-		cert0HostName := gjson.Get(cert0Detail, `certificate-default.host-name`).String()
-
-		command = fmt.Sprintf("curl -k --anyauth -u %s:%s %s", adminUsername, adminPassword, cert1Url)
-		cert1Detail, err := utils.ExecCmdInPod(podName, namespace, mlContainerName, command)
-		if err != nil {
-			t.Fatalf("Failed to execute and get second certificate: %v", err)
-		}
-		cert1Temporary := gjson.Get(cert1Detail, `certificate-default.temporary`).Bool()
-		cert1HostName := gjson.Get(cert1Detail, `certificate-default.host-name`).String()
-		if cert0Temporary || cert1Temporary {
-			t.Logf("Certificate 0: %v, Certificate 1: %v", cert0Temporary, cert1Temporary)
-			t.Fatalf("Certificate is temporary")
-		}
-		if !slices.Contains(hostnamesSlice, cert0HostName) || !slices.Contains(hostnamesSlice, cert1HostName) {
-			t.Logf("Certificate 0: %v, Certificate 1: %v", cert0HostName, cert1HostName)
-			t.Fatalf("Certificate host name is not in the list of hostnames")
+		if err := utils.VerifyNamedTLSEndpoints(ctx, podName, namespace, mlContainerName, hostnamesSlice); err != nil {
+			t.Fatal(err)
 		}
 		return ctx
 	})
 
 	// Using feature.Teardown to clean up
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		utils.DeleteNS(ctx, c, namespace)
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		_ = utils.DeleteNS(ctx, c, namespace)
 		return ctx
 	})
 
@@ -341,12 +340,17 @@ func TestTlsWithNamedCert(t *testing.T) {
 
 func TestTlsWithMultiNode(t *testing.T) {
 	trackTest(t)
+	runTopLevelParallel(t)
 	feature := features.New("TLS with Multi Node Named Certificate").WithLabel("type", "tls-multi-node")
 	namespace := "marklogic-tlsednode"
 	enodeName := "enode"
 	dnodeName := "dnode"
 	enodeSize := int32(1)
 	dnodeSize := int32(1)
+	certWorkspace := newTLSCertWorkspace(t, "tls-multinode-certs")
+	caCertDir := filepath.Join(certWorkspace, "ca-cert")
+	enodeCertDir := filepath.Join(certWorkspace, "enode-zero-certs")
+	dnodeCertDir := filepath.Join(certWorkspace, "dnode-zero-certs")
 
 	cr := &marklogicv1.MarklogicCluster{
 		TypeMeta: metav1.TypeMeta{
@@ -369,7 +373,7 @@ func TestTlsWithMultiNode(t *testing.T) {
 					Replicas: &dnodeSize,
 					GroupConfig: &marklogicv1.GroupConfig{
 						Name:          dnodeName,
-						EnableXdqpSsl: true,
+						EnableXdqpSsl: ptr.To(true),
 					},
 					IsBootstrap: true,
 					Tls: &marklogicv1.Tls{
@@ -383,7 +387,7 @@ func TestTlsWithMultiNode(t *testing.T) {
 					Replicas: &enodeSize,
 					GroupConfig: &marklogicv1.GroupConfig{
 						Name:          enodeName,
-						EnableXdqpSsl: true,
+						EnableXdqpSsl: ptr.To(true),
 					},
 					IsBootstrap: false,
 					Tls: &marklogicv1.Tls{
@@ -399,50 +403,88 @@ func TestTlsWithMultiNode(t *testing.T) {
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 
-		// Check if namespace exists and wait if it's terminating
-		ns := &corev1.Namespace{}
-		for i := 0; i < 60; i++ {
-			err := client.Resources().Get(ctx, namespace, "", ns)
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					// Namespace doesn't exist, we can create it
-					break
+		if isEKS() {
+			createFixtureNamespace(ctx, t, client, namespace)
+		} else {
+			// Check if namespace exists and wait if it's terminating
+			ns := &corev1.Namespace{}
+			for i := 0; i < 60; i++ {
+				err := client.Resources().Get(ctx, namespace, "", ns)
+				if err != nil {
+					if apierrors.IsNotFound(err) {
+						// Namespace doesn't exist, we can create it
+						break
+					}
+					// Other error - fail the test
+					t.Fatalf("Error checking namespace status: %v", err)
 				}
-				// Other error - fail the test
-				t.Fatalf("Error checking namespace status: %v", err)
-			}
-			if ns.Status.Phase == corev1.NamespaceTerminating {
-				if i == 59 {
-					// Timeout waiting for namespace to finish terminating
-					t.Fatalf("Timeout waiting for namespace %s to finish terminating after 120 seconds", namespace)
+				if ns.Status.Phase == corev1.NamespaceTerminating {
+					if i == 59 {
+						// Timeout waiting for namespace to finish terminating
+						t.Fatalf("Timeout waiting for namespace %s to finish terminating after 120 seconds", namespace)
+					}
+					t.Logf("Namespace %s is terminating, waiting... (attempt %d/60)", namespace, i+1)
+					time.Sleep(2 * time.Second)
+					continue
 				}
-				t.Logf("Namespace %s is terminating, waiting... (attempt %d/60)", namespace, i+1)
-				time.Sleep(2 * time.Second)
-				continue
+				// Namespace exists and is active, can proceed
+				break
 			}
-			// Namespace exists and is active, can proceed
-			break
+
+			// Create namespace if it doesn't exist
+			err := client.Resources(namespace).Create(ctx, &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   namespace,
+					Labels: namespaceLabels(),
+				},
+			})
+			if err != nil && !apierrors.IsAlreadyExists(err) {
+				t.Fatalf("Failed to create namespace %s: %v", namespace, err)
+			}
+
+			// Delete existing MarklogicCluster if it exists (cleanup from previous failed runs)
+			existingCR := &marklogicv1.MarklogicCluster{}
+			if err := client.Resources(namespace).Get(ctx, cr.Name, namespace, existingCR); err == nil {
+				t.Log("Deleting existing MarklogicCluster from previous run")
+				if err := client.Resources(namespace).Delete(ctx, existingCR); err != nil {
+					t.Logf("Warning: Failed to delete existing MarklogicCluster: %s", err)
+				}
+				time.Sleep(10 * time.Second) // Wait for deletion
+			}
+		}
+		prepareTLSCertDir(t, caCertDir, "")
+		prepareTLSCertDir(t, enodeCertDir, filepath.Join("test", "test_data", "enode_zero_certs", "server.cnf"))
+		prepareTLSCertDir(t, dnodeCertDir, filepath.Join("test", "test_data", "dnode_zero_certs", "server.cnf"))
+
+		err := utils.GenerateCACertificate(caCertDir)
+		if err != nil {
+			t.Fatalf("Failed to generate CA certificate: %s", err)
+		}
+		err = utils.GenerateCertificates(enodeCertDir, caCertDir)
+		if err != nil {
+			t.Fatalf("Failed to generate pod_zero_certs TLS certificates: %s", err)
+		}
+		err = utils.GenerateCertificates(dnodeCertDir, caCertDir)
+		if err != nil {
+			t.Fatalf("Failed to generate pod_one_certs TLS certificates: %s", err)
+		}
+		if !isEKS() {
+			e2eutils.RunCommand("kubectl -n " + namespace + " delete secret ca-cert --ignore-not-found=true")
+			e2eutils.RunCommand("kubectl -n " + namespace + " delete secret dnode-0-cert --ignore-not-found=true")
+			e2eutils.RunCommand("kubectl -n " + namespace + " delete secret enode-0-cert --ignore-not-found=true")
 		}
 
-		// Create namespace if it doesn't exist
-		err := client.Resources(namespace).Create(ctx, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   namespace,
-				Labels: namespaceLabels(),
-			},
-		})
-		if err != nil && !apierrors.IsAlreadyExists(err) {
-			t.Fatalf("Failed to create namespace %s: %v", namespace, err)
+		p := e2eutils.RunCommand(fmt.Sprintf("kubectl -n %s create secret generic ca-cert --from-file=%s", namespace, filepath.Join(caCertDir, "cacert.pem")))
+		if p.Err() != nil {
+			t.Fatalf("Failed to create ca-cert secret: %s. Output: %s", p.Err(), p.Result())
 		}
-
-		// Delete existing MarklogicCluster if it exists (cleanup from previous failed runs)
-		existingCR := &marklogicv1.MarklogicCluster{}
-		if err := client.Resources(namespace).Get(ctx, cr.Name, namespace, existingCR); err == nil {
-			t.Log("Deleting existing MarklogicCluster from previous run")
-			if err := client.Resources(namespace).Delete(ctx, existingCR); err != nil {
-				t.Logf("Warning: Failed to delete existing MarklogicCluster: %s", err)
-			}
-			time.Sleep(10 * time.Second) // Wait for deletion
+		p = e2eutils.RunCommand(fmt.Sprintf("kubectl -n %s create secret generic dnode-0-cert --from-file=%s --from-file=%s", namespace, filepath.Join(dnodeCertDir, "tls.crt"), filepath.Join(dnodeCertDir, "tls.key")))
+		if p.Err() != nil {
+			t.Fatalf("Failed to create dnode-0-cert secret: %s. Output: %s", p.Err(), p.Result())
+		}
+		p = e2eutils.RunCommand(fmt.Sprintf("kubectl -n %s create secret generic enode-0-cert --from-file=%s --from-file=%s", namespace, filepath.Join(enodeCertDir, "tls.crt"), filepath.Join(enodeCertDir, "tls.key")))
+		if p.Err() != nil {
+			t.Fatalf("Failed to create enode-0-cert secret: %s. Output: %s", p.Err(), p.Result())
 		}
 
 		if err := client.Resources(namespace).Create(ctx, cr); err != nil {
@@ -457,35 +499,6 @@ func TestTlsWithMultiNode(t *testing.T) {
 			wait.WithInterval(5*time.Second),
 		); err != nil {
 			t.Fatal(err)
-		}
-		err = utils.GenerateCACertificate("test/test_data/ca_cert")
-		if err != nil {
-			t.Fatalf("Failed to generate CA certificate: %s", err)
-		}
-		err = utils.GenerateCertificates("test/test_data/enode_zero_certs", "test/test_data/ca_cert")
-		if err != nil {
-			t.Fatalf("Failed to generate pod_zero_certs TLS certificates: %s", err)
-		}
-		err = utils.GenerateCertificates("test/test_data/dnode_zero_certs", "test/test_data/ca_cert")
-		if err != nil {
-			t.Fatalf("Failed to generate pod_one_certs TLS certificates: %s", err)
-		}
-		// Delete existing secrets if they exist (cleanup from previous failed runs)
-		e2eutils.RunCommand("kubectl -n marklogic-tlsednode delete secret ca-cert --ignore-not-found=true")
-		e2eutils.RunCommand("kubectl -n marklogic-tlsednode delete secret dnode-0-cert --ignore-not-found=true")
-		e2eutils.RunCommand("kubectl -n marklogic-tlsednode delete secret enode-0-cert --ignore-not-found=true")
-
-		p := e2eutils.RunCommand("kubectl -n marklogic-tlsednode create secret generic ca-cert --from-file=test/test_data/ca_cert/cacert.pem")
-		if p.Err() != nil {
-			t.Fatalf("Failed to create ca-cert secret: %s. Output: %s", p.Err(), p.Result())
-		}
-		p = e2eutils.RunCommand("kubectl -n marklogic-tlsednode create secret generic dnode-0-cert --from-file=test/test_data/dnode_zero_certs/tls.crt --from-file=test/test_data/dnode_zero_certs/tls.key")
-		if p.Err() != nil {
-			t.Fatalf("Failed to create dnode-0-cert secret: %s. Output: %s", p.Err(), p.Result())
-		}
-		p = e2eutils.RunCommand("kubectl -n marklogic-tlsednode create secret generic enode-0-cert --from-file=test/test_data/enode_zero_certs/tls.crt --from-file=test/test_data/enode_zero_certs/tls.key")
-		if p.Err() != nil {
-			t.Fatalf("Failed to create enode-0-cert secret: %s. Output: %s", p.Err(), p.Result())
 		}
 		return ctx
 	})
@@ -517,93 +530,15 @@ func TestTlsWithMultiNode(t *testing.T) {
 		podName := "dnode-0"
 		hostnamesSlice := []string{"enode-0.enode.marklogic-tlsednode.svc.cluster.local", "dnode-0.dnode.marklogic-tlsednode.svc.cluster.local"}
 
-		// Wait longer for TLS to be fully configured on management port 8002
-		t.Log("Waiting for TLS configuration to be applied to port 8002...")
-		time.Sleep(30 * time.Second)
-
-		// Verify HTTPS is actually configured (not HTTP)
-		t.Log("Verifying HTTPS is configured on port 8002...")
-		httpsCheck := "curl -k -s -o /dev/null -w '%{http_code}' https://localhost:8002/admin/v1/timestamp"
-		var httpsReady bool
-		for i := 0; i < 60; i++ {
-			output, err := utils.ExecCmdInPod(podName, namespace, mlContainerName, httpsCheck)
-			if err == nil && (strings.Contains(output, "200") || strings.Contains(output, "401")) {
-				t.Log("HTTPS is configured and responding")
-				httpsReady = true
-				break
-			}
-			// Check if still HTTP (should fail)
-			httpCheck := "curl -s -o /dev/null -w '%{http_code}' http://localhost:8002/admin/v1/timestamp"
-			output, _ = utils.ExecCmdInPod(podName, namespace, mlContainerName, httpCheck)
-			if strings.Contains(output, "200") || strings.Contains(output, "401") {
-				t.Logf("Port 8002 still using HTTP (attempt %d/60), waiting for TLS configuration...", i+1)
-			} else {
-				t.Logf("Port 8002 not ready yet (attempt %d/60)...", i+1)
-			}
-
-			if i == 59 {
-				t.Fatalf("HTTPS not configured on port 8002 after 2 minutes. TLS configuration may have failed.")
-			}
-			time.Sleep(2 * time.Second)
-		}
-
-		if !httpsReady {
-			t.Fatal("HTTPS endpoint never became ready")
-		}
-
-		// Now fetch certificates list with HTTPS
-		url := "https://localhost:8002/manage/v2/certificates?format=json"
-		command := fmt.Sprintf("curl -k --anyauth -u %s:%s %s", adminUsername, adminPassword, url)
-		var certs string
-		var err error
-		for i := 0; i < 10; i++ {
-			certs, err = utils.ExecCmdInPod(podName, namespace, mlContainerName, command)
-			if err == nil {
-				break
-			}
-			t.Logf("Failed to get certificates (attempt %d/10): %v", i+1, err)
-			time.Sleep(2 * time.Second)
-		}
-		if err != nil {
-			t.Fatalf("Failed to get certificates list after HTTPS is ready: %v", err)
-		}
-		t.Log("Certificates list", certs)
-		certURIs := gjson.Get(certs, `certificate-default-list.list-items.list-item.#.uriref`).Array()
-		t.Log("Dnode Cert Url", certURIs)
-		if len(certURIs) < 2 {
-			t.Fatalf("Expected at least 2 certificates, found %d", len(certURIs))
-		}
-		cert0Url := fmt.Sprintf("https://localhost:8002%s?format=json", certURIs[0])
-		cert1Url := fmt.Sprintf("https://localhost:8002%s?format=json", certURIs[1])
-		command = fmt.Sprintf("curl -k --anyauth -u %s:%s %s", adminUsername, adminPassword, cert0Url)
-		cert0Detail, err := utils.ExecCmdInPod(podName, namespace, mlContainerName, command)
-		if err != nil {
-			t.Fatalf("Failed to execute and get first certificate: %v", err)
-		}
-		cert0Temporary := gjson.Get(cert0Detail, `certificate-default.temporary`).Bool()
-		cert0HostName := gjson.Get(cert0Detail, `certificate-default.host-name`).String()
-
-		command = fmt.Sprintf("curl -k --anyauth -u %s:%s %s", adminUsername, adminPassword, cert1Url)
-		cert1Detail, err := utils.ExecCmdInPod(podName, namespace, mlContainerName, command)
-		if err != nil {
-			t.Fatalf("Failed to execute and get second certificate: %v", err)
-		}
-		cert1Temporary := gjson.Get(cert1Detail, `certificate-default.temporary`).Bool()
-		cert1HostName := gjson.Get(cert1Detail, `certificate-default.host-name`).String()
-		if cert0Temporary || cert1Temporary {
-			t.Logf("Certificate 0: %v, Certificate 1: %v", cert0Temporary, cert1Temporary)
-			t.Fatalf("Certificate is temporary")
-		}
-		if !slices.Contains(hostnamesSlice, cert0HostName) || !slices.Contains(hostnamesSlice, cert1HostName) {
-			t.Logf("Certificate 0: %v, Certificate 1: %v", cert0HostName, cert1HostName)
-			t.Fatalf("Certificate host name is not in the list of hostnames")
+		if err := utils.VerifyNamedTLSEndpoints(ctx, podName, namespace, mlContainerName, hostnamesSlice); err != nil {
+			t.Fatal(err)
 		}
 		return ctx
 	})
 
 	// Using feature.Teardown to clean up
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		utils.DeleteNS(ctx, c, namespace)
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		_ = utils.DeleteNS(ctx, c, namespace)
 		return ctx
 	})
 

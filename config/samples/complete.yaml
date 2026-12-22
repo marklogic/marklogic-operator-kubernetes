@@ -7,7 +7,7 @@ metadata:
   namespace: prod
   annotations: {}
 spec:
-  image: "progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6"
+  image: "progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0"
   imagePullPolicy: IfNotPresent
   imagePullSecrets: 
     - name: regcred
@@ -78,13 +78,26 @@ spec:
     stats:
       enabled: true
       port: 1024
+    # The HAProxy container reloads in place, so old and new workers briefly share this limit;
+    # 128Mi was OOMKilled during reloads in testing. Size the memory limit for at least twice the steady-state usage.
     resources:
       requests:
         cpu: 250m
         memory: 128Mi
       limits:
         cpu: 250m
-        memory: 128Mi
+        memory: 512Mi
+  ## Configure NodeSelector for HAProxy pods
+  ## ref: https://kubernetes.io/docs/tasks/configure-pod-container/assign-pods-nodes/
+    nodeSelector: {}
+      # haproxy-pool: "true"
+  ## Configure Tolerations for HAProxy pods to schedule on tainted nodes
+  ## ref: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+    tolerations: []
+      # - key: haproxy-pool
+      #   operator: Equal
+      #   value: "true"
+      #   effect: NoSchedule
   ## Configure Ingress
   ## ref: https://kubernetes.io/docs/concepts/services-networking/ingress/
     ingress: 
@@ -135,6 +148,14 @@ spec:
 ## ref: https://kubernetes.io/docs/tasks/configure-pod-container/assign-pods-nodes/#create-a-pod-that-gets-scheduled-to-your-chosen-node
   nodeSelector: {}
     # disktype: ssd
+## Configure Tolerations for pod scheduling on tainted nodes
+## ref: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+## Example: allow scheduling on nodes tainted with marklogic-pool=true:NoSchedule
+  tolerations: []
+    # - key: marklogic-pool
+    #   operator: Equal
+    #   value: "true"
+    #   effect: NoSchedule
 ## Configure POD Topology Spread Constraints to spread pods across cluster
 ## ref: https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/
 ## Preferred Topology Spread Constraints rule to evenly distribute Marklogic pods across worker nodes and zones
@@ -171,7 +192,7 @@ spec:
 ## And export them to a logging backend specified in the outputs section below
   # logCollection:
   #   enabled: true
-  #   image: fluent/fluent-bit:5.1.0
+  #   image: fluent/fluent-bit:5.2.1
   #   files:
   #     errorLogs: true
   #     accessLogs: true
@@ -205,7 +226,7 @@ spec:
       name: dnode
       enableXdqpSsl: true
     isBootstrap: true
-    image: "progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6"
+    image: "progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0"
     imagePullPolicy: IfNotPresent
     imagePullSecrets: 
       - name: regcred # secret name to pull the image from private repository
@@ -240,6 +261,14 @@ spec:
     ## Configure Affinity property for scheduling pods to nodes
     ## ref: https://kubernetes.io/docs/concepts/configuration/assign-pod-node/#affinity-and-anti-affinity
     affinity: {}
+    ## Configure Tolerations for pod scheduling on tainted nodes
+    ## ref: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
+    ## Example: allow scheduling on nodes tainted with marklogic-pool=true:NoSchedule
+    tolerations: []
+      # - key: marklogic-pool
+      #   operator: Equal
+      #   value: "true"
+      #   effect: NoSchedule
     ## Configure POD Topology Spread Constraints to spread pods across cluster
     ## ref: https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/
     ## Preferred Topology Spread Constraints rule to evenly distribute Marklogic pods across worker nodes and zones
@@ -269,7 +298,7 @@ spec:
     ## And export them to a logging backend specified in the outputs section below
     # logCollection:
     #   enabled: true
-    #   image: fluent/fluent-bit:5.1.0
+    #   image: fluent/fluent-bit:5.2.1
     #   files:
     #     errorLogs: true
     #     accessLogs: true

@@ -16,10 +16,116 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
+
+func TestResizeValidationRetriesUnclaimedStatus(t *testing.T) {
+	for _, invalid := range []bool{false, true} {
+		for _, staleGeneration := range []bool{false, true} {
+			t.Run(fmt.Sprintf("invalid=%t/staleGeneration=%t", invalid, staleGeneration), func(t *testing.T) {
+				size := "3Gi"
+				wantPhase := marklogicv1.VolumeResizePhaseResizingPVCs
+				if invalid {
+					size = "invalid"
+					wantPhase = marklogicv1.VolumeResizePhaseFailed
+				}
+				oc := newResizeTestContext(t, resizeTestInput{
+					desiredSize: size, currentSize: "2Gi",
+					updateStrategy: appsv1.OnDeleteStatefulSetStrategyType, replicas: 1,
+				})
+				underlying := oc.Client
+				oc.APIReader = underlying
+				attempts := 0
+				oc.Client = interceptor.NewClient(underlying.(client.WithWatch), interceptor.Funcs{
+					SubResourceUpdate: func(ctx context.Context, next client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						if group, ok := obj.(*marklogicv1.MarklogicGroup); ok && sub == "status" && group.Status.VolumeResizeStatus != nil {
+							attempts++
+							if !staleGeneration && attempts == 1 {
+								return apierrors.NewConflict(schema.GroupResource{Group: "marklogic.progress.com", Resource: "marklogicgroups"}, obj.GetName(), fmt.Errorf("concurrent status update"))
+							}
+						}
+						return next.SubResource(sub).Update(ctx, obj, opts...)
+					},
+				})
+				if staleGeneration {
+					latest := getUpdatedGroup(t, oc)
+					latest.Generation++
+					if err := underlying.Update(oc.Ctx, latest); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				step := oc.ReconcileVolumeResizeValidation()
+				if !step.Completed() {
+					t.Fatal("an unsuccessful status claim must schedule a retry")
+				}
+				outcome, err := step.Output()
+				if err != nil || outcome.RequeueAfter != time.Second {
+					t.Fatalf("expected a one-second retry, got %+v, %v", outcome, err)
+				}
+				saved := getUpdatedGroup(t, oc)
+				if saved.Status.VolumeResizeStatus != nil {
+					t.Fatal("an unsuccessful claim must not persist resize status")
+				}
+				for ordinal := int32(0); ordinal < *saved.Spec.Replicas; ordinal++ {
+					pvc := &corev1.PersistentVolumeClaim{}
+					if err := underlying.Get(oc.Ctx, client.ObjectKey{Namespace: saved.Namespace, Name: fmt.Sprintf("datadir-dnode-%d", ordinal)}, pvc); err != nil {
+						t.Fatal(err)
+					}
+					if request := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; request.Cmp(resourceMustParse("2Gi")) != 0 {
+						t.Fatal("an unsuccessful claim must not resize PVCs")
+					}
+				}
+				oc.MarklogicGroup = saved
+				step = oc.ReconcileVolumeResizeValidation()
+				if !step.Completed() {
+					t.Fatal("the retry must claim resize status")
+				}
+				if _, err := step.Output(); err != nil {
+					t.Fatal(err)
+				}
+				saved = getUpdatedGroup(t, oc)
+				if saved.Status.VolumeResizeStatus == nil || saved.Status.VolumeResizeStatus.Phase != wantPhase {
+					t.Fatalf("expected phase %s after retry, got %+v", wantPhase, saved.Status.VolumeResizeStatus)
+				}
+				wantAttempts := 2
+				if staleGeneration {
+					wantAttempts = 1
+				}
+				if attempts != wantAttempts {
+					t.Fatalf("expected %d claim attempts, got %d", wantAttempts, attempts)
+				}
+			})
+		}
+	}
+}
+
+func TestResizeValidationClaimErrorsPropagate(t *testing.T) {
+	for _, size := range []string{"3Gi", "invalid"} {
+		t.Run(size, func(t *testing.T) {
+			oc := newResizeTestContext(t, resizeTestInput{
+				desiredSize: size, currentSize: "2Gi",
+				updateStrategy: appsv1.OnDeleteStatefulSetStrategyType, replicas: 1,
+			})
+			oc.Client = interceptor.NewClient(oc.Client.(client.WithWatch), interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, next client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					return apierrors.NewForbidden(schema.GroupResource{Group: "marklogic.progress.com", Resource: "marklogicgroups"}, obj.GetName(), fmt.Errorf("status update denied"))
+				},
+			})
+			step := oc.ReconcileVolumeResizeValidation()
+			if !step.Completed() {
+				t.Fatal("expected a status update error")
+			}
+			if _, err := step.Output(); !apierrors.IsForbidden(err) {
+				t.Fatalf("expected Forbidden to propagate, got %v", err)
+			}
+		})
+	}
+}
 
 func TestResizeValidationSuccessInitializesStatus(t *testing.T) {
 	oc := newResizeTestContext(t, resizeTestInput{desiredSize: "50Gi", currentSize: "20Gi", updateStrategy: appsv1.OnDeleteStatefulSetStrategyType})
@@ -218,6 +324,32 @@ func TestResizeValidationShrinkFails(t *testing.T) {
 	}
 	if status.Reason != marklogicv1.VolumeResizeReasonShrinkNotSupported {
 		t.Fatalf("expected reason ShrinkNotSupported, got %s", status.Reason)
+	}
+}
+
+func TestResizeValidationRejectsShrinkInPartiallyExpandedSet(t *testing.T) {
+	for _, name := range []string{"datadir-dnode-1", "logs-dnode-1"} {
+		t.Run(name, func(t *testing.T) {
+			oc := newResizeTestContext(t, resizeTestInput{
+				desiredSize: "40Gi", currentSize: "20Gi", updateStrategy: appsv1.OnDeleteStatefulSetStrategyType,
+				additionalTemplates: []corev1.PersistentVolumeClaim{*newBoundPVC("logs", "40Gi")},
+			})
+			// The previous request may already be in flight while capacity still reports 20Gi.
+			pvc := newBoundPVC(name, "20Gi")
+			pvc.Spec.Resources.Requests[corev1.ResourceStorage] = resourceMustParse("50Gi")
+			replacePVC(t, oc, pvc)
+			for range 2 {
+				oc.MarklogicGroup = getUpdatedGroup(t, oc)
+				if err := runResizeStep(t, oc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertResizeRequest(t, oc, "datadir-dnode-0", "20Gi")
+			assertResizeRequest(t, oc, name, "50Gi")
+			if s := getUpdatedGroup(t, oc).Status.VolumeResizeStatus; s == nil || s.Phase != marklogicv1.VolumeResizePhaseFailed || s.Reason != marklogicv1.VolumeResizeReasonShrinkNotSupported {
+				t.Fatalf("expected ShrinkNotSupported for %s, got %+v", name, s)
+			}
+		})
 	}
 }
 
@@ -422,6 +554,217 @@ func TestPausedAnnotationPreservesPhaseAndResumes(t *testing.T) {
 	}
 	if resumed.Reason != "" {
 		t.Fatalf("expected paused reason to be cleared on resume, got %s", resumed.Reason)
+	}
+}
+
+func TestResizeValidationResumesBeforeSubmission(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		strategy   appsv1.StatefulSetUpdateStrategyType
+		expandable bool
+		want       marklogicv1.VolumeResizeReason
+	}{
+		{"rolling update", appsv1.RollingUpdateStatefulSetStrategyType, true, marklogicv1.VolumeResizeReasonInvalidResizeRequest},
+		{"non-expandable class", appsv1.OnDeleteStatefulSetStrategyType, false, marklogicv1.VolumeResizeReasonStorageClassNotExpandable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oc := newResizeTestContext(t, resizeTestInput{desiredSize: "50Gi", currentSize: "20Gi", updateStrategy: tc.strategy, replicas: 1})
+			oc.MarklogicGroup.Annotations = map[string]string{resizePauseAnnotationKey: "true"}
+			if err := oc.Client.Update(oc.Ctx, oc.MarklogicGroup); err != nil {
+				t.Fatal(err)
+			}
+			if err := runResizeStep(t, oc); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.expandable {
+				sc := &storagev1.StorageClass{}
+				if err := oc.Client.Get(oc.Ctx, client.ObjectKey{Name: "standard"}, sc); err != nil {
+					t.Fatal(err)
+				}
+				sc.AllowVolumeExpansion = &tc.expandable
+				if err := oc.Client.Update(oc.Ctx, sc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			group := getUpdatedGroup(t, oc)
+			delete(group.Annotations, resizePauseAnnotationKey)
+			if err := oc.Client.Update(oc.Ctx, group); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				oc.MarklogicGroup = getUpdatedGroup(t, oc)
+				if err := runResizeStep(t, oc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertResizeRequest(t, oc, "datadir-dnode-0", "20Gi")
+			if s := getUpdatedGroup(t, oc).Status.VolumeResizeStatus; s.Phase != marklogicv1.VolumeResizePhaseFailed || s.Reason != tc.want {
+				t.Fatalf("expected Failed/%s after resume, got %+v", tc.want, s)
+			}
+		})
+	}
+}
+
+func TestResizeValidationRechecksFirstSubmissionAfterPause(t *testing.T) {
+	for _, scenario := range []string{"strategy", "pending", "VAC"} {
+		t.Run(scenario, func(t *testing.T) {
+			oc := newResizeTestContext(t, resizeTestInput{desiredSize: "50Gi", currentSize: "20Gi", updateStrategy: appsv1.OnDeleteStatefulSetStrategyType})
+			if err := runResizeStep(t, oc); err != nil {
+				t.Fatal(err)
+			}
+			group := getUpdatedGroup(t, oc)
+			group.Annotations = map[string]string{resizePauseAnnotationKey: "true"}
+			if err := oc.Client.Update(oc.Ctx, group); err != nil {
+				t.Fatal(err)
+			}
+			oc.MarklogicGroup = getUpdatedGroup(t, oc)
+			if err := runResizeStep(t, oc); err != nil {
+				t.Fatal(err)
+			}
+			group = getUpdatedGroup(t, oc)
+			delete(group.Annotations, resizePauseAnnotationKey)
+			pvc := newBoundPVC("datadir-dnode-1", "20Gi")
+			switch scenario {
+			case "strategy":
+				group.Generation++
+				group.Spec.UpdateStrategy = appsv1.RollingUpdateStatefulSetStrategyType
+			case "pending":
+				pvc.Status.Phase = corev1.ClaimPending
+			case "VAC":
+				pvc.Status.ModifyVolumeStatus = &corev1.ModifyVolumeStatus{Status: "InProgress", TargetVolumeAttributesClassName: "premium"}
+			}
+			replacePVC(t, oc, pvc)
+			if err := oc.Client.Update(oc.Ctx, group); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				oc.MarklogicGroup = getUpdatedGroup(t, oc)
+				if err := runResizeStep(t, oc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertResizeRequest(t, oc, "datadir-dnode-0", "20Gi")
+			assertResizeRequest(t, oc, "datadir-dnode-1", "20Gi")
+			if scenario != "strategy" {
+				replacePVC(t, oc, newBoundPVC("datadir-dnode-1", "20Gi"))
+				for range 2 {
+					oc.MarklogicGroup = getUpdatedGroup(t, oc)
+					if err := runResizeStep(t, oc); err != nil {
+						t.Fatal(err)
+					}
+				}
+				assertResizeRequest(t, oc, "datadir-dnode-0", "50Gi")
+			}
+		})
+	}
+}
+
+func TestResizeValidationWaitsForAllBindingsAndKeepsSnapshot(t *testing.T) {
+	oc := newResizeTestContext(t, resizeTestInput{
+		desiredSize: "50Gi", currentSize: "20Gi", updateStrategy: appsv1.OnDeleteStatefulSetStrategyType, replicas: 1,
+		additionalTemplates: []corev1.PersistentVolumeClaim{*newBoundPVC("logs", "40Gi")},
+	})
+	pending := newBoundPVC("logs-dnode-0", "20Gi")
+	pending.Status.Phase = corev1.ClaimPending
+	replacePVC(t, oc, pending)
+	for range 3 {
+		oc.MarklogicGroup = getUpdatedGroup(t, oc)
+		if err := runResizeStep(t, oc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertResizeRequest(t, oc, "datadir-dnode-0", "20Gi")
+	group := getUpdatedGroup(t, oc)
+	if s := group.Status.VolumeResizeStatus; s.Phase != marklogicv1.VolumeResizePhaseStalled || s.Reason != marklogicv1.VolumeResizeReasonPVCNotBound {
+		t.Fatalf("expected to wait for all PVCs, got %+v", s)
+	}
+	// A later spec update must not change an operation's snapshotted targets.
+	group.Generation++
+	(*group.Spec.AdditionalVolumeClaimTemplates)[0].Spec.Resources.Requests[corev1.ResourceStorage] = resourceMustParse("60Gi")
+	if err := oc.Client.Update(oc.Ctx, group); err != nil {
+		t.Fatal(err)
+	}
+	replacePVC(t, oc, newBoundPVC("logs-dnode-0", "20Gi"))
+	for range 2 {
+		oc.MarklogicGroup = getUpdatedGroup(t, oc)
+		if err := runResizeStep(t, oc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertResizeRequest(t, oc, "datadir-dnode-0", "50Gi")
+	assertResizeRequest(t, oc, "logs-dnode-0", "40Gi")
+}
+
+func TestResizeValidationRecoversClaimWithoutPVCStatuses(t *testing.T) {
+	for _, phase := range []marklogicv1.VolumeResizePhase{marklogicv1.VolumeResizePhaseValidating, marklogicv1.VolumeResizePhaseResizingPVCs, marklogicv1.VolumeResizePhaseStalled} {
+		t.Run(string(phase), func(t *testing.T) {
+			oc := newResizeTestContext(t, resizeTestInput{
+				desiredSize: "50Gi", currentSize: "20Gi", updateStrategy: appsv1.OnDeleteStatefulSetStrategyType, replicas: 1,
+				additionalTemplates: []corev1.PersistentVolumeClaim{*newBoundPVC("logs", "40Gi")},
+			})
+			replacePVC(t, oc, newBoundPVC("logs-dnode-0", "20Gi"))
+			oc.MarklogicGroup.Status.VolumeResizeStatus = &marklogicv1.VolumeResizeStatus{
+				OperationID: "legacy-claim", Phase: phase, ObservedGeneration: oc.MarklogicGroup.Generation, CurrentSize: "20Gi", TargetSize: "50Gi", TotalPVCs: 2,
+			}
+			if phase == marklogicv1.VolumeResizePhaseStalled {
+				oc.MarklogicGroup.Status.VolumeResizeStatus.Reason = marklogicv1.VolumeResizeReasonPVCNotBound
+			}
+			if err := oc.Client.Status().Update(oc.Ctx, oc.MarklogicGroup); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				oc.MarklogicGroup = getUpdatedGroup(t, oc)
+				if err := runResizeStep(t, oc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertResizeRequest(t, oc, "datadir-dnode-0", "50Gi")
+			assertResizeRequest(t, oc, "logs-dnode-0", "40Gi")
+		})
+	}
+}
+
+func TestResizeValidationRejectsAmbiguousLegacySnapshot(t *testing.T) {
+	oc := newResizeTestContext(t, resizeTestInput{
+		desiredSize: "50Gi", currentSize: "20Gi", updateStrategy: appsv1.OnDeleteStatefulSetStrategyType, replicas: 1,
+		additionalTemplates: []corev1.PersistentVolumeClaim{*newBoundPVC("logs", "40Gi")},
+	})
+	replacePVC(t, oc, newBoundPVC("logs-dnode-0", "20Gi"))
+	oc.MarklogicGroup.Status.VolumeResizeStatus = &marklogicv1.VolumeResizeStatus{
+		OperationID: "legacy-claim", Phase: marklogicv1.VolumeResizePhaseValidating,
+		ObservedGeneration: oc.MarklogicGroup.Generation - 1, CurrentSize: "20Gi", TargetSize: "30Gi", TotalPVCs: 2,
+	}
+	if err := oc.Client.Status().Update(oc.Ctx, oc.MarklogicGroup); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := oc.ReconcileVolumeResizeValidation().Output()
+	if err != nil || outcome.RequeueAfter != time.Second {
+		t.Fatalf("expected a retry to validate current targets, got %+v, %v", outcome, err)
+	}
+	s := getUpdatedGroup(t, oc).Status.VolumeResizeStatus
+	if s.Phase != marklogicv1.VolumeResizePhaseFailed || s.Reason != marklogicv1.VolumeResizeReasonInvalidResizeRequest {
+		t.Fatalf("expected ambiguous legacy operation to fail closed, got %+v", s)
+	}
+	assertResizeRequest(t, oc, "datadir-dnode-0", "20Gi")
+	assertResizeRequest(t, oc, "logs-dnode-0", "20Gi")
+	for range 2 {
+		oc.MarklogicGroup = getUpdatedGroup(t, oc)
+		if err := runResizeStep(t, oc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertResizeRequest(t, oc, "datadir-dnode-0", "50Gi")
+	assertResizeRequest(t, oc, "logs-dnode-0", "40Gi")
+}
+
+func assertResizeRequest(t *testing.T, oc *OperatorContext, name, want string) {
+	t.Helper()
+	pvc := &corev1.PersistentVolumeClaim{}
+	if err := oc.Client.Get(oc.Ctx, client.ObjectKey{Name: name, Namespace: oc.MarklogicGroup.Namespace}, pvc); err != nil {
+		t.Fatal(err)
+	}
+	if got := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; got.Cmp(resourceMustParse(want)) != 0 {
+		t.Fatalf("expected PVC %s to request %s, got %s", name, want, got.String())
 	}
 }
 
@@ -1217,8 +1560,12 @@ func TestResizeDeferredTargetStartsAfterTerminalPersistence(t *testing.T) {
 	oc := newResizeTestContext(t, resizeTestInput{desiredSize: "60Gi", currentSize: "50Gi", updateStrategy: appsv1.OnDeleteStatefulSetStrategyType})
 	seedVerificationStatus(t, oc, "verify-deferred", "50Gi", "60Gi")
 
-	if _, err := oc.ReconcileVolumeResizeValidation().Output(); err != nil {
+	outcome, err := oc.ReconcileVolumeResizeValidation().Output()
+	if err != nil {
 		t.Fatalf("unexpected error during first verification completion pass: %v", err)
+	}
+	if outcome.RequeueAfter != time.Second {
+		t.Fatalf("expected a retry to evaluate the deferred target, got %+v", outcome)
 	}
 
 	first := getUpdatedGroup(t, oc).Status.VolumeResizeStatus
@@ -1251,6 +1598,26 @@ func TestResizeDeferredTargetStartsAfterTerminalPersistence(t *testing.T) {
 	}
 	if second.OperationID == first.OperationID {
 		t.Fatalf("expected a new operationID for deferred target operation")
+	}
+}
+
+func TestResizeVerificationRequeuesNewGenerationOnce(t *testing.T) {
+	oc := newResizeTestContext(t, resizeTestInput{desiredSize: "50Gi", currentSize: "50Gi", updateStrategy: appsv1.OnDeleteStatefulSetStrategyType})
+	seedVerificationStatus(t, oc, "verify-changed", "50Gi", "")
+	group := getUpdatedGroup(t, oc)
+	group.Generation++
+	group.Spec.Image = "marklogic:new"
+	if err := oc.Client.Update(oc.Ctx, group); err != nil {
+		t.Fatal(err)
+	}
+	oc.MarklogicGroup = getUpdatedGroup(t, oc)
+	outcome, err := oc.ReconcileVolumeResizeValidation().Output()
+	if err != nil || outcome.RequeueAfter != time.Second {
+		t.Fatalf("expected a retry to reconcile the newer spec, got %+v, %v", outcome, err)
+	}
+	oc.MarklogicGroup = getUpdatedGroup(t, oc)
+	if oc.ReconcileVolumeResizeValidation().Completed() {
+		t.Fatal("a completed resize must allow normal reconciliation on the next pass")
 	}
 }
 
@@ -1537,6 +1904,7 @@ func newResizeTestContext(t *testing.T, in resizeTestInput) *OperatorContext {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "dnode",
 			Namespace:  "testns",
+			UID:        "resize-group",
 			Generation: 5,
 		},
 		Spec: marklogicv1.MarklogicGroupSpec{
@@ -1561,7 +1929,7 @@ func newResizeTestContext(t *testing.T, in resizeTestInput) *OperatorContext {
 	}
 
 	sts := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "dnode", Namespace: "testns"},
+		ObjectMeta: resizeStatefulSetMeta(group),
 		Spec: appsv1.StatefulSetSpec{
 			Replicas: &replicas,
 			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
@@ -1661,7 +2029,15 @@ func replacePVC(t *testing.T, oc *OperatorContext, pvc *corev1.PersistentVolumeC
 	}
 }
 
+func resizeStatefulSetMeta(group *marklogicv1.MarklogicGroup) metav1.ObjectMeta {
+	return metav1.ObjectMeta{
+		Name: "dnode", Namespace: "testns", UID: "resize-sts",
+		OwnerReferences: []metav1.OwnerReference{marklogicServerAsOwner(group)},
+	}
+}
+
 func newGroupPod(name string, ready bool) *corev1.Pod {
+	controller := true
 	readyStatus := corev1.ConditionFalse
 	phase := corev1.PodPending
 	if ready {
@@ -1673,6 +2049,10 @@ func newGroupPod(name string, ready bool) *corev1.Pod {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: "testns",
+			UID:       types.UID("resize-pod-" + name),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "StatefulSet", Name: "dnode", UID: "resize-sts", Controller: &controller,
+			}},
 			Labels: map[string]string{
 				"app.kubernetes.io/name":     "marklogic",
 				"app.kubernetes.io/instance": "dnode",
@@ -1783,7 +2163,7 @@ func replaceStatefulSet(t *testing.T, oc *OperatorContext, size string) {
 		replicas = *oc.MarklogicGroup.Spec.Replicas
 	}
 	sts := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "dnode", Namespace: "testns"},
+		ObjectMeta: resizeStatefulSetMeta(oc.MarklogicGroup),
 		Spec: appsv1.StatefulSetSpec{
 			Replicas: &replicas,
 			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{

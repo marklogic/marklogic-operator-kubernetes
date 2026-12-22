@@ -3366,6 +3366,35 @@ spec:
                 type: boolean
               dynamic:
                 properties:
+                  autoscaling:
+                    description: Autoscaling delegates replica ownership to an external
+                      autoscaler.
+                    properties:
+                      enabled:
+                        default: false
+                        description: Enabled preserves externally managed child replicas
+                          during parent reconciliation.
+                        type: boolean
+                    type: object
+                  drainPollIntervalSeconds:
+                    default: 5
+                    description: |-
+                      DrainPollIntervalSeconds is the interval between drain observations while work is still running.
+                      Transient failures back off exponentially from this interval up to 30 seconds.
+                    format: int32
+                    maximum: 60
+                    minimum: 1
+                    type: integer
+                  drainTimeoutSeconds:
+                    default: 300
+                    description: |-
+                      DrainTimeoutSeconds bounds how long one planned scale-in operation may wait for its dynamic host
+                      to drain. A timeout blocks the operation; it never authorizes pod deletion.
+                      The value is captured when an operation attempt starts.
+                    format: int32
+                    maximum: 86400
+                    minimum: 10
+                    type: integer
                   tokenDuration:
                     default: PT15M
                     pattern: ^$|^P(?:[0-9]+Y)?(?:[0-9]+M)?(?:[0-9]+W)?(?:[0-9]+D)?(?:T(?:[0-9]+H)?(?:[0-9]+M)?(?:[0-9]+(?:\.[0-9]+)?S)?)?$
@@ -3401,7 +3430,7 @@ spec:
                     type: string
                 type: object
               image:
-                default: progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6
+                default: progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0
                 maxLength: 256
                 type: string
               imagePullPolicy:
@@ -3481,7 +3510,7 @@ spec:
                     accessLogs: true
                     errorLogs: true
                     requestLogs: true
-                  image: fluent/fluent-bit:5.1.0
+                  image: fluent/fluent-bit:5.2.1
                   outputs: stdout
                   resources:
                     limits:
@@ -3673,7 +3702,7 @@ spec:
                   filters:
                     type: string
                   image:
-                    default: fluent/fluent-bit:5.1.0
+                    default: fluent/fluent-bit:5.2.1
                     type: string
                   imagePullSecrets:
                     items:
@@ -4436,6 +4465,10 @@ spec:
                     type: string
                   storageClassName:
                     type: string
+                  volumeAttributesClassName:
+                    maxLength: 253
+                    pattern: ^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
                 required:
                 - size
                 type: object
@@ -4714,6 +4747,7 @@ spec:
               replicas:
                 default: 1
                 format: int32
+                minimum: 0
                 type: integer
               resources:
                 description: ResourceRequirements describes the compute resource requirements.
@@ -5073,6 +5107,44 @@ spec:
                     default: false
                     type: boolean
                 type: object
+              tolerations:
+                items:
+                  description: |-
+                    The pod this Toleration is attached to tolerates any taint that matches
+                    the triple <key,value,effect> using the matching operator <operator>.
+                  properties:
+                    effect:
+                      description: |-
+                        Effect indicates the taint effect to match. Empty means match all taint effects.
+                        When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                      type: string
+                    key:
+                      description: |-
+                        Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                        If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                      type: string
+                    operator:
+                      description: |-
+                        Operator represents a key's relationship to the value.
+                        Valid operators are Exists and Equal. Defaults to Equal.
+                        Exists is equivalent to wildcard for value, so that a pod can
+                        tolerate all taints of a particular category.
+                      type: string
+                    tolerationSeconds:
+                      description: |-
+                        TolerationSeconds represents the period of time the toleration (which must be
+                        of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                        it is not set, which means tolerate the taint forever (do not evict). Zero and
+                        negative values will be treated as 0 (evict immediately) by the system.
+                      format: int64
+                      type: integer
+                    value:
+                      description: |-
+                        Value is the taint value the toleration matches to.
+                        If the operator is Exists, the value should be empty, otherwise just a regular string.
+                      type: string
+                  type: object
+                type: array
               topologySpreadConstraints:
                 items:
                   description: TopologySpreadConstraint specifies how to spread matching
@@ -5381,6 +5453,246 @@ spec:
                   desiredReplicas:
                     format: int32
                     type: integer
+                  drain:
+                    description: |-
+                      DynamicDrainStatus records one retirement. Flat identity fields are retained
+                      for upgrading legacy checkpoints; new operations use Target and Checkpoint.
+                    properties:
+                      attempt:
+                        format: int32
+                        type: integer
+                      clusterName:
+                        type: string
+                      clusterUID:
+                        description: |-
+                          UID is a type that holds unique ID values, including UUIDs.  Because we
+                          don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                          intent and helps make sure that UIDs and names do not get conflated.
+                        type: string
+                      completedAt:
+                        format: date-time
+                        type: string
+                      deadline:
+                        format: date-time
+                        type: string
+                      fromReplicas:
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      groupName:
+                        type: string
+                      haproxy:
+                        properties:
+                          configHash:
+                            type: string
+                          confirmedPods:
+                            format: int32
+                            type: integer
+                          lastSuccessfulCheck:
+                            format: date-time
+                            type: string
+                          message:
+                            type: string
+                          oldWorkers:
+                            format: int32
+                            type: integer
+                          servingPods:
+                            format: int32
+                            type: integer
+                          state:
+                            enum:
+                            - Unknown
+                            - Verified
+                            - NotApplicable
+                            type: string
+                        type: object
+                      heldReplicas:
+                        format: int32
+                        type: integer
+                      hostId:
+                        type: string
+                      hostname:
+                        type: string
+                      lastError:
+                        properties:
+                          component:
+                            type: string
+                          message:
+                            type: string
+                          reason:
+                            type: string
+                          time:
+                            format: date-time
+                            type: string
+                        type: object
+                      lastHandledRetryToken:
+                        type: string
+                      lastObservationTime:
+                        format: date-time
+                        type: string
+                      lastTransitionTime:
+                        format: date-time
+                        type: string
+                      marklogic:
+                        properties:
+                          activeRequests:
+                            format: int64
+                            type: integer
+                          executingTasks:
+                            format: int64
+                            type: integer
+                          hostId:
+                            type: string
+                          lastSuccessfulCheck:
+                            format: date-time
+                            type: string
+                          message:
+                            type: string
+                          queuedTasks:
+                            format: int64
+                            type: integer
+                          state:
+                            enum:
+                            - Unknown
+                            - Verified
+                            - NotApplicable
+                            type: string
+                        type: object
+                      message:
+                        type: string
+                      nextRetryAt:
+                        format: date-time
+                        type: string
+                      observedAt:
+                        format: date-time
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        type: integer
+                      operationId:
+                        type: string
+                      phase:
+                        description: |-
+                          DynamicDrainPhase is the phase of a planned scale-in, including legacy phases
+                          accepted during checkpoint migration.
+                        enum:
+                        - Prepared
+                        - RemovingHost
+                        - Pending
+                        - DrainingHAProxy
+                        - WaitingForWork
+                        - RetiringHost
+                        - DeletingPod
+                        - Completed
+                        - Blocked
+                        - Cancelling
+                        - Cancelled
+                        type: string
+                      podName:
+                        type: string
+                      podUID:
+                        description: |-
+                          UID is a type that holds unique ID values, including UUIDs.  Because we
+                          don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                          intent and helps make sure that UIDs and names do not get conflated.
+                        type: string
+                      pvcBacked:
+                        type: boolean
+                      reason:
+                        type: string
+                      requestedReplicas:
+                        format: int32
+                        type: integer
+                      resumePhase:
+                        description: |-
+                          DynamicDrainPhase is the phase of a planned scale-in, including legacy phases
+                          accepted during checkpoint migration.
+                        enum:
+                        - Prepared
+                        - RemovingHost
+                        - Pending
+                        - DrainingHAProxy
+                        - WaitingForWork
+                        - RetiringHost
+                        - DeletingPod
+                        - Completed
+                        - Blocked
+                        - Cancelling
+                        - Cancelled
+                        type: string
+                      retirementCheckpoint:
+                        properties:
+                          authorizedAt:
+                            format: date-time
+                            type: string
+                          drainVerifiedAt:
+                            format: date-time
+                            type: string
+                          membershipAction:
+                            type: string
+                          membershipConfirmedAt:
+                            format: date-time
+                            type: string
+                          removalRequested:
+                            type: boolean
+                          replicasFrom:
+                            format: int32
+                            type: integer
+                          replicasTo:
+                            format: int32
+                            type: integer
+                        type: object
+                      retryCount:
+                        format: int32
+                        type: integer
+                      startedAt:
+                        format: date-time
+                        type: string
+                      statefulSetUID:
+                        description: |-
+                          UID is a type that holds unique ID values, including UUIDs.  Because we
+                          don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                          intent and helps make sure that UIDs and names do not get conflated.
+                        type: string
+                      target:
+                        properties:
+                          clusterName:
+                            type: string
+                          clusterUID:
+                            type: string
+                          groupName:
+                            type: string
+                          groupUID:
+                            type: string
+                          hostId:
+                            type: string
+                          hostname:
+                            type: string
+                          ordinal:
+                            format: int32
+                            type: integer
+                          podName:
+                            type: string
+                          podUID:
+                            type: string
+                          pvcBacked:
+                            type: boolean
+                          statefulSetUID:
+                            type: string
+                        type: object
+                      timeoutSeconds:
+                        format: int32
+                        type: integer
+                      trafficRestoreAuthorized:
+                        type: boolean
+                      unplannedTermination:
+                        description: |-
+                          UnplannedTermination records degraded cleanup of an externally terminating target.
+                          It does not assert that traffic or work drained successfully.
+                        type: boolean
+                    required:
+                    - phase
+                    type: object
                   dynamicHostsEnabled:
                     type: boolean
                   hosts:
@@ -5393,13 +5705,67 @@ spec:
                           type: string
                         hostname:
                           type: string
+                        identityHistory:
+                          description: |-
+                            IdentityHistory preserves additional host IDs across unresolved EmptyDir replacements.
+                            It is cleared when membership is confirmed.
+                          properties:
+                            exhausted:
+                              description: Exhausted stops automatic recovery if another
+                                identity cannot be recorded safely.
+                              type: boolean
+                            observed:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                Observed maps each additional host ID to the only Pod UID that could have joined
+                                with it, or an empty string if it predates the pending join.
+                              maxProperties: 16
+                              type: object
+                          type: object
                         lastUpdated:
                           format: date-time
                           type: string
+                        memberPodUID:
+                          description: |-
+                            MemberPodUID identifies the pod instance whose MarkLogic host the recorded membership belongs
+                            to. A same-named member seen for another pod instance is a leftover of the replaced pod. The
+                            value "unknown-previous-instance" marks a leftover whose owner was never recorded (status
+                            written by 1.3.x).
+                          type: string
                         message:
                           type: string
+                        pendingInit:
+                          description: |-
+                            PendingInit records a restart-recovery init whose outcome is unknown. It belongs to the pod
+                            instance the init was sent to and is dropped when that pod is replaced.
+                          properties:
+                            podUID:
+                              description: PodUID is the pod instance the init request
+                                was sent to.
+                              type: string
+                            recheckAfter:
+                              description: RecheckAfter is the earliest time the host
+                                may be treated as not joined if it is still absent.
+                              format: date-time
+                              type: string
+                          required:
+                          - podUID
+                          - recheckAfter
+                          type: object
                         podName:
                           type: string
+                        podUID:
+                          description: |-
+                            PodUID identifies the pod instance this entry was last recorded for, so a recreated pod
+                            with the same name can be told apart.
+                          type: string
+                        removalAttempts:
+                          description: |-
+                            RemovalAttempts counts dispatch attempts for the stale member identified by HostID,
+                            regardless of the request outcome. It resets when that member is no longer listed.
+                          format: int32
+                          type: integer
                         state:
                           type: string
                       type: object
@@ -5423,8 +5789,202 @@ spec:
               markLogicGroupStatus:
                 description: InternalState defines the observed state of MarklogicGroup
                 type: string
+              replicas:
+                description: Replicas is the owned StatefulSet's observed pod count,
+                  including pods held for draining.
+                format: int32
+                type: integer
+              selector:
+                description: Selector is the serialized label selector for this group's
+                  pods.
+                type: string
               stage:
                 type: string
+              storage:
+                properties:
+                  operation:
+                    properties:
+                      admissionTarget:
+                        properties:
+                          desiredClassName:
+                            type: string
+                          fingerprint:
+                            maxLength: 64
+                            type: string
+                          pvcName:
+                            type: string
+                          pvcUID:
+                            type: string
+                          templateName:
+                            type: string
+                        required:
+                        - desiredClassName
+                        - fingerprint
+                        - pvcName
+                        - pvcUID
+                        - templateName
+                        type: object
+                      id:
+                        type: string
+                      pvcName:
+                        type: string
+                      pvcUID:
+                        type: string
+                    required:
+                    - id
+                    - pvcName
+                    - pvcUID
+                    type: object
+                  unusedPVCs:
+                    items:
+                      properties:
+                        firstObservedTime:
+                          format: date-time
+                          type: string
+                        message:
+                          type: string
+                        name:
+                          type: string
+                        phase:
+                          type: string
+                        reason:
+                          type: string
+                        templateName:
+                          type: string
+                        uid:
+                          type: string
+                        volumeAttributesClassName:
+                          type: string
+                        volumeName:
+                          type: string
+                      required:
+                      - firstObservedTime
+                      - message
+                      - name
+                      - reason
+                      - templateName
+                      - uid
+                      type: object
+                    type: array
+                  volumeAttributesClass:
+                    properties:
+                      groups:
+                        items:
+                          properties:
+                            message:
+                              type: string
+                            name:
+                              type: string
+                            observedGeneration:
+                              format: int64
+                              type: integer
+                            reason:
+                              type: string
+                            state:
+                              enum:
+                              - Pending
+                              - InProgress
+                              - Completed
+                              - Failed
+                              - Stalled
+                              - Unknown
+                              type: string
+                          required:
+                          - message
+                          - name
+                          - observedGeneration
+                          - reason
+                          - state
+                          type: object
+                        type: array
+                      message:
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        type: integer
+                      pvcs:
+                        items:
+                          properties:
+                            currentClassName:
+                              type: string
+                            desiredClassName:
+                              type: string
+                            lastProgressTime:
+                              format: date-time
+                              type: string
+                            message:
+                              type: string
+                            modifyVolumeError:
+                              type: boolean
+                            name:
+                              type: string
+                            reason:
+                              type: string
+                            requestedClassName:
+                              type: string
+                            state:
+                              enum:
+                              - Pending
+                              - InProgress
+                              - Completed
+                              - Failed
+                              - Stalled
+                              - Unknown
+                              type: string
+                            templateName:
+                              type: string
+                            uid:
+                              type: string
+                          required:
+                          - desiredClassName
+                          - lastProgressTime
+                          - message
+                          - name
+                          - reason
+                          - state
+                          - templateName
+                          type: object
+                        type: array
+                      reason:
+                        type: string
+                      state:
+                        enum:
+                        - Pending
+                        - InProgress
+                        - Completed
+                        - Failed
+                        - Stalled
+                        - Unknown
+                        type: string
+                    required:
+                    - message
+                    - observedGeneration
+                    - reason
+                    - state
+                    type: object
+                  volumeAttributesClassAdmissionFailures:
+                    items:
+                      properties:
+                        desiredClassName:
+                          type: string
+                        fingerprint:
+                          maxLength: 64
+                          type: string
+                        pvcName:
+                          type: string
+                        pvcUID:
+                          type: string
+                        templateName:
+                          type: string
+                      required:
+                      - desiredClassName
+                      - fingerprint
+                      - pvcName
+                      - pvcUID
+                      - templateName
+                      type: object
+                    type: array
+                type: object
               volumeResizeStatus:
                 properties:
                   activePVC:
@@ -5556,6 +6116,27 @@ spec:
                   retryCount:
                     format: int32
                     type: integer
+                  statefulSetRecovery:
+                    description: Last verified claim-template configuration of the
+                      StatefulSet orphan-deleted for template synchronization.
+                    properties:
+                      claimTemplates:
+                        items:
+                          properties:
+                            name:
+                              type: string
+                            volumeAttributesClassName:
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                      statefulSetUID:
+                        type: string
+                    required:
+                    - claimTemplates
+                    - statefulSetUID
+                    type: object
                   targetSize:
                     type: string
                   totalPvcs:
@@ -5571,4 +6152,8 @@ spec:
     served: true
     storage: true
     subresources:
+      scale:
+        labelSelectorPath: .status.selector
+        specReplicasPath: .spec.replicas
+        statusReplicasPath: .status.replicas
       status: {}

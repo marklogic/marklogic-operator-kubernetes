@@ -20,6 +20,8 @@ METRICS_AUTH_RBAC_FILE="${TEMPLATES_DIR}/metrics-auth-rbac.yaml"
 METRICS_READER_RBAC_FILE="${TEMPLATES_DIR}/metrics-reader-rbac.yaml"
 METRICS_SERVICE_FILE="${TEMPLATES_DIR}/metrics-service.yaml"
 PROXY_RBAC_FILE="${TEMPLATES_DIR}/proxy-rbac.yaml"
+MARKLOGICCLUSTER_CRD_FILE="${TEMPLATES_DIR}/marklogiccluster-crd.yaml"
+MARKLOGICGROUP_CRD_FILE="${TEMPLATES_DIR}/marklogicgroup-crd.yaml"
 
 echo "=== helmify post-process: restoring scope + metrics-security support ==="
 
@@ -39,6 +41,253 @@ else
 fi
 
 # ──────────────────────────────────────────────────────────────────────────────
+# 0.5. marklogiccluster-crd.yaml – restore top-level spec: after labels template
+#      Helmify places CRD properties (group, names, scope, versions) under
+#      metadata instead of under spec. This fix re-parents them to spec.
+# ──────────────────────────────────────────────────────────────────────────────
+if [ -f "${MARKLOGICCLUSTER_CRD_FILE}" ]; then
+    if ! grep -q '^spec:' "${MARKLOGICCLUSTER_CRD_FILE}"; then
+        echo "  [marklogiccluster-crd.yaml] Fixing CRD structure: restoring top-level spec:..."
+        python3 - "${MARKLOGICCLUSTER_CRD_FILE}" << 'PYEOF'
+import sys
+
+crd_file = sys.argv[1]
+with open(crd_file, 'r') as f:
+    lines = f.readlines()
+
+# Find the labels template line
+labels_template_idx = None
+for i, line in enumerate(lines):
+    if '{{- include "marklogic-operator-kubernetes.labels"' in line:
+        labels_template_idx = i
+        break
+
+if labels_template_idx is None:
+    print("  ERROR: Could not find labels template in marklogiccluster-crd.yaml")
+    sys.exit(1)
+
+# Find the first property after labels that should be under spec (group, names, scope, versions)
+first_spec_prop_idx = None
+for i in range(labels_template_idx + 1, len(lines)):
+    line = lines[i]
+    if line.lstrip().startswith(('group:', 'names:', 'scope:', 'versions:')):
+        first_spec_prop_idx = i
+        break
+
+if first_spec_prop_idx is None:
+    print("  ERROR: Could not find CRD spec properties after labels template")
+    sys.exit(1)
+
+# Verify that first_spec_prop is at indent 2 (currently child of metadata)
+first_prop_indent = len(lines[first_spec_prop_idx]) - len(lines[first_spec_prop_idx].lstrip())
+if first_prop_indent != 2:
+    print(f"  INFO: First spec property is at indent {first_prop_indent}, not the expected 2. Skipping fix.")
+    sys.exit(0)
+
+# Find the end of spec properties (first line at indent < 2 after first_spec_prop_idx, or end of file)
+last_spec_prop_idx = len(lines) - 1
+for i in range(first_spec_prop_idx, len(lines)):
+    line = lines[i]
+    if line.strip():  # Non-empty line
+        current_indent = len(line) - len(line.lstrip())
+        if current_indent < 2:
+            last_spec_prop_idx = i - 1
+            break
+    else:  # Empty line, might be followed by non-spec content
+        pass
+
+# Insert "spec:\n" right before the first spec property
+# Remove the indentation from the original line to insert at proper place
+result = []
+result.extend(lines[:first_spec_prop_idx])
+result.append('spec:\n')
+result.extend(lines[first_spec_prop_idx:])
+
+with open(crd_file, 'w') as f:
+    f.writelines(result)
+
+print(f"  Done: Added spec: before line {first_spec_prop_idx + 1}.")
+PYEOF
+    else
+        echo "  [marklogiccluster-crd.yaml] spec: already at root level – skipping."
+    fi
+else
+    echo "  WARNING: ${MARKLOGICCLUSTER_CRD_FILE} not found – skipping CRD fix."
+fi
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 0.6. marklogicgroup-crd.yaml – add missing tolerations field after tls
+#      Helmify excludes the tolerations property from the spec schema,
+#      breaking the new per-group toleration override feature.
+# ──────────────────────────────────────────────────────────────────────────────
+if [ -f "${MARKLOGICGROUP_CRD_FILE}" ]; then
+    if ! grep -q "tolerations:" "${MARKLOGICGROUP_CRD_FILE}"; then
+        echo "  [marklogicgroup-crd.yaml] Adding missing tolerations field..."
+        python3 - "${MARKLOGICGROUP_CRD_FILE}" << 'PYEOF'
+import sys
+
+crd_file = sys.argv[1]
+with open(crd_file, 'r') as f:
+    lines = f.readlines()
+
+# Find the tls property close (type: object) and topologySpreadConstraints start
+tls_close_idx = None
+topology_start_idx = None
+
+for i, line in enumerate(lines):
+    # Find where tls block ends (look for "type: object" after tls property)
+    if 'tls:' in line and not tls_close_idx:
+        tls_start = i
+        # Find the corresponding close for tls object
+        for j in range(i + 1, len(lines)):
+            if lines[j].strip() == 'type: object' and 'tls' in ''.join(lines[i:j]):
+                tls_close_idx = j
+                break
+    
+    # Find where topologySpreadConstraints starts
+    if 'topologySpreadConstraints:' in line and not topology_start_idx:
+        topology_start_idx = i
+        break
+
+if tls_close_idx is None or topology_start_idx is None:
+    print("  ERROR: Could not find tls and/or topologySpreadConstraints in marklogicgroup-crd.yaml")
+    sys.exit(1)
+
+# Get indentation from topologySpreadConstraints to match it for tolerations
+topo_line = lines[topology_start_idx]
+topo_indent = len(topo_line) - len(topo_line.lstrip())
+
+# Extract the tolerations definition from base CRD to ensure consistency
+# Reading from config/crd/bases/ ensures we use the exact schema that was generated
+# by kubebuilder, including proper support for wildcard tolerations with empty effect.
+# The base CRD uses type: string (no enum) to allow empty strings per Kubernetes spec.
+base_crd_path = 'config/crd/bases/marklogic.progress.com_marklogicgroups.yaml'
+tolerations_yaml = None
+try:
+    with open(base_crd_path, 'r') as f:
+        base_lines = f.readlines()
+    
+    # Extract tolerations block from base CRD (lines ~5080-5122)
+    tol_start = None
+    tol_end = None
+    for i, line in enumerate(base_lines):
+        if '              tolerations:' in line:
+            tol_start = i
+        if tol_start is not None and '              topologySpreadConstraints:' in line:
+            tol_end = i
+            break
+    
+    if tol_start is not None and tol_end is not None:
+        # Extract and preserve exact indentation from base CRD
+        tolerations_yaml = ''.join(base_lines[tol_start:tol_end])
+    else:
+        print("  WARNING: Could not extract tolerations from base CRD, using fallback schema")
+except Exception as e:
+    print(f"  WARNING: Error reading base CRD ({e}), using fallback schema")
+
+# Fallback schema if base CRD is not available (replicates generated CRD schema without enums)
+if tolerations_yaml is None:
+    tolerations_yaml = '''              tolerations:
+                items:
+                  description: |-
+                    The pod this Toleration is attached to tolerates any taint that matches
+                    the triple <key,value,effect> using the matching operator <operator>.
+                  properties:
+                    effect:
+                      description: |-
+                        Effect indicates the taint effect to match. Empty means match all taint effects.
+                        When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                      type: string
+                    key:
+                      description: |-
+                        Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                        If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                      type: string
+                    operator:
+                      description: |-
+                        Operator represents a key's relationship to the value.
+                        Valid operators are Exists and Equal. Defaults to Equal.
+                        Exists is equivalent to wildcard for value, so that a pod can
+                        tolerate all taints of a particular category.
+                      type: string
+                    tolerationSeconds:
+                      description: |-
+                        TolerationSeconds represents the period of time the toleration (which must be
+                        of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                        it is not set, which means tolerate the taint forever (do not evict). Zero and
+                        negative values will be treated as 0 (evict immediately) by the system.
+                      format: int64
+                      type: integer
+                    value:
+                      description: |-
+                        Value is the taint value the toleration matches to.
+                        If the operator is Exists, the value should be empty, otherwise just a regular string.
+                      type: string
+                  type: object
+                type: array
+'''
+
+# Insert tolerations right before topologySpreadConstraints
+result = []
+result.extend(lines[:topology_start_idx])
+result.append(tolerations_yaml)
+result.extend(lines[topology_start_idx:])
+
+with open(crd_file, 'w') as f:
+    f.writelines(result)
+
+print(f"  Done: Added tolerations field before topologySpreadConstraints (line {topology_start_idx + 1}).")
+PYEOF
+    else
+        echo "  [marklogicgroup-crd.yaml] tolerations field already present – skipping."
+    fi
+else
+    echo "  WARNING: ${MARKLOGICGROUP_CRD_FILE} not found – skipping MarklogicGroup CRD fix."
+fi
+
+# Keep chart CRD schemas and subresources aligned with controller-gen, including
+# dynamic drain checkpoints, autoscaling configuration, and the group /scale API.
+python3 - "${MARKLOGICCLUSTER_CRD_FILE}" "${MARKLOGICGROUP_CRD_FILE}" << 'PYEOF'
+from pathlib import Path
+import sys
+
+for chart_name, resource in zip(sys.argv[1:], ("marklogicclusters", "marklogicgroups")):
+    chart = Path(chart_name)
+    if not chart.is_file():
+        raise SystemExit(f"ERROR: chart CRD is missing: {chart}")
+    base = Path("config/crd/bases") / f"marklogic.progress.com_{resource}.yaml"
+    if not base.is_file():
+        raise SystemExit(f"ERROR: generated native CRD is missing: {base}")
+    expected_name = f"  name: {resource}.marklogic.progress.com\n"
+    template = chart.read_text()
+    native = base.read_text()
+    if template.splitlines(keepends=True).count(expected_name) != 1 or \
+       native.splitlines(keepends=True).count(expected_name) != 1:
+        raise SystemExit(f"ERROR: CRD identity does not match {resource}")
+
+    def spec_bounds(text, path):
+        lines = text.splitlines(keepends=True)
+        starts = [i for i, line in enumerate(lines) if line == "spec:\n"]
+        if len(starts) != 1:
+            raise SystemExit(f"ERROR: expected exactly one root spec in {path}")
+        start = starts[0]
+        end = next((i for i in range(start + 1, len(lines))
+                    if lines[i].strip() and not lines[i][0].isspace()), len(lines))
+        if end == start + 1:
+            raise SystemExit(f"ERROR: empty CRD spec in {path}")
+        return lines, start, end
+
+    template_lines, chart_start, chart_end = spec_bounds(template, chart)
+    native_lines, base_start, base_end = spec_bounds(native, base)
+    result = "".join(template_lines[:chart_start] + native_lines[base_start:base_end] + template_lines[chart_end:])
+    if result != template:
+        chart.write_text(result)
+        print(f"  [{chart.name}] Synchronized CRD spec from {base}.")
+    else:
+        print(f"  [{chart.name}] CRD spec already matches {base}.")
+PYEOF
+
+# ──────────────────────────────────────────────────────────────────────────────
 # 1. values.yaml – add scope + metrics sections if helmify removed them
 #               – strip manager.args and metricsService.ports (now in templates)
 # ──────────────────────────────────────────────────────────────────────────────
@@ -55,8 +304,9 @@ scope:
   type: cluster
 
   # watchNamespaces: which namespace(s) to watch when scope.type = "namespace".
-  # Accepts a single name, a comma-separated string, or a YAML list.
-  # When empty, defaults to the release namespace.
+  # Accepts a single name, a comma-separated string, or a list of strings.
+  # Quote numeric and boolean-like names in YAML or use --set-string.
+  # Empty defaults to the release namespace. Leave empty for cluster scope.
   watchNamespaces: ""
 YAML_EOF
     echo "  [values.yaml] Done (scope)."
@@ -108,6 +358,73 @@ PYEOF
 # ──────────────────────────────────────────────────────────────────────────────
 # 2. deployment.yaml – scope/metrics-conditional args, port, and env vars
 # ──────────────────────────────────────────────────────────────────────────────
+
+# Keep the reloader image settings configurable after chart regeneration. The tag comes from
+# HAPROXY_RELOADER_TAG (the Makefile variable), so it is written in one place only.
+RELOADER_TAG="${HAPROXY_RELOADER_TAG:-}"
+if [ -z "${RELOADER_TAG}" ]; then
+    RELOADER_TAG="$(sed -n 's/^HAPROXY_RELOADER_TAG ?= //p' "$(dirname "$0")/../Makefile" | head -n 1)"
+fi
+if [ -z "${RELOADER_TAG}" ]; then
+    echo "ERROR: HAPROXY_RELOADER_TAG is not set and was not found in the Makefile." >&2
+    exit 1
+fi
+python3 - "${VALUES_FILE}" "${DEPLOYMENT_FILE}" "${RELOADER_TAG}" << 'PYEOF'
+import re
+import sys
+
+values_file, deployment_file, tag = sys.argv[1:]
+
+block = (
+    '    # Image that provides the HAProxy reloader. An init container in every HAProxy pod runs\n'
+    '    # it, and the image is part of the HAProxy pod definition, so changing it restarts the\n'
+    '    # HAProxy pods. When set, this value replaces the default below.\n'
+    '    # - The HAProxy pods pull this image, so spec.haproxy.imagePullSecrets must allow it.\n'
+    '    # - Changing it restarts the HAProxy pods once.\n'
+    '    haproxyReloaderImage: ""\n'
+    '    # Tag of the reloader image when haproxyReloaderImage is empty. The default image is\n'
+    '    # <image.repository>:<haproxyReloaderTag>, so a mirrored operator image (image.repository)\n'
+    '    # is followed automatically; mirror this tag too. The tag is fixed, not the tag of the\n'
+    '    # running operator, so that operator upgrades do not restart the HAProxy pods. It changes\n'
+    '    # only in a release that changes the reloader (the release notes say so). Keep the image\n'
+    '    # available in your registry for as long as HAProxy pods use it. Empty uses image.tag.\n'
+    '    haproxyReloaderTag: "%s"\n' % tag
+)
+with open(values_file) as f:
+    values = f.read()
+# helmify turns the HAPROXY_RELOADER_IMAGE env var into a manager.env value the template does not read.
+values = re.sub(r'(?m)^    env:\n      haproxyReloaderImage: ""\n', '', values)
+if re.search(r'(?m)^    haproxyReloaderTag:', values):
+    values = re.sub(r'(?m)^    haproxyReloaderTag:.*$', lambda _: '    haproxyReloaderTag: "%s"' % tag, values, count=1)
+else:
+    values, count = re.subn(r'(?m)^  manager:\n', lambda _: '  manager:\n' + block, values, count=1)
+    if count != 1:
+        sys.exit("manager values anchor not found")
+with open(values_file, 'w') as f:
+    f.write(values)
+
+with open(deployment_file) as f:
+    deployment = f.read()
+env = (
+    '        - name: HAPROXY_RELOADER_IMAGE\n'
+    '          value: {{ .Values.controllerManager.manager.haproxyReloaderImage | default (printf "%s:%s" .Values.controllerManager.manager.image.repository (.Values.controllerManager.manager.haproxyReloaderTag | default .Values.controllerManager.manager.image.tag | default .Chart.AppVersion)) | quote }}\n'
+)
+if '- name: HAPROXY_RELOADER_IMAGE\n' in deployment:
+    deployment, count = re.subn(
+        r'        - name: HAPROXY_RELOADER_IMAGE\n'
+        r'          value: [^\n]*(?:\n            [^\n]+)*\n',
+        lambda _: env, deployment, count=1,
+    )
+else:
+    deployment, count = re.subn(
+        r'(?m)^        env:\n', lambda _: '        env:\n' + env,
+        deployment, count=1,
+    )
+if count != 1:
+    sys.exit("manager env anchor not found")
+with open(deployment_file, 'w') as f:
+    f.write(deployment)
+PYEOF
 
 # 2a. Replace static manager args with metrics.secure-conditional block
 if ! grep -q 'metrics.secure' "${DEPLOYMENT_FILE}"; then
@@ -193,21 +510,28 @@ if ANCHOR not in content:
     sys.exit(1)
 
 INJECTION = """          value: {{ quote .Values.kubernetesClusterDomain }}
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
         {{- if eq .Values.scope.type "namespace" }}
-        {{- $ns := .Values.scope.watchNamespaces }}
-        {{- if not $ns }}
-          {{- $ns = .Release.Namespace }}
-        {{- else if kindIs "slice" $ns }}
-          {{- $ns = join "," $ns }}
-        {{- end }}
         - name: WATCH_NAMESPACE
-          value: {{ $ns | quote }}
+          value: {{ include "marklogic-operator-kubernetes.watchNamespaces" . | quote }}
         {{- end }}
 """
+
+for name, field in (("POD_NAME", "name"), ("POD_NAMESPACE", "namespace")):
+    block = f"""        - name: {name}
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.{field}
+"""
+    if f"- name: {name}\n" in content:
+        INJECTION = INJECTION.replace(block, "")
 
 with open(filename, 'w') as f:
     f.write(content.replace(ANCHOR, INJECTION, 1))
@@ -220,9 +544,8 @@ fi
 # ──────────────────────────────────────────────────────────────────────────────
 # 3. manager-rbac.yaml – scope-conditional ClusterRole vs Role/RoleBinding
 # ──────────────────────────────────────────────────────────────────────────────
-if ! grep -q "scope.type" "${MANAGER_RBAC_FILE}"; then
-    echo "  [manager-rbac.yaml] Rewriting with scope-conditional RBAC..."
-    cat > "${MANAGER_RBAC_FILE}" << 'TMPL_EOF'
+echo "  [manager-rbac.yaml] Refreshing scope-conditional storage and manager RBAC..."
+cat > "${MANAGER_RBAC_FILE}" << 'TMPL_EOF'
 {{- if eq .Values.scope.type "cluster" }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -231,6 +554,12 @@ metadata:
   labels:
   {{- include "marklogic-operator-kubernetes.labels" . | nindent 4 }}
 rules:
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumes
+  verbs:
+  - get
 - apiGroups:
   - ""
   resources:
@@ -248,10 +577,29 @@ rules:
   - update
   - watch
 - apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - roles
+  - rolebindings
+  verbs:
+  - create
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - marklogic-haproxy-reloader
+  resources:
+  - roles
+  - rolebindings
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
   - ""
   resources:
   - persistentvolumeclaims
   verbs:
+  - create
   - get
   - list
   - patch
@@ -320,6 +668,7 @@ rules:
   - networking.k8s.io
   resources:
   - ingresses
+  - networkpolicies
   verbs:
   - create
   - delete
@@ -336,6 +685,12 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - storage.k8s.io
+  resources:
+  - volumeattributesclasses
+  verbs:
+  - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -362,18 +717,7 @@ The operator's own namespace (.Release.Namespace) is always included because
 cmd/main.go adds it to the controller-runtime cache DefaultNamespaces for
 leader-election and CRD informer syncing.
 */}}
-{{- $namespaces := list }}
-{{- if .Values.scope.watchNamespaces }}
-  {{- if kindIs "string" .Values.scope.watchNamespaces }}
-    {{- range $ns := splitList "," .Values.scope.watchNamespaces }}
-      {{- $namespaces = append $namespaces (trim $ns) }}
-    {{- end }}
-  {{- else if kindIs "slice" .Values.scope.watchNamespaces }}
-    {{- $namespaces = .Values.scope.watchNamespaces }}
-  {{- end }}
-{{- else }}
-  {{- $namespaces = list .Release.Namespace }}
-{{- end }}
+{{- $namespaces := splitList "," (include "marklogic-operator-kubernetes.watchNamespaces" .) }}
 {{- /* Always include the operator's own namespace so its cache can watch CRs there */}}
 {{- if not (has .Release.Namespace $namespaces) }}
   {{- $namespaces = append $namespaces .Release.Namespace }}
@@ -384,7 +728,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: marklogic-operator-manager-role
-  namespace: {{ $ns }}
+  namespace: {{ $ns | quote }}
   labels:
   {{- include "marklogic-operator-kubernetes.labels" $ | nindent 4 }}
 rules:
@@ -405,10 +749,29 @@ rules:
   - update
   - watch
 - apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - roles
+  - rolebindings
+  verbs:
+  - create
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - marklogic-haproxy-reloader
+  resources:
+  - roles
+  - rolebindings
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
   - ""
   resources:
   - persistentvolumeclaims
   verbs:
+  - create
   - get
   - list
   - patch
@@ -477,6 +840,7 @@ rules:
   - networking.k8s.io
   resources:
   - ingresses
+  - networkpolicies
   verbs:
   - create
   - delete
@@ -490,7 +854,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: marklogic-operator-manager-rolebinding
-  namespace: {{ $ns }}
+  namespace: {{ $ns | quote }}
   labels:
     app.kubernetes.io/component: rbac
     app.kubernetes.io/created-by: marklogic-operator-kubernetes
@@ -506,9 +870,9 @@ subjects:
   namespace: '{{ $.Release.Namespace }}'
 {{- end }}
 {{- /*
-storageclass is a cluster-scoped resource; a namespaced Role cannot grant access
-to it. A dedicated ClusterRole + ClusterRoleBinding is required in namespace mode
-so the operator can read allowVolumeExpansion and perform PVC resize operations.
+PersistentVolumes, StorageClasses and VolumeAttributesClasses are cluster-scoped.
+A dedicated ClusterRole + ClusterRoleBinding grants storage validation reads
+in namespace mode.
 */}}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -519,6 +883,12 @@ metadata:
   {{- include "marklogic-operator-kubernetes.labels" . | nindent 4 }}
 rules:
 - apiGroups:
+  - ""
+  resources:
+  - persistentvolumes
+  verbs:
+  - get
+- apiGroups:
   - storage.k8s.io
   resources:
   - storageclasses
@@ -526,6 +896,12 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - storage.k8s.io
+  resources:
+  - volumeattributesclasses
+  verbs:
+  - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -543,10 +919,7 @@ subjects:
   namespace: '{{ .Release.Namespace }}'
 {{- end }}
 TMPL_EOF
-    echo "  [manager-rbac.yaml] Done."
-else
-    echo "  [manager-rbac.yaml] scope logic already present – skipping."
-fi
+echo "  [manager-rbac.yaml] Done."
 
 # ──────────────────────────────────────────────────────────────────────────────
 # 4. metrics-auth-rbac.yaml – guard with scope=cluster AND metrics.secure=true.

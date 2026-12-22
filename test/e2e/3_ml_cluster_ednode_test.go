@@ -11,8 +11,10 @@ import (
 
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/homedir"
+	"k8s.io/utils/ptr"
 
 	"github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
@@ -27,6 +29,9 @@ const (
 	dnodeGrpName = "dnode"
 	enodeGrpName = "enode"
 	mlClusterNs  = "ednode"
+
+	ednodePodReadyTimeout       = 5 * time.Minute
+	ednodeScaledPodReadyTimeout = 4 * time.Minute
 )
 
 var (
@@ -42,7 +47,7 @@ var (
 			IsBootstrap: true,
 			GroupConfig: &marklogicv1.GroupConfig{
 				Name:          "dnode",
-				EnableXdqpSsl: true,
+				EnableXdqpSsl: ptr.To(true),
 			},
 		},
 		{
@@ -50,7 +55,7 @@ var (
 			Replicas: &replicas,
 			GroupConfig: &marklogicv1.GroupConfig{
 				Name:          "enode",
-				EnableXdqpSsl: true,
+				EnableXdqpSsl: ptr.To(true),
 			},
 		},
 	}
@@ -75,21 +80,23 @@ var (
 
 func TestMlClusterWithEdnode(t *testing.T) {
 	trackTest(t)
+	runTopLevelParallel(t)
 	feature := features.New("MarklogicCluster Resource with 2 MarkLogicGroups (Ednode and dnode)").WithLabel("type", "ednode")
 
 	// Setup for MarklogicCluster creation
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
-		namespace := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   mlClusterNs,
-				Labels: namespaceLabels(),
-			},
+		if isEKS() {
+			createFixtureNamespace(ctx, t, client, mlClusterNs)
+		} else {
+			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: mlClusterNs, Labels: namespaceLabels()}}
+			if err := client.Resources().Create(ctx, namespace); err != nil && !apierrors.IsAlreadyExists(err) {
+				t.Fatalf("Failed to create namespace: %s", err)
+			}
+			if p := e2eutils.RunCommand("kubectl -n ednode delete secret ml-admin-secrets --ignore-not-found=true"); p.Err() != nil {
+				t.Logf("Warning: failed deleting existing ml-admin-secrets: %s", p.Result())
+			}
 		}
-		if err := client.Resources().Create(ctx, namespace); err != nil {
-			t.Fatalf("Failed to create namespace: %s", err)
-		}
-		marklogicv1.AddToScheme(client.Resources(mlClusterNs).GetScheme())
 
 		p := e2eutils.RunCommand("kubectl -n ednode create secret generic ml-admin-secrets --from-literal=username=admin --from-literal=password=Admin@8001 ")
 		if p.Err() != nil {
@@ -127,12 +134,12 @@ func TestMlClusterWithEdnode(t *testing.T) {
 		client := c.Client()
 
 		podName := "dnode-0"
-		err := utils.WaitForPod(ctx, t, client, mlClusterNs, podName, 120*time.Second, true)
+		err := utils.WaitForPod(ctx, t, client, mlClusterNs, podName, ednodePodReadyTimeout, true)
 		if err != nil {
 			t.Fatalf("Failed to wait for pod creation: %v", err)
 		}
 		epodName := "enode-0"
-		err = utils.WaitForPod(ctx, t, client, mlClusterNs, epodName, 180*time.Second, true)
+		err = utils.WaitForPod(ctx, t, client, mlClusterNs, epodName, ednodePodReadyTimeout, true)
 		if err != nil {
 			t.Fatalf("Failed to wait for pod creation: %v", err)
 		}
@@ -176,12 +183,12 @@ func TestMlClusterWithEdnode(t *testing.T) {
 	feature.Assess("New Pods created", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		podNameOne := "dnode-1"
-		err := utils.WaitForPod(ctx, t, client, mlClusterNs, podNameOne, 60*time.Second, true)
+		err := utils.WaitForPod(ctx, t, client, mlClusterNs, podNameOne, ednodeScaledPodReadyTimeout, true)
 		if err != nil {
 			t.Fatalf("Failed to wait for pod %s creation: %v", podNameOne, err)
 		}
 		epodNameTwo := "enode-1"
-		err = utils.WaitForPod(ctx, t, client, mlClusterNs, epodNameTwo, 120*time.Second, true)
+		err = utils.WaitForPod(ctx, t, client, mlClusterNs, epodNameTwo, ednodeScaledPodReadyTimeout, true)
 		if err != nil {
 			t.Fatalf("Failed to wait for pod %s creation: %v", epodNameTwo, err)
 		}
@@ -207,7 +214,7 @@ func TestMlClusterWithEdnode(t *testing.T) {
 	})
 
 	// Using feature.Teardown to clean up
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		if err := client.Resources(mlClusterNs).Delete(ctx, mlcluster); err != nil {
 			t.Fatalf("Failed to delete MarklogicCluster: %s", err)

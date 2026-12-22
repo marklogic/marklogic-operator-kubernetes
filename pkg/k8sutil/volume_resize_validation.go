@@ -16,6 +16,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -53,6 +54,10 @@ type resizePVCDiscovery struct {
 
 type templateResizeTargets map[string]resource.Quantity
 
+type resizeDeferredForVAC struct {
+	result.ReconcileResult
+}
+
 func (oc *OperatorContext) ReconcileVolumeResizeValidation() result.ReconcileResult {
 	cr := oc.MarklogicGroup
 	if cr == nil {
@@ -77,24 +82,33 @@ func (oc *OperatorContext) ReconcileVolumeResizeValidation() result.ReconcileRes
 		return result.Error(err)
 	}
 
-	pvcState, err := oc.discoverPrimaryPVCs(currentSts, targets)
-	if err != nil {
-		return result.Error(err)
-	}
-
 	active := cr.Status.VolumeResizeStatus
 	if isResizeOperationActive(active) {
 		return oc.reconcileActiveResizeOperation(active, primaryTarget, currentSts)
 	}
 
+	pvcState, err := oc.discoverPrimaryPVCs(currentSts, targets)
+	if err != nil {
+		return result.Error(err)
+	}
 	if pvcState.minSize == nil {
 		// No live baseline yet, continue with the existing reconcile flow.
 		return result.Continue()
 	}
 
-	comparison, cmpMessage := compareTargetsWithCurrent(pvcState, targets)
+	comparison, shrinkMessage := compareTargetsWithCurrent(pvcState, targets)
 	if comparison == 0 {
 		return result.Continue()
+	}
+	if active, err := oc.reconcileStorageOperation(); err != nil {
+		return result.Error(err)
+	} else if active {
+		return resizeDeferredForVAC{result.RequeueSoon(30)}
+	}
+	if wait, err := oc.resizeClaimsPending(pvcState); err != nil {
+		return result.Error(err)
+	} else if wait {
+		return resizeDeferredForVAC{result.RequeueSoon(30)}
 	}
 
 	if shouldIgnoreTerminalResizeRestart(cr.Status.VolumeResizeStatus, primaryTarget.String(), cr.Generation) {
@@ -102,6 +116,9 @@ func (oc *OperatorContext) ReconcileVolumeResizeValidation() result.ReconcileRes
 	}
 
 	resizeStatus := oc.newResizeStatus(pvcState, primaryTarget.String())
+	// Persist every template's target in the initial claim. A pause, missing
+	// binding or operator restart can interrupt validation before submission.
+	oc.initializePVCStatuses(resizeStatus, pvcState)
 	claimed, err := oc.claimResizeStatusCAS(resizeStatus)
 	if err != nil {
 		return result.Error(err)
@@ -110,19 +127,37 @@ func (oc *OperatorContext) ReconcileVolumeResizeValidation() result.ReconcileRes
 		if isResizeOperationActive(oc.MarklogicGroup.Status.VolumeResizeStatus) {
 			return oc.reconcileActiveResizeOperation(oc.MarklogicGroup.Status.VolumeResizeStatus, primaryTarget, currentSts)
 		}
-		return result.Continue()
+		oc.ReqLogger.Info("Resize status claim was not acquired; requeuing validation")
+		return result.RequeueSoon(1)
 	}
 
-	if comparison < 0 {
-		oc.transitionResizePhase(resizeStatus, marklogicv1.VolumeResizePhaseFailed, marklogicv1.VolumeResizeReasonShrinkNotSupported, cmpMessage)
-		oc.emitResizeEvent(corev1.EventTypeWarning, "VolumeResizeFailed", resizeStatus.Message)
-		if err := oc.patchResizeStatus(resizeStatus); err != nil {
-			return result.Error(err)
+	if comparison > 0 {
+		oc.emitResizeEvent(corev1.EventTypeNormal, "VolumeResizeRequested", fmt.Sprintf("Resize requested from %s to %s", resizeStatus.CurrentSize, resizeStatus.TargetSize))
+	}
+	return oc.validateClaimedResize(resizeStatus, pvcState, shrinkMessage)
+}
+
+func (oc *OperatorContext) resizeClaimsPending(state *resizePVCDiscovery) (bool, error) {
+	for _, claim := range state.foundPVCs {
+		live := &corev1.PersistentVolumeClaim{}
+		if err := oc.volumeAttributesClassReader().Get(oc.Ctx, client.ObjectKeyFromObject(claim), live); err != nil {
+			return false, err
 		}
-		return result.Done()
+		// Finishing a VAC guard removes its annotations after discovery. Only
+		// changes affecting the claim itself invalidate the validation snapshot.
+		if live.UID != claim.UID || live.DeletionTimestamp != nil || volumeAttributesClassOperationPending(live) ||
+			!apiequality.Semantic.DeepEqual(live.Spec, claim.Spec) || !apiequality.Semantic.DeepEqual(live.Status, claim.Status) {
+			return true, nil
+		}
 	}
+	return false, nil
+}
 
-	oc.emitResizeEvent(corev1.EventTypeNormal, "VolumeResizeRequested", fmt.Sprintf("Resize requested from %s to %s", resizeStatus.CurrentSize, resizeStatus.TargetSize))
+func (oc *OperatorContext) validateClaimedResize(resizeStatus *marklogicv1.VolumeResizeStatus, pvcState *resizePVCDiscovery, shrinkMessage string) result.ReconcileResult {
+	cr := oc.MarklogicGroup
+	if shrinkMessage != "" {
+		return oc.failResizeValidation(marklogicv1.VolumeResizeReasonShrinkNotSupported, shrinkMessage)
+	}
 
 	if isResizePaused(cr) {
 		if setResizePausedStatus(resizeStatus, resizePausedMessage) {
@@ -135,26 +170,20 @@ func (oc *OperatorContext) ReconcileVolumeResizeValidation() result.ReconcileRes
 	}
 
 	if cr.Spec.UpdateStrategy != appsv1.OnDeleteStatefulSetStrategyType {
-		oc.transitionResizePhase(resizeStatus, marklogicv1.VolumeResizePhaseFailed, marklogicv1.VolumeResizeReasonInvalidResizeRequest, "Resize requires spec.updateStrategy=OnDelete")
-		oc.emitResizeEvent(corev1.EventTypeWarning, "VolumeResizeFailed", resizeStatus.Message)
-		if err := oc.patchResizeStatus(resizeStatus); err != nil {
-			return result.Error(err)
-		}
-		return result.Done()
+		return oc.failResizeValidation(marklogicv1.VolumeResizeReasonInvalidResizeRequest, "Resize requires spec.updateStrategy=OnDelete")
 	}
 
+	var bindingMessage string
 	if len(pvcState.missingPVCs) > 0 {
-		oc.transitionResizePhase(resizeStatus, marklogicv1.VolumeResizePhaseStalled, marklogicv1.VolumeResizeReasonPVCNotBound, fmt.Sprintf("Target PVCs not found: %s", strings.Join(pvcState.missingPVCs, ",")))
-		oc.emitResizeEvent(corev1.EventTypeWarning, "VolumeResizeStalled", resizeStatus.Message)
-		if err := oc.patchResizeStatus(resizeStatus); err != nil {
-			return result.Error(err)
-		}
-		return result.RequeueSoon(resizeRetryDelaySeconds)
+		bindingMessage = fmt.Sprintf("Target PVCs not found: %s", strings.Join(pvcState.missingPVCs, ","))
+	} else if len(pvcState.notBoundPVCs) > 0 {
+		bindingMessage = fmt.Sprintf("PVCs are not Bound: %s", strings.Join(pvcState.notBoundPVCs, ","))
 	}
-
-	if len(pvcState.notBoundPVCs) > 0 {
-		oc.transitionResizePhase(resizeStatus, marklogicv1.VolumeResizePhaseStalled, marklogicv1.VolumeResizeReasonPVCNotBound, fmt.Sprintf("PVCs are not Bound: %s", strings.Join(pvcState.notBoundPVCs, ",")))
-		oc.emitResizeEvent(corev1.EventTypeWarning, "VolumeResizeStalled", resizeStatus.Message)
+	if bindingMessage != "" {
+		if resizeStatus.Reason != marklogicv1.VolumeResizeReasonPVCNotBound || resizeStatus.Message != bindingMessage {
+			oc.emitResizeEvent(corev1.EventTypeWarning, "VolumeResizeStalled", bindingMessage)
+		}
+		oc.transitionResizePhase(resizeStatus, marklogicv1.VolumeResizePhaseStalled, marklogicv1.VolumeResizeReasonPVCNotBound, bindingMessage)
 		if err := oc.patchResizeStatus(resizeStatus); err != nil {
 			return result.Error(err)
 		}
@@ -162,15 +191,12 @@ func (oc *OperatorContext) ReconcileVolumeResizeValidation() result.ReconcileRes
 	}
 
 	if err := oc.validateStorageClassExpansionAllowed(pvcState.foundPVCs); err != nil {
-		oc.transitionResizePhase(resizeStatus, marklogicv1.VolumeResizePhaseFailed, marklogicv1.VolumeResizeReasonStorageClassNotExpandable, err.Error())
-		oc.emitResizeEvent(corev1.EventTypeWarning, "VolumeResizeFailed", resizeStatus.Message)
-		if err := oc.patchResizeStatus(resizeStatus); err != nil {
-			return result.Error(err)
-		}
-		return result.Done()
+		return oc.failResizeValidation(marklogicv1.VolumeResizeReasonStorageClassNotExpandable, err.Error())
 	}
 
-	oc.initializePVCStatuses(resizeStatus, pvcState)
+	if resizeStatus.Phase == marklogicv1.VolumeResizePhaseResizingPVCs {
+		return oc.processResizeSubmission(resizeStatus)
+	}
 	oc.transitionResizePhase(resizeStatus, marklogicv1.VolumeResizePhaseResizingPVCs, "", "Resize validation completed; submitting PVC resize requests")
 	oc.emitResizeEvent(corev1.EventTypeNormal, "VolumeResizeProgressing", resizeStatus.Message)
 	if err := oc.patchResizeStatus(resizeStatus); err != nil {
@@ -203,7 +229,8 @@ func (oc *OperatorContext) failResizeValidation(reason marklogicv1.VolumeResizeR
 			return result.Error(err)
 		}
 		if !claimed {
-			return result.Continue()
+			oc.ReqLogger.Info("Resize status claim was not acquired; requeuing validation")
+			return result.RequeueSoon(1)
 		}
 		oc.emitResizeEvent(corev1.EventTypeWarning, "VolumeResizeFailed", message)
 		return result.Done()
@@ -258,13 +285,13 @@ func (oc *OperatorContext) reconcileActiveResizeOperation(active *marklogicv1.Vo
 
 	switch active.Phase {
 	case marklogicv1.VolumeResizePhaseValidating:
-		oc.transitionResizePhase(active, marklogicv1.VolumeResizePhaseResizingPVCs, "", "Submitting PVC resize requests")
-		oc.emitResizeEvent(corev1.EventTypeNormal, "VolumeResizeProgressing", active.Message)
-		if err := oc.patchResizeStatus(active); err != nil {
-			return result.Error(err)
-		}
-		return result.RequeueSoon(1)
+		return oc.resumeResizeValidation(active, currentSts)
 	case marklogicv1.VolumeResizePhaseResizingPVCs:
+		// A pause or restart can also occur after validation but before the
+		// first submission. Do not restart validation for partial operations.
+		if resizeSubmissionNotStarted(active) {
+			return oc.resumeResizeValidation(active, currentSts)
+		}
 		return oc.processResizeSubmission(active)
 	case marklogicv1.VolumeResizePhaseWaitingForPVCResize:
 		return oc.processResizeWaiting(active)
@@ -282,6 +309,11 @@ func (oc *OperatorContext) reconcileActiveResizeOperation(active *marklogicv1.Vo
 			return result.RequeueSoon(requeueSecs)
 		}
 		active.NextRetryTime = nil
+		// Pausing a stalled operation replaces its reason with Paused. Once
+		// cleared, an empty reason must not let it skip binding checks.
+		if active.Reason == marklogicv1.VolumeResizeReasonPVCNotBound || (active.Reason == "" && resizeSubmissionNotStarted(active)) {
+			return oc.resumeResizeValidation(active, currentSts)
+		}
 		retryPhase := marklogicv1.VolumeResizePhaseResizingPVCs
 		retryMessage := "Retrying PVC resize operation"
 		if active.Reason == marklogicv1.VolumeResizeReasonStatefulSetSyncFailed || active.Reason == marklogicv1.VolumeResizeReasonTemplateUpdateInterrupted {
@@ -308,26 +340,58 @@ func (oc *OperatorContext) reconcileActiveResizeOperation(active *marklogicv1.Vo
 	}
 }
 
+func resizeSubmissionNotStarted(status *marklogicv1.VolumeResizeStatus) bool {
+	for _, entry := range status.PVCStatuses {
+		if entry.State != marklogicv1.PVCResizeStatePending {
+			return false
+		}
+	}
+	return true
+}
+
+func (oc *OperatorContext) resumeResizeValidation(status *marklogicv1.VolumeResizeStatus, currentSts *appsv1.StatefulSet) result.ReconcileResult {
+	// Legacy operations only persisted the primary target before validation.
+	// Recover their additional targets only from the original generation.
+	var targets templateResizeTargets
+	var err error
+	if len(status.PVCStatuses) == 0 && status.ObservedGeneration == oc.MarklogicGroup.Generation {
+		targets, err = resolveResizeTargetsFromSpec(oc.MarklogicGroup)
+	} else if len(status.PVCStatuses) == 0 && (len(currentSts.Spec.VolumeClaimTemplates) != 1 || currentSts.Spec.VolumeClaimTemplates[0].Name != dataDirPVCName) {
+		if _, err := oc.failResizeValidation(marklogicv1.VolumeResizeReasonInvalidResizeRequest, "Cannot recover additional PVC targets from a different generation; revalidating the current request").Output(); err != nil {
+			return result.Error(err)
+		}
+		return result.RequeueSoon(1)
+	} else {
+		targets, err = desiredTemplateTargetsFromStatus(status, currentSts.Name)
+	}
+	if err != nil {
+		return result.Error(err)
+	}
+	state, err := oc.discoverPrimaryPVCs(currentSts, targets)
+	if err != nil {
+		return result.Error(err)
+	}
+	if status.TotalPVCs != 0 && int(status.TotalPVCs) != len(state.expectedNames) {
+		return oc.failResizeValidation(marklogicv1.VolumeResizeReasonInvalidResizeRequest, "Target PVC count changed during resize validation")
+	}
+	if wait, err := oc.resizeClaimsPending(state); err != nil {
+		return result.Error(err)
+	} else if wait {
+		return result.RequeueSoon(30)
+	}
+	if len(status.PVCStatuses) == 0 {
+		// Persist a recovered legacy snapshot before writing any claim.
+		oc.transitionResizePhase(status, marklogicv1.VolumeResizePhaseValidating, "", "Recovering resize targets")
+	}
+	oc.initializePVCStatuses(status, state)
+	_, shrinkMessage := compareTargetsWithCurrent(state, targets)
+	return oc.validateClaimedResize(status, state, shrinkMessage)
+}
+
 func (oc *OperatorContext) processResizeSubmission(status *marklogicv1.VolumeResizeStatus) result.ReconcileResult {
 	ready, requeueSecs := isRetryWindowOpen(status)
 	if !ready {
 		return result.RequeueSoon(requeueSecs)
-	}
-
-	if len(status.PVCStatuses) == 0 {
-		currentSts, stsErr := oc.GetStatefulSet(oc.MarklogicGroup.Namespace, oc.MarklogicGroup.Spec.Name)
-		if stsErr != nil {
-			return result.Error(stsErr)
-		}
-		templateTargets, targetErr := desiredTemplateTargetsFromStatus(status, currentSts.Name)
-		if targetErr != nil {
-			return result.Error(targetErr)
-		}
-		pvcState, discoverErr := oc.discoverPrimaryPVCs(currentSts, templateTargets)
-		if discoverErr != nil {
-			return result.Error(discoverErr)
-		}
-		oc.initializePVCStatuses(status, pvcState)
 	}
 
 	indices := oc.getSubmissionIndices(status)
@@ -339,9 +403,13 @@ func (oc *OperatorContext) processResizeSubmission(status *marklogicv1.VolumeRes
 		}
 
 		pvc := &corev1.PersistentVolumeClaim{}
-		if getErr := oc.Client.Get(oc.Ctx, client.ObjectKey{Namespace: oc.MarklogicGroup.Namespace, Name: entry.Name}, pvc); getErr != nil {
+		if getErr := oc.volumeAttributesClassReader().Get(oc.Ctx, client.ObjectKey{Namespace: oc.MarklogicGroup.Namespace, Name: entry.Name}, pvc); getErr != nil {
 			oc.ReqLogger.V(1).Info("processResizeSubmission: failed to fetch PVC", "name", entry.Name, "error", getErr.Error())
 			oc.markPVCFailed(status, entry.Name, marklogicv1.VolumeResizeReasonResizeFailed, getErr.Error())
+			continue
+		}
+		if pvc.DeletionTimestamp != nil || pvc.Status.Phase != corev1.ClaimBound || volumeAttributesClassOperationPending(pvc) {
+			oc.markPVCFailed(status, entry.Name, marklogicv1.VolumeResizeReasonResizeFailed, "PVC must be bound, not terminating, and free of pending volume changes")
 			continue
 		}
 
@@ -370,7 +438,7 @@ func (oc *OperatorContext) processResizeSubmission(status *marklogicv1.VolumeRes
 		}
 
 		oc.ReqLogger.V(1).Info("processResizeSubmission: submitting PVC resize patch", "name", entry.Name, "newSize", entryTarget.String())
-		patch := client.MergeFrom(pvc.DeepCopy())
+		patch := client.MergeFromWithOptions(pvc.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		if pvc.Spec.Resources.Requests == nil {
 			pvc.Spec.Resources.Requests = corev1.ResourceList{}
 		}
@@ -605,12 +673,16 @@ func (oc *OperatorContext) processPodRestarts(status *marklogicv1.VolumeResizeSt
 	}
 
 	pod := &corev1.Pod{}
-	getErr := oc.Client.Get(oc.Ctx, client.ObjectKey{Namespace: oc.MarklogicGroup.Namespace, Name: next.PodName}, pod)
+	getErr := oc.volumeAttributesClassReader().Get(oc.Ctx, client.ObjectKey{Namespace: oc.MarklogicGroup.Namespace, Name: next.PodName}, pod)
 	if getErr != nil && !apierrors.IsNotFound(getErr) {
 		return oc.scheduleSyncRetryOrFail(status, marklogicv1.VolumeResizeReasonPodRecoveryFailed, "Failed to fetch pod for restart", getErr)
 	}
-	if getErr == nil {
-		if deleteErr := oc.Client.Delete(oc.Ctx, pod); deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
+	if getErr == nil && pod.DeletionTimestamp == nil {
+		// An orphaned Pod may still await adoption after the template was recreated.
+		if !resizePodBelongsToSet(pod, currentSts) || next.PodName != derivePodNameFromPVC(currentSts.Name, next.Name) {
+			return oc.scheduleSyncRetryOrFail(status, marklogicv1.VolumeResizeReasonPodRecoveryFailed, "Cannot verify Pod ownership before restart", fmt.Errorf("pod %s is not verified for StatefulSet %s", next.PodName, currentSts.Name))
+		}
+		if deleteErr := oc.Client.Delete(oc.Ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion}); deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
 			return oc.scheduleSyncRetryOrFail(status, marklogicv1.VolumeResizeReasonPodRecoveryFailed, "Failed to delete pod for restart", deleteErr)
 		}
 	}
@@ -635,7 +707,7 @@ func (oc *OperatorContext) processPodsReadyWait(status *marklogicv1.VolumeResize
 				activeEntry.PodName = derivePodNameFromPVC(currentSts.Name, activeEntry.Name)
 			}
 			if activeEntry.PodName != "" {
-				ready, readyErr := oc.isPodReady(activeEntry.PodName)
+				ready, readyErr := oc.isPodReady(activeEntry.PodName, currentSts)
 				if readyErr != nil {
 					return oc.scheduleSyncRetryOrFail(status, marklogicv1.VolumeResizeReasonPodRecoveryFailed, "Failed while waiting for pod readiness", readyErr)
 				}
@@ -839,6 +911,11 @@ func (oc *OperatorContext) processResizeVerification(status *marklogicv1.VolumeR
 	if patchErr := oc.patchResizeStatus(status); patchErr != nil {
 		return result.Error(patchErr)
 	}
+	// The group predicate ignores status-only changes. A spec update can have
+	// arrived while resize held back the rest of the reconciliation chain.
+	if status.ObservedGeneration != oc.MarklogicGroup.Generation || status.DeferredTargetSize != "" {
+		return result.RequeueSoon(1)
+	}
 	return result.Done()
 }
 
@@ -896,11 +973,13 @@ func (oc *OperatorContext) transitionResizePhase(status *marklogicv1.VolumeResiz
 
 func (oc *OperatorContext) patchResizeStatus(status *marklogicv1.VolumeResizeStatus) error {
 	latest := &marklogicv1.MarklogicGroup{}
-	if err := oc.Client.Get(oc.Ctx, client.ObjectKey{Name: oc.MarklogicGroup.Name, Namespace: oc.MarklogicGroup.Namespace}, latest); err != nil {
+	if err := oc.volumeAttributesClassReader().Get(oc.Ctx, client.ObjectKeyFromObject(oc.MarklogicGroup), latest); err != nil {
 		return err
 	}
-
-	patchClient := client.MergeFrom(latest.DeepCopy())
+	if latest.UID != oc.MarklogicGroup.UID || latest.DeletionTimestamp != nil {
+		return fmt.Errorf("group %s was replaced or is terminating during resize", latest.Name)
+	}
+	patchClient := client.MergeFromWithOptions(latest.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	latest.Status.VolumeResizeStatus = status
 	if err := oc.Client.Status().Patch(oc.Ctx, latest, patchClient); err != nil {
 		return err
@@ -912,8 +991,11 @@ func (oc *OperatorContext) patchResizeStatus(status *marklogicv1.VolumeResizeSta
 
 func (oc *OperatorContext) claimResizeStatusCAS(status *marklogicv1.VolumeResizeStatus) (bool, error) {
 	latest := &marklogicv1.MarklogicGroup{}
-	if err := oc.Client.Get(oc.Ctx, client.ObjectKey{Name: oc.MarklogicGroup.Name, Namespace: oc.MarklogicGroup.Namespace}, latest); err != nil {
+	if err := oc.volumeAttributesClassReader().Get(oc.Ctx, client.ObjectKey{Name: oc.MarklogicGroup.Name, Namespace: oc.MarklogicGroup.Namespace}, latest); err != nil {
 		return false, err
+	}
+	if latest.UID != oc.MarklogicGroup.UID || latest.Generation != oc.MarklogicGroup.Generation || latest.DeletionTimestamp != nil || storageOperation(latest) != nil {
+		return false, nil
 	}
 	expectedResourceVersion := latest.ResourceVersion
 
@@ -1276,8 +1358,12 @@ func (oc *OperatorContext) syncStatefulSetPVCTemplates(status *marklogicv1.Volum
 		return true, nil
 	}
 
+	if err := oc.persistStatefulSetRecovery(status, currentSts); err != nil {
+		return false, err
+	}
 	deletePolicy := metav1.DeletePropagationOrphan
-	err := oc.Client.Delete(oc.Ctx, currentSts, &client.DeleteOptions{PropagationPolicy: &deletePolicy})
+	err := oc.Client.Delete(oc.Ctx, currentSts, client.PropagationPolicy(deletePolicy),
+		client.Preconditions{UID: &currentSts.UID, ResourceVersion: &currentSts.ResourceVersion})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			addResizeMarker(status, resizeMarkerTemplateDeleted)
@@ -1287,6 +1373,58 @@ func (oc *OperatorContext) syncStatefulSetPVCTemplates(status *marklogicv1.Volum
 	}
 	addResizeMarker(status, resizeMarkerTemplateDeleted)
 	return true, nil
+}
+
+// The snapshot must be readable before orphan deletion, so recovery never depends on the latest desired VAC.
+func (oc *OperatorContext) persistStatefulSetRecovery(status *marklogicv1.VolumeResizeStatus, currentSts *appsv1.StatefulSet) error {
+	if recovery := status.StatefulSetRecovery; recovery != nil && recovery.StatefulSetUID == string(currentSts.UID) {
+		return nil
+	}
+	snapshot := &marklogicv1.StatefulSetRecoveryStatus{StatefulSetUID: string(currentSts.UID), ClaimTemplates: []marklogicv1.RecoveryClaimTemplateStatus{}}
+	for _, template := range currentSts.Spec.VolumeClaimTemplates {
+		snapshot.ClaimTemplates = append(snapshot.ClaimTemplates, marklogicv1.RecoveryClaimTemplateStatus{Name: template.Name, VolumeAttributesClassName: template.Spec.DeepCopy().VolumeAttributesClassName})
+	}
+	status.StatefulSetRecovery = snapshot
+	if err := oc.patchResizeStatus(status); err != nil {
+		return err
+	}
+	saved := &marklogicv1.MarklogicGroup{}
+	if err := oc.volumeAttributesClassReader().Get(oc.Ctx, client.ObjectKeyFromObject(oc.MarklogicGroup), saved); err != nil {
+		return err
+	}
+	if saved.Status.VolumeResizeStatus == nil || !apiequality.Semantic.DeepEqual(saved.Status.VolumeResizeStatus.StatefulSetRecovery, snapshot) {
+		return fmt.Errorf("StatefulSet %s recovery configuration was not persisted; keeping the StatefulSet (verify the MarklogicGroup CRD upgrade)", currentSts.Name)
+	}
+	return nil
+}
+
+// applyStatefulSetRecovery restores the last verified claim-template VAC selections for a resize-deleted StatefulSet.
+func applyStatefulSetRecovery(group *marklogicv1.MarklogicGroup, statefulSet *appsv1.StatefulSet) bool {
+	status := group.Status.VolumeResizeStatus
+	if !isResizeOperationActive(status) || status.StatefulSetRecovery == nil || !hasResizeMarker(status, resizeMarkerTemplateDeleted) {
+		return false
+	}
+	recovered := map[string]*string{}
+	for _, template := range status.StatefulSetRecovery.ClaimTemplates {
+		recovered[template.Name] = template.VolumeAttributesClassName
+	}
+	if len(recovered) != len(statefulSet.Spec.VolumeClaimTemplates) {
+		return false
+	}
+	for _, template := range statefulSet.Spec.VolumeClaimTemplates {
+		if _, found := recovered[template.Name]; !found {
+			return false
+		}
+	}
+	for index := range statefulSet.Spec.VolumeClaimTemplates {
+		template := &statefulSet.Spec.VolumeClaimTemplates[index]
+		template.Spec.VolumeAttributesClassName = nil
+		if className := recovered[template.Name]; className != nil {
+			value := *className
+			template.Spec.VolumeAttributesClassName = &value
+		}
+	}
+	return true
 }
 
 func getStatefulSetTemplateRequest(currentSts *appsv1.StatefulSet, templateName string) (resource.Quantity, bool) {
@@ -1384,15 +1522,19 @@ func (oc *OperatorContext) findPVCStatusByName(status *marklogicv1.VolumeResizeS
 	return nil
 }
 
-func (oc *OperatorContext) isPodReady(podName string) (bool, error) {
+func resizePodBelongsToSet(pod *corev1.Pod, sts *appsv1.StatefulSet) bool {
+	return pod.UID != "" && sts.UID != "" && metav1.IsControlledBy(pod, sts)
+}
+
+func (oc *OperatorContext) isPodReady(podName string, sts *appsv1.StatefulSet) (bool, error) {
 	pod := &corev1.Pod{}
-	if err := oc.Client.Get(oc.Ctx, client.ObjectKey{Namespace: oc.MarklogicGroup.Namespace, Name: podName}, pod); err != nil {
+	if err := oc.volumeAttributesClassReader().Get(oc.Ctx, client.ObjectKey{Namespace: oc.MarklogicGroup.Namespace, Name: podName}, pod); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
 		return false, err
 	}
-	return hasPodReadyCondition(pod), nil
+	return resizePodBelongsToSet(pod, sts) && hasPodReadyCondition(pod), nil
 }
 
 func (oc *OperatorContext) areStatefulSetPodsReady(currentSts *appsv1.StatefulSet) (bool, error) {
@@ -1401,7 +1543,7 @@ func (oc *OperatorContext) areStatefulSetPodsReady(currentSts *appsv1.StatefulSe
 	}
 
 	podList := &corev1.PodList{}
-	if err := oc.Client.List(oc.Ctx, podList, client.InNamespace(currentSts.Namespace), client.MatchingLabels(map[string]string{
+	if err := oc.volumeAttributesClassReader().List(oc.Ctx, podList, client.InNamespace(currentSts.Namespace), client.MatchingLabels(map[string]string{
 		"app.kubernetes.io/name":     "marklogic",
 		"app.kubernetes.io/instance": currentSts.Name,
 	})); err != nil {
@@ -1412,19 +1554,24 @@ func (oc *OperatorContext) areStatefulSetPodsReady(currentSts *appsv1.StatefulSe
 	if currentSts.Spec.Replicas != nil {
 		replicas = *currentSts.Spec.Replicas
 	}
-	if int32(len(podList.Items)) < replicas {
-		return false, nil
+	start := int32(0)
+	if currentSts.Spec.Ordinals != nil {
+		start = currentSts.Spec.Ordinals.Start
 	}
+	ready := int32(0)
 	for idx := range podList.Items {
-		if !hasPodReadyCondition(&podList.Items[idx]) {
-			return false, nil
+		pod := &podList.Items[idx]
+		ordinal := parseOrdinalFromName(pod.Name)
+		if ordinal >= int(start) && ordinal < int(start)+int(replicas) && pod.Name == fmt.Sprintf("%s-%d", currentSts.Name, ordinal) &&
+			resizePodBelongsToSet(pod, currentSts) && hasPodReadyCondition(pod) {
+			ready++
 		}
 	}
-	return true, nil
+	return ready == replicas, nil
 }
 
 func hasPodReadyCondition(pod *corev1.Pod) bool {
-	if pod == nil {
+	if pod == nil || pod.DeletionTimestamp != nil {
 		return false
 	}
 	for _, cond := range pod.Status.Conditions {
@@ -1670,6 +1817,17 @@ func primaryResizeTarget(targets templateResizeTargets) resource.Quantity {
 }
 
 func compareTargetsWithCurrent(state *resizePVCDiscovery, targets templateResizeTargets) (int, string) {
+	// Minimum observed capacity alone misses a shrink when one claim is
+	// already larger or its previous expansion request is still in flight.
+	for _, name := range state.expectedNames {
+		if pvc := state.foundPVCs[name]; pvc != nil {
+			requested := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
+			target := state.targetByPVC[name]
+			if target.Cmp(requested) < 0 {
+				return -1, fmt.Sprintf("Shrink is not supported for %s: requested=%s target=%s", name, requested.String(), target.String())
+			}
+		}
+	}
 	hasIncrease := false
 	for templateName, target := range targets {
 		current, ok := state.minByTemplate[templateName]

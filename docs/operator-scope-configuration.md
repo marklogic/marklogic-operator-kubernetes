@@ -35,19 +35,23 @@ helm install marklogic-operator ./charts/marklogic-operator-kubernetes \
 
 ## 2. Namespace-Scoped
 
-In namespace-scoped mode, the operator watches and manages MarkLogic resources only in a **specific namespace**.
+In namespace-scoped mode, the operator watches and manages MarkLogic resources in one or more selected namespaces.
+
+Namespace scope requires `metrics.secure=false`. This exposes unauthenticated HTTP metrics on port 8080. Restrict access to trusted scrapers. Cluster scope defaults to authenticated HTTPS on port 8443. Create any additional watched namespaces first. Helm creates Roles and RoleBindings in those namespaces and the release namespace, which the manager always includes in its cache for leader election. Installation also requires cluster permissions for CRDs and storage read access.
 
 ### When to use:
 - You have limited permissions (no cluster-admin access)
 - You want to isolate operator permissions to a single namespace
-- You prefer decentralized management with multiple operators per cluster
 - You're working in a multi-tenant environment
 
 ### Requirements:
-- Role and RoleBinding permissions (namespace-level only)
+- Role and RoleBinding permissions for workload access in the watched namespaces
 - Permissions to create resources in the target namespace
+- An administrator must also authorize installation of the read-only storage ClusterRole and ClusterRoleBinding described below. Namespace-scoped workload management does not make PersistentVolumes, StorageClasses, or VolumeAttributesClasses namespaced resources.
 
-### Deployment Examples:
+### Deployment Examples
+
+Choose one example. In a POSIX shell, single quotes preserve the backslashes that escape commas for Helm.
 
 #### Watch the same namespace where the operator is deployed:
 
@@ -55,7 +59,7 @@ In namespace-scoped mode, the operator watches and manages MarkLogic resources o
 helm install marklogic-operator ./charts/marklogic-operator-kubernetes \
   --namespace marklogic-prod \
   --create-namespace \
-  --set scope.type=namespace
+  --set scope.type=namespace --set metrics.secure=false
 ```
 
 #### Watch a different namespace than where the operator is deployed:
@@ -65,7 +69,7 @@ helm install marklogic-operator ./charts/marklogic-operator-kubernetes \
 helm install marklogic-operator ./charts/marklogic-operator-kubernetes \
   --namespace marklogic-operator-system \
   --create-namespace \
-  --set scope.type=namespace \
+  --set scope.type=namespace --set metrics.secure=false \
   --set scope.watchNamespaces=marklogic-prod
 ```
 
@@ -76,11 +80,13 @@ helm install marklogic-operator ./charts/marklogic-operator-kubernetes \
 helm install marklogic-operator ./charts/marklogic-operator-kubernetes \
   --namespace marklogic-operators \
   --create-namespace \
-  --set scope.type=namespace \
-  --set scope.watchNamespaces="team-a-ns,team-b-ns,team-c-ns"
+  --set scope.type=namespace --set metrics.secure=false \
+  --set 'scope.watchNamespaces=team-a-ns\,team-b-ns\,team-c-ns'
 
 # Or using a values file with array
 cat > values.yaml <<EOF
+metrics:
+  secure: false
 scope:
   type: namespace
   watchNamespaces:
@@ -104,6 +110,8 @@ helm install marklogic-operator ./charts/marklogic-operator-kubernetes \
 ### values.yaml parameters:
 
 ```yaml
+metrics:
+  secure: true  # Set to false for namespace scope
 scope:
   # Deployment scope: "cluster" or "namespace"
   type: cluster  # or "namespace"
@@ -125,7 +133,8 @@ kubectl logs -n <operator-namespace> deployment/marklogic-operator-controller-ma
 # For cluster-scoped, you should see:
 # "operator will watch resources in all namespaces (cluster-scoped)"
 
-# For namespace-scoped, you should see:
+# For different or multiple namespaces, compare requested and effective in the logs.
+# For the release namespace alone, expect
 # "operator will watch resources in namespace" namespace="<watched-namespace>"
 ```
 
@@ -136,37 +145,35 @@ kubectl logs -n <operator-namespace> deployment/marklogic-operator-controller-ma
 - `ClusterRoleBinding`: marklogic-operator-manager-rolebinding
 
 ### Namespace-Scoped Mode:
-- `Role`: marklogic-operator-manager-role (in watched namespace)
-- `RoleBinding`: marklogic-operator-manager-rolebinding (in watched namespace)
+- `Role`: marklogic-operator-manager-role (in every watched namespace and the operator's release namespace)
+- `RoleBinding`: marklogic-operator-manager-rolebinding (in those same namespaces)
+- `ClusterRole` and `ClusterRoleBinding`: `<chart-fullname>-storageclass-reader` (name truncated to 63 characters, read-only cluster-scoped storage access)
 
-Note: Volume resize validation may need read access to `storage.k8s.io/storageclasses` even in namespace-scoped mode.
-The current chart templates do not create a dedicated StorageClass reader `ClusterRole`/`ClusterRoleBinding`, so do not expect those resources or names to be present unless they are added separately.
+### Storage and VAC Permissions:
+
+| Resource | Access | Purpose |
+| --- | --- | --- |
+| PersistentVolumeClaims | `create`, `get`, `list`, `watch`, `patch`, `update` | Precreate scale-up claims, observe native VAC progress, submit VAC requests, and resize claims. |
+| PersistentVolumeClaims/status | `get` | Read Kubernetes-owned claim status; the operator does not write it. |
+| PersistentVolumes | `get` only | Verify the bound claim identity and actual CSI driver. |
+| StorageClasses | `get`, `list`, `watch` | Resolve explicit/default classes and validate driver compatibility and resize support. |
+| VolumeAttributesClasses | `get` only | Validate externally managed class references and driver names. This covers both served `storage.k8s.io/v1` and `v1beta1` APIs. |
+| MarklogicGroup/status and MarklogicCluster/status | `get`, `patch`, `update` | Publish VAC validation, per-PVC progress, and cluster aggregation. |
+| Events in the core and `events.k8s.io` APIs | `create`, `patch`, `update` | Report request, completion, fallback, and error transitions. |
+
+Cluster-scoped mode includes storage reads in the manager ClusterRole. Namespace-scoped mode uses the separate storage-reader ClusterRole; its namespaced Roles do not grant cluster-scoped access. Neither mode grants writes or deletion of PersistentVolumes or VolumeAttributesClasses. Kubernetes API discovery uses the authenticated account's standard discovery permissions; denied discovery is reported as a lookup failure, not as unsupported VAC.
+
+The controller RBAC markers generate the native manager role through `make manifests`. The namespaced native roles are maintained in `config/rbac/role_namespaced.yaml`. `make helm` runs `hack/helmify-post-process.sh`, which refreshes the scope-aware manager RBAC template on every run, including already processed charts. Update that script when changing generated chart permissions. Regression coverage is available with:
+
+```bash
+go test ./api/v1 -run '^TestVolumeAttributesClass(RBAC|HelmifyRBAC)$' -count=1
+```
 
 ## Migration Between Scopes
 
-### From Cluster to Namespace:
+Keep the release name and namespace unchanged. Review existing CRD ownership, active workloads and overlapping controllers before changing scope. The chart retains both CRDs on uninstall. A new release in another namespace can encounter Helm ownership conflicts. Do not delete CRDs to resolve a conflict.
 
-```bash
-# Uninstall cluster-scoped operator
-helm uninstall marklogic-operator -n marklogic-operator-system
-
-# Install namespace-scoped operator
-helm install marklogic-operator ./charts/marklogic-operator-kubernetes \
-  --namespace marklogic-prod \
-  --set scope.type=namespace
-```
-
-### From Namespace to Cluster:
-
-```bash
-# Uninstall namespace-scoped operator
-helm uninstall marklogic-operator -n marklogic-prod
-
-# Install cluster-scoped operator
-helm install marklogic-operator ./charts/marklogic-operator-kubernetes \
-  --namespace marklogic-operator-system \
-  --set scope.type=cluster
-```
+For a planned in-place upgrade, review the complete values file. For namespace scope, set the watch list and disable secure metrics as shown above. For cluster scope, clear the list and restore secure metrics. Verify RBAC and manager logs after the change.
 
 ## Multi-Namespace Watching with Namespace-Scoped Mode
 
@@ -179,11 +186,13 @@ You can configure a single operator to watch multiple specific namespaces:
 helm install marklogic-operator ./charts/marklogic-operator-kubernetes \
   --namespace marklogic-operators \
   --create-namespace \
-  --set scope.type=namespace \
-  --set scope.watchNamespaces="namespace-a,namespace-b,namespace-c"
+  --set scope.type=namespace --set metrics.secure=false \
+  --set 'scope.watchNamespaces=namespace-a\,namespace-b\,namespace-c'
 
 # Or using array in values file
 cat > values.yaml <<EOF
+metrics:
+  secure: false
 scope:
   type: namespace
   watchNamespaces:
@@ -200,23 +209,9 @@ helm install marklogic-operator ./charts/marklogic-operator-kubernetes \
 
 The operator will automatically create Role and RoleBinding in each watched namespace.
 
-### Option 2: Multiple Operators (One Per Namespace)
+### Multiple releases
 
-Alternatively, you can deploy separate operators for complete isolation:
-
-```bash
-# Operator 1 watching namespace-a
-helm install marklogic-operator-a ./charts/marklogic-operator-kubernetes \
-  --namespace marklogic-operators \
-  --set scope.type=namespace \
-  --set scope.watchNamespaces=namespace-a
-
-# Operator 2 watching namespace-b
-helm install marklogic-operator-b ./charts/marklogic-operator-kubernetes \
-  --namespace marklogic-operators \
-  --set scope.type=namespace \
-  --set scope.watchNamespaces=namespace-b
-```
+Use one release for the namespaces above. Two releases in the same operator namespace would share fixed resource names, including the manager Deployment. Separate namespaces still share cluster-wide CRDs. Consult your platform administrator before planning multiple installations.
 
 ## Troubleshooting
 

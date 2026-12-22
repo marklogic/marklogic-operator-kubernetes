@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/e2e-framework/klient"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
@@ -34,7 +35,7 @@ const (
 	dynamicE2EClusterDomain   = "cluster.local"
 	dynamicE2ETokenDuration   = "PT15M"
 	dynamicE2EMLContainerName = "marklogic-server"
-	dynamicE2EDefaultImage    = "progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6"
+	dynamicE2EDefaultImage    = "progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0"
 
 	dynamicE2EBootstrapReadyTimeout = 10 * time.Minute
 	dynamicE2EStatusTimeout         = 12 * time.Minute
@@ -59,6 +60,7 @@ const (
 // 5) scale-to-zero
 func TestDynamicHostLifecycleClusterScoped(t *testing.T) {
 	trackTest(t)
+	runTopLevelParallel(t)
 	skipIfDynamicHostUnsupported(t)
 
 	feature := features.New("Dynamic Host Lifecycle — Cluster-Scoped").
@@ -70,8 +72,10 @@ func TestDynamicHostLifecycleClusterScoped(t *testing.T) {
 
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
-		marklogicv1.AddToScheme(client.Resources().GetScheme())
-		if err := createDynamicHostNamespaceAndCluster(ctx, client); err != nil {
+		if err := verifyDynamicHostOperator(ctx, t, client); err != nil {
+			t.Fatal(err)
+		}
+		if err := createDynamicHostNamespaceAndCluster(ctx, t, client); err != nil {
 			t.Fatalf("Setup failed: %v", err)
 		}
 		return ctx
@@ -235,7 +239,7 @@ func TestDynamicHostLifecycleClusterScoped(t *testing.T) {
 		return ctx
 	})
 
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicE2ENamespace}}
 		if err := client.Resources().Delete(ctx, nsObj); err != nil && !apierrors.IsNotFound(err) {
@@ -247,19 +251,49 @@ func TestDynamicHostLifecycleClusterScoped(t *testing.T) {
 	testEnv.Test(t, feature.Feature())
 }
 
-func createDynamicHostNamespaceAndCluster(ctx context.Context, client klient.Client) error {
-	if err := ensureFreshDynamicHostNamespace(ctx, client); err != nil {
+func verifyDynamicHostOperator(ctx context.Context, t *testing.T, client klient.Client) error {
+	t.Helper()
+	pods := &corev1.PodList{}
+	if err := client.Resources(operatorNamespace).List(ctx, pods); err != nil {
 		return err
 	}
-
-	ns := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   dynamicE2ENamespace,
-			Labels: namespaceLabels(),
-		},
+	found := false
+	for _, pod := range pods.Items {
+		if pod.DeletionTimestamp != nil || pod.Labels["control-plane"] != "controller-manager" {
+			continue
+		}
+		for _, container := range pod.Spec.Containers {
+			if container.Name != "manager" {
+				continue
+			}
+			if container.Image != dockerImage {
+				return fmt.Errorf("operator %s runs %q, requested %q", pod.Name, container.Image, dockerImage)
+			}
+			for _, status := range pod.Status.ContainerStatuses {
+				if status.Name == container.Name && status.Ready && status.ImageID != "" {
+					t.Logf("operator %s image=%s imageID=%s", pod.Name, container.Image, status.ImageID)
+					found = true
+				}
+			}
+		}
 	}
-	if err := client.Resources().Create(ctx, ns); err != nil {
-		return fmt.Errorf("create namespace: %w", err)
+	if !found {
+		return fmt.Errorf("no ready operator with image ID in %s", operatorNamespace)
+	}
+	return nil
+}
+
+func createDynamicHostNamespaceAndCluster(ctx context.Context, t *testing.T, client klient.Client) error {
+	if isEKS() {
+		createFixtureNamespace(ctx, t, client, dynamicE2ENamespace)
+	} else {
+		if err := ensureFreshDynamicHostNamespace(ctx, client); err != nil {
+			return err
+		}
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dynamicE2ENamespace, Labels: namespaceLabels()}}
+		if err := client.Resources().Create(ctx, ns); err != nil {
+			return fmt.Errorf("create namespace: %w", err)
+		}
 	}
 
 	bootstrapReplicas := int32(1)
@@ -296,7 +330,7 @@ func createDynamicHostNamespaceAndCluster(ctx context.Context, client klient.Cli
 					IsDynamic: true,
 					GroupConfig: &marklogicv1.GroupConfig{
 						Name:          dynamicE2EDynamicGroup,
-						EnableXdqpSsl: true,
+						EnableXdqpSsl: ptr.To(true),
 					},
 					Dynamic: &marklogicv1.DynamicGroupConfig{
 						TokenDuration: dynamicE2ETokenDuration,

@@ -25,5 +25,6 @@ rules:
   - marklogic.progress.com
   resources:
   - marklogicgroups/status
+  - marklogicgroups/scale
   verbs:
   - get

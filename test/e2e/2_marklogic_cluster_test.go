@@ -5,6 +5,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"strings"
@@ -14,7 +15,6 @@ import (
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	coreV1 "k8s.io/api/core/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -41,7 +41,7 @@ var (
   match: "*"
   host: loki.loki.svc.cluster.local
   port: 3100
-  labels: job=fluent-bit
+  labels: job=%s
   http_user: admin
   http_passwd: admin`
 	adminUsername    = "admin"
@@ -78,7 +78,6 @@ var (
 					CrashLogs:   true,
 					AuditLogs:   true,
 				},
-				Outputs: logOutput,
 			},
 		},
 	}
@@ -90,7 +89,7 @@ var (
 					"title": "Fluent Bit Logs",
 					"targets": [
 						{
-							"expr": "rate({job=\"fluent-bit\"}[5m])",
+							"expr": "rate({job=\"%s\"}[5m])",
 							"legendFormat": "{{job}}"
 						}
 					]
@@ -125,65 +124,47 @@ type DataSource struct {
 
 func TestMarklogicCluster(t *testing.T) {
 	trackTest(t)
+	runTopLevelParallel(t)
+	// Scope the dashboard and search to this fixture, even if Loki retains old logs.
+	var logJob string
 	feature := features.New("Marklogic Cluster Test").WithLabel("type", "cluster-test")
 
-	// Create dedicated test namespace
+	// Register each successful creation immediately. A skipped or failed
+	// setup can bypass the e2e-framework teardown step.
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		t.Log("Creating test namespace: " + mlNamespace)
-		client := c.Client()
-		mlNs := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   mlNamespace,
-				Labels: namespaceLabels(),
-			},
-		}
-		if err := client.Resources().Create(ctx, mlNs); err != nil {
-			if !apierrors.IsAlreadyExists(err) {
-				t.Fatalf("Failed to create namespace %s: %v", mlNamespace, err)
+		client := c.Client().Resources().GetControllerRuntimeClient()
+		for _, name := range []string{mlNamespace, "loki", "grafana"} {
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+			if name == mlNamespace {
+				ns.Labels = namespaceLabels()
 			}
-			t.Logf("Namespace %s already exists", mlNamespace)
+			if err := utils.CreateTestFixture(ctx, t, client, ns); err != nil {
+				t.Fatalf("Creating logging namespace: %v", err)
+			}
+			if name == mlNamespace {
+				logJob = "fluent-bit-" + string(ns.UID)
+				marklogiccluster.Spec.LogCollection.Outputs = fmt.Sprintf(logOutput, logJob)
+			}
 		}
 		return ctx
 	})
 
-	// Setup Loki and Grafana to verify Logging for Operator
+	// A repository outage only skips the optional dashboard assertion.
+	// Skipping from Setup would also bypass the required cluster Pod check.
+	var dashboardUnavailable error
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		t.Log("Setting up Loki and Grafana")
+		t.Log("Adding the Grafana Helm repository for Loki and Grafana")
 		client := c.Client()
 		err := utils.AddHelmRepo("grafana", "https://grafana.github.io/helm-charts")
 		if err != nil {
-			errStr := err.Error()
-			if strings.Contains(errStr, "cannot be reached") || strings.Contains(errStr, "no such host") || strings.Contains(errStr, "socket is not connected") || strings.Contains(errStr, "i/o timeout") {
-				t.Skipf("Skipping Loki/Grafana-dependent checks due external Helm repository connectivity issue: %v", err)
+			if errors.Is(err, utils.ErrHelmRepoUnavailable) {
+				dashboardUnavailable = err
+				return ctx
 			}
 			t.Fatalf("Failed to add helm repo: %v", err)
 		}
 
-		// Clean up any existing Loki installation
-		t.Log("Cleaning up any existing Loki installation...")
-		e2eutils.RunCommand("helm uninstall loki -n loki --ignore-not-found 2>/dev/null || true")
-
-		// Delete loki namespace and wait for it to fully terminate before reinstalling
-		t.Log("Ensuring loki namespace is clean...")
-		lokiNs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "loki"}}
-		client.Resources().Delete(ctx, lokiNs)
-		t.Log("Waiting for loki namespace to fully terminate...")
-		terminated := false
-		for i := 0; i < 24; i++ { // up to 120 seconds
-			existing := &corev1.Namespace{}
-			if err := client.Resources().Get(ctx, "loki", "", existing); err != nil {
-				if apierrors.IsNotFound(err) {
-					terminated = true
-					break // namespace is fully gone
-				}
-				// transient API error — keep polling
-			}
-			time.Sleep(5 * time.Second)
-		}
-		if !terminated {
-			t.Fatal("Loki namespace did not terminate within 120 seconds")
-		}
-
+		t.Log("Installing the Loki Helm chart")
 		err = utils.InstallHelmChart("loki", "grafana/loki", "loki", "6.6.5", "loki.yaml")
 		if err != nil {
 			t.Fatalf("Failed to install loki helm chart: %v", err)
@@ -276,23 +257,14 @@ func TestMarklogicCluster(t *testing.T) {
 		}
 		t.Log("All Loki pods are ready")
 
-		err = utils.InstallHelmChart("grafana", "grafana/grafana", "grafana", "8.3.2")
+		t.Log("Installing the Grafana Helm chart")
+		err = utils.InstallHelmChart("grafana", "grafana/grafana", "grafana", "8.3.2", "grafana.yaml")
 		if err != nil {
 			t.Fatalf("Failed to install grafana helm chart: %v", err)
 		}
-		// Wait for Grafana pod to be ready
-		time.Sleep(5 * time.Second) // Give some time for Grafana to start
-		podList := &corev1.PodList{}
-		if err := client.Resources("grafana").List(ctx, podList); err != nil {
-			t.Fatal(err)
-		}
-		if len(podList.Items) == 0 {
-			t.Fatal("No Grafana pods found")
-		}
-		grafanaPodName := podList.Items[0].Name
-		err = utils.WaitForPod(ctx, t, client, "grafana", grafanaPodName, 120*time.Second, true)
+		grafanaPodName, err := utils.WaitForGrafanaPod(ctx, client.Resources().GetControllerRuntimeClient())
 		if err != nil {
-			t.Fatalf("Failed to wait for grafana pod creation: %v", err)
+			t.Fatalf("Waiting for Grafana to become ready: %v", err)
 		}
 
 		// Get Grafana admin password
@@ -331,7 +303,7 @@ func TestMarklogicCluster(t *testing.T) {
 		if !(strings.Contains(output, "Datasource added") && strings.Contains(output, "Loki")) {
 			t.Fatal("Failed to create datasource for Grafana")
 		} else {
-			t.Logf("Datasource created successfully: %s", output)
+			t.Log("Datasource created successfully")
 		}
 		var dataSourceResponse DataSourceResponse
 		if err := json.Unmarshal([]byte(output), &dataSourceResponse); err != nil {
@@ -345,9 +317,8 @@ func TestMarklogicCluster(t *testing.T) {
 	// Setup for MarklogicCluster creation
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
-		marklogicv1.AddToScheme(client.Resources(mlNamespace).GetScheme())
 
-		if err := client.Resources(mlNamespace).Create(ctx, marklogiccluster); err != nil {
+		if err := utils.CreateTestFixture(ctx, t, client.Resources().GetControllerRuntimeClient(), marklogiccluster); err != nil {
 			t.Fatalf("Failed to create MarklogicCluster: %s", err)
 		}
 		// wait for resource to be created
@@ -388,16 +359,14 @@ func TestMarklogicCluster(t *testing.T) {
 
 	// Assessment to check for logging in MarkLogic Operator
 	feature.Assess("Grafana Dashboard created", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		if dashboardUnavailable != nil {
+			utils.SkipCheckf(t, "Skipping dashboard because the Grafana repository is unavailable: %v", dashboardUnavailable)
+		}
 		client := c.Client()
-		podList := &corev1.PodList{}
-		if err := client.Resources("grafana").List(ctx, podList); err != nil {
-			t.Fatal(err)
+		grafanaPodName, err := utils.WaitForGrafanaPod(ctx, client.Resources().GetControllerRuntimeClient())
+		if err != nil {
+			t.Fatalf("Waiting for Grafana to become ready: %v", err)
 		}
-		time.Sleep(5 * time.Second) // Wait for Grafana to be fully ready
-		if len(podList.Items) == 0 {
-			t.Fatal("No Grafana pods found")
-		}
-		grafanaPodName := podList.Items[0].Name
 		grafanaAdminUser, grafanaAdminPassword, err := utils.GetSecretData(ctx, client, "grafana", "grafana", "admin-user", "admin-password")
 		if err != nil {
 			t.Fatalf("Failed to get Grafana admin user and password: %v", err)
@@ -405,7 +374,7 @@ func TestMarklogicCluster(t *testing.T) {
 		time.Sleep(90 * time.Second)
 		grafanaURL := "http://localhost:3000"
 		url := fmt.Sprintf("%s/api/dashboards/db", grafanaURL)
-		curlCommand := fmt.Sprintf(`curl -X POST %s -u %s:%s -H "Content-Type: application/json" -d '%s'`, url, grafanaAdminUser, grafanaAdminPassword, dashboardPayload)
+		curlCommand := fmt.Sprintf(`curl -X POST %s -u %s:%s -H "Content-Type: application/json" -d '%s'`, url, grafanaAdminUser, grafanaAdminPassword, fmt.Sprintf(dashboardPayload, logJob))
 		output, err := utils.ExecCmdInPod(grafanaPodName, "grafana", "grafana", curlCommand)
 		if err != nil {
 			t.Fatalf("Failed to execute kubectl command in grafana pod: %v", err)
@@ -426,7 +395,7 @@ func TestMarklogicCluster(t *testing.T) {
 			"queries": []map[string]interface{}{
 				{
 					"refId":     "A",
-					"expr":      "{job=\"fluent-bit\"} |= `Starting MarkLogic Server`",
+					"expr":      fmt.Sprintf("{job=%q} |= `Starting MarkLogic Server`", logJob),
 					"queryType": "range",
 					"datasource": map[string]string{
 						"type": "loki",
@@ -450,28 +419,23 @@ func TestMarklogicCluster(t *testing.T) {
 		}
 		queryUrl := fmt.Sprintf("%s/api/ds/query?ds_type=loki", grafanaURL)
 		curlCommand = fmt.Sprintf(`curl -X POST %s -u %s:%s -H "Content-Type: application/json" -d '%s'`, queryUrl, grafanaAdminUser, grafanaAdminPassword, payloadBytes)
-		maxRetries := 5
-		for attempt := 1; attempt <= maxRetries; attempt++ {
-			t.Logf("Attempt %d to query datasource", attempt)
-			output, err = utils.ExecCmdInPod(grafanaPodName, "grafana", "grafana", curlCommand)
-			if err != nil {
-				t.Logf("Attempt  %d/%d Failed to execute kubectl command in grafana pod: %v", attempt, 5, err)
-				if attempt == maxRetries {
-					t.Fatalf("failed to execute kubectl command after %d attempts: %v", maxRetries, err)
-				}
-				// Exponential backoff: 1s, 2s, 4s, 8s, 16s
-				time.Sleep(time.Duration(1<<(attempt-1)) * time.Second)
-			}
-			t.Logf("Query datasource response: %s", output)
-			// Verify MarkLogic logs in Grafana using Loki and Fluent Bit
-			if strings.Contains(output, "Starting MarkLogic Server") {
-				t.Logf("Successfully found MarkLogic logs on attempt %d", attempt)
-			} else if attempt == maxRetries {
-				t.Fatalf("Failed to find MarkLogic logs in Grafana after %d attempts", maxRetries)
+		const maxAttempts = 5
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			result, queryErr := utils.ExecCmdInPod(grafanaPodName, "grafana", "grafana", curlCommand)
+			if queryErr != nil {
+				queryErr = errors.New("Grafana query command failed")
 			} else {
-				t.Logf("MarkLogic logs not found, retrying...")
-				time.Sleep(time.Duration(1<<(attempt-1)) * time.Second) // Exponential backoff
+				queryErr = utils.CheckGrafanaStartupLogs(result)
 			}
+			if queryErr == nil {
+				t.Logf("Found a MarkLogic startup log in Loki on attempt %d", attempt)
+				break
+			}
+			if attempt == maxAttempts {
+				t.Fatalf("No confirmed startup log after %d attempts: %v", attempt, queryErr)
+			}
+			t.Logf("Attempt %d: %v, retrying", attempt, queryErr)
+			time.Sleep(time.Second << (attempt - 1))
 		}
 
 		curlCommand = fmt.Sprintf(`curl -u %s:%s %s/api/dashboards/uid/%s`, grafanaAdminUser, grafanaAdminPassword, grafanaURL, dashboardUID)
@@ -532,32 +496,6 @@ func TestMarklogicCluster(t *testing.T) {
 			return ctx
 		})
 	}
-
-	// Using feature.Teardown to clean up
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		client := c.Client()
-		if err := client.Resources(mlNamespace).Delete(ctx, marklogiccluster); err != nil {
-			if !apierrors.IsNotFound(err) {
-				t.Fatalf("Failed to delete MarklogicCluster: %s", err)
-			}
-		}
-		if err := client.Resources().Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "grafana"}}); err != nil {
-			if !apierrors.IsNotFound(err) {
-				t.Fatalf("Failed to delete namespace: %s", err)
-			}
-		}
-		if err := client.Resources().Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "loki"}}); err != nil {
-			if !apierrors.IsNotFound(err) {
-				t.Fatalf("Failed to delete namespace: %s", err)
-			}
-		}
-		if err := client.Resources().Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: mlNamespace}}); err != nil {
-			if !apierrors.IsNotFound(err) {
-				t.Fatalf("Failed to delete test namespace: %s", err)
-			}
-		}
-		return ctx
-	})
 
 	// submit the feature to be tested
 	testEnv.Test(t, feature.Feature())

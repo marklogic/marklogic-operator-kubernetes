@@ -4,153 +4,26 @@ package k8sutil
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"sort"
+	"fmt"
+	"maps"
+	"slices"
 
-	"github.com/cisco-open/k8s-objectmatcher/patch"
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
-	"github.com/marklogic/marklogic-operator-kubernetes/pkg/result"
+	"github.com/marklogic/marklogic-operator-kubernetes/pkg/haproxyreload"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
-
-func (cc *ClusterContext) ReconcileHAProxy() result.ReconcileResult {
-	logger := cc.ReqLogger
-	client := cc.Client
-	cr := cc.MarklogicCluster
-
-	logger.Info("Reconciling HAProxy Config")
-
-	labels := cc.GetHAProxyLabels(cr.GetObjectMeta().GetName())
-	annotations := cc.GetClusterAnnotations()
-	configMapName := "marklogic-haproxy"
-	objectMeta := generateObjectMeta(configMapName, cr.Namespace, labels, annotations)
-	nsName := types.NamespacedName{Name: objectMeta.Name, Namespace: objectMeta.Namespace}
-	svcName := types.NamespacedName{Name: "marklogic-haproxy", Namespace: cr.Namespace}
-	configmap := &corev1.ConfigMap{}
-	haproxyService := &corev1.Service{}
-	err := client.Get(cc.Ctx, nsName, configmap)
-	data := generateHAProxyConfigMapData(cc.Ctx, cc.MarklogicCluster)
-	configMapDef := generateHAProxyConfigMap(objectMeta, marklogicClusterAsOwner(cr), data)
-	haproxyDeploymentDef := cc.createHAProxyDeploymentDef(objectMeta)
-	haproxyServiceDef := cc.generateHaproxyServiceDef(objectMeta)
-	configmapHash := calculateHash(configMapDef.Data)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			logger.Info("HAProxy ConfigMap is not found, creating a new one")
-			if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(configMapDef); err != nil {
-				logger.Error(err, "Failed to set last applied annotation for HAProxy ConfigMap")
-			}
-			err = cc.createConfigMapForCC(configMapDef)
-			if err != nil {
-				logger.Info("HAProxy configmap creation is failed")
-				return result.Error(err)
-			}
-			logger.Info("HAProxy configmap creation is successful")
-			err = cc.createHAProxyDeployment(haproxyDeploymentDef)
-			if err != nil {
-				logger.Info("HAProxy Deployment creation is failed")
-				return result.Error(err)
-			}
-			if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(haproxyServiceDef); err != nil {
-				logger.Error(err, "Failed to set last applied annotation for HAProxy Service")
-			}
-			err = cc.createHAProxyService(haproxyServiceDef)
-			if err != nil {
-				logger.Info("HAProxy Service creation is failed")
-				return result.Error(err)
-			}
-			logger.Info("HAProxy Deployed is successful")
-			return result.Continue()
-		} else {
-			logger.Error(err, "HAProxy configmap creation is failed")
-			return result.Error(err)
-		}
-	}
-	logger.Info("HAProxy ConfigMap is found", "configmap:", configmap)
-	patchDiff, err := patch.DefaultPatchMaker.Calculate(configmap, configMapDef,
-		patch.IgnoreStatusFields(),
-		patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
-		patch.IgnoreField("kind"))
-	if err != nil {
-		logger.Error(err, "Error calculating patch for HAProxy configmap")
-		return result.Error(err)
-	}
-	if !patchDiff.IsEmpty() {
-		logger.Info("MarkLogic HAProxy Config spec is different from previous spec, updating the HAProxy ConfigMap")
-		configmap.Data = configMapDef.Data
-		if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(configmap); err != nil {
-			logger.Error(err, "Failed to set last applied annotation for HAProxy ConfigMap")
-		}
-		err := cc.Client.Update(cc.Ctx, configmap)
-		if err != nil {
-			logger.Error(err, "Error updating MarkLogic HAProxy ConfigMap")
-			return result.Error(err)
-		}
-	}
-	err = client.Get(cc.Ctx, svcName, haproxyService)
-	if err != nil {
-		logger.Error(err, "Failed to get HAProxy service")
-		return result.Error(err)
-	}
-	patchDiff, err = patch.DefaultPatchMaker.Calculate(haproxyService, haproxyServiceDef,
-		patch.IgnoreStatusFields(),
-		patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
-		patch.IgnoreField("kind"))
-	if err != nil {
-		logger.Error(err, "Error calculating patch for HAProxy service")
-		return result.Error(err)
-	}
-	if !patchDiff.IsEmpty() {
-		logger.Info("HAProxy spec is different from the previous spec, updating the haproxy service")
-		haproxyService.Spec = haproxyServiceDef.Spec
-		haproxyService.ObjectMeta.Labels = haproxyServiceDef.ObjectMeta.Labels
-		haproxyService.ObjectMeta.Annotations = haproxyServiceDef.ObjectMeta.Annotations
-		err := cc.Client.Update(cc.Ctx, haproxyService)
-		if err != nil {
-			logger.Error(err, "Error updating HAProxy service")
-			return result.Error(err)
-		}
-	}
-
-	haproxyDeployment := &appsv1.Deployment{}
-	deployName := types.NamespacedName{Name: "marklogic-haproxy", Namespace: cr.Namespace}
-	err = client.Get(cc.Ctx, deployName, haproxyDeployment)
-	if err != nil {
-		logger.Error(err, "Failed to get HAProxy Deployment")
-		return result.Error(err)
-	}
-	patchDiff, err = patch.DefaultPatchMaker.Calculate(haproxyDeployment, haproxyDeploymentDef,
-		patch.IgnoreStatusFields(),
-		patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
-		patch.IgnoreField("kind"))
-	if err != nil {
-		logger.Error(err, "Failed to calculate HAProxy Deployment patch")
-		return result.Error(err)
-	}
-	if haproxyDeploymentDef.Spec.Template.Annotations == nil {
-		haproxyDeploymentDef.Spec.Template.Annotations = make(map[string]string)
-	}
-	if haproxyDeployment.Spec.Template.Annotations["configmap-hash"] != configmapHash || !patchDiff.IsEmpty() {
-		logger.Info("HAProxy Deployment is different from the HAProxy ConfigMap, updating the Deployment")
-		haproxyDeploymentDef.Spec.Template.Annotations["configmap-hash"] = configmapHash
-		err := client.Update(cc.Ctx, haproxyDeploymentDef)
-		if err != nil {
-			logger.Error(err, "Error updating HAProxy Deployment")
-			return result.Error(err)
-		}
-	}
-	return result.Continue()
-}
 
 // generateHAProxyData generates the HAProxy Config Data
 func generateHAProxyConfigMapData(ctx context.Context, cr *marklogicv1.MarklogicCluster) map[string]string {
+	return generateHAProxyConfigMapDataExcluding(ctx, cr, map[string]map[int]bool{})
+}
+
+func generateHAProxyConfigMapDataExcluding(ctx context.Context, cr *marklogicv1.MarklogicCluster, excluded map[string]map[int]bool) map[string]string {
 	var result string
 	// HAProxy Config Data
 	haProxyData := make(map[string]string)
@@ -159,9 +32,12 @@ global
   log stdout format raw local0
   maxconn 1024
 `
+	haProxyData["haproxy.cfg"] += "  stats socket " + haproxyreload.RuntimeDir + "/worker.sock mode 600 level admin expose-fd listeners\n"
+	haProxyData["haproxy.cfg"] += "  server-state-file " + haproxyreload.RuntimeDir + "/" + haproxyreload.ServerStateFile + "\n"
 	baseConfig := `
 defaults
   log global
+  load-server-state-from-file global
   option forwardfor
   timeout client {{ $.ClientTimeout}}s
   timeout connect {{ $.ConnectTimeout}}s
@@ -204,6 +80,7 @@ resolvers dns
 	haProxyData["haproxy.cfg"] += result + "\n"
 
 	haproxyConfig := generateHAProxyConfig(ctx, cr)
+	haproxyConfig.Excluded = excluded
 
 	haProxyData["haproxy.cfg"] += generateFrontendConfig(cr, haproxyConfig) + "\n"
 	haProxyData["haproxy.cfg"] += generateBackendConfig(cr, haproxyConfig) + "\n"
@@ -217,6 +94,17 @@ resolvers dns
 	return haProxyData
 }
 
+// haproxyContainerResources applies spec.haproxy.resources; without requests or limits the
+// HAProxy container keeps the default 250m CPU / 128Mi memory requests.
+func haproxyContainerResources(spec corev1.ResourceRequirements) corev1.ResourceRequirements {
+	if len(spec.Requests) == 0 && len(spec.Limits) == 0 {
+		return corev1.ResourceRequirements{Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("250m"), corev1.ResourceMemory: resource.MustParse("128Mi"),
+		}}
+	}
+	return corev1.ResourceRequirements{Requests: spec.Requests.DeepCopy(), Limits: spec.Limits.DeepCopy()}
+}
+
 func (cc *ClusterContext) createHAProxyDeploymentDef(meta metav1.ObjectMeta) *appsv1.Deployment {
 	cr := cc.MarklogicCluster
 	selectorLabels := getHAProxySelectorLabels(cr.GetObjectMeta().GetName())
@@ -224,10 +112,11 @@ func (cc *ClusterContext) createHAProxyDeploymentDef(meta metav1.ObjectMeta) *ap
 	defaultMode := int32(420)
 	deploymentDef := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        "marklogic-haproxy",
-			Namespace:   cc.Request.Namespace,
-			Labels:      meta.Labels,
-			Annotations: meta.Annotations,
+			Name:      "marklogic-haproxy",
+			Namespace: cc.Request.Namespace,
+			Labels:    meta.Labels,
+			// The Deployment annotator mutates this map in place.
+			Annotations: maps.Clone(meta.Annotations),
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &cr.Spec.HAProxy.ReplicaCount,
@@ -237,9 +126,6 @@ func (cc *ClusterContext) createHAProxyDeploymentDef(meta metav1.ObjectMeta) *ap
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: meta.Labels,
-					Annotations: map[string]string{
-						"configmap-hash": calculateHash(generateHAProxyConfigMapData(cc.Ctx, cr)),
-					},
 				},
 				Spec: corev1.PodSpec{
 					SecurityContext: getHAProxyPodSecurityContextOrDefault(cr.Spec.HAProxy.PodSecurityContext),
@@ -248,12 +134,7 @@ func (cc *ClusterContext) createHAProxyDeploymentDef(meta metav1.ObjectMeta) *ap
 							Name:            "haproxy",
 							Image:           cr.Spec.HAProxy.Image,
 							SecurityContext: getHAProxyContainerSecurityContextOrDefault(cr.Spec.HAProxy.ContainerSecurityContext),
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{
-									"cpu":    resource.MustParse("250m"),
-									"memory": resource.MustParse("128Mi"),
-								},
-							},
+							Resources:       haproxyContainerResources(cr.Spec.HAProxy.Resources),
 							VolumeMounts: []corev1.VolumeMount{
 								{
 									Name:      "haproxy-config",
@@ -293,6 +174,10 @@ func (cc *ClusterContext) createHAProxyDeploymentDef(meta metav1.ObjectMeta) *ap
 			VolumeSource: corev1.VolumeSource{
 				Secret: &corev1.SecretVolumeSource{
 					SecretName: cr.Spec.HAProxy.Tls.SecretName,
+					Items: []corev1.KeyToPath{{
+						Key:  cr.Spec.HAProxy.Tls.CertFileName,
+						Path: cr.Spec.HAProxy.Tls.SecretName + "/" + cr.Spec.HAProxy.Tls.CertFileName,
+					}},
 				},
 			},
 		})
@@ -305,80 +190,91 @@ func (cc *ClusterContext) createHAProxyDeploymentDef(meta metav1.ObjectMeta) *ap
 			},
 		)
 	}
+	if cr.Spec.HAProxy.Tolerations != nil && len(cr.Spec.HAProxy.Tolerations) > 0 {
+		deploymentDef.Spec.Template.Spec.Tolerations = cr.Spec.HAProxy.Tolerations
+	}
 	AddOwnerRefToObject(deploymentDef, ownerDef)
 	return deploymentDef
 }
 
-// createHAproxy Deployment
-func (cc *ClusterContext) createHAProxyDeployment(deploymentDef *appsv1.Deployment) error {
-	logger := cc.ReqLogger
-	logger.Info("Creating HAProxy Deployment")
-	client := cc.Client
-	err := client.Create(cc.Ctx, deploymentDef)
-	if err != nil {
-		logger.Error(err, "HAProxy Deployment creation failed")
-		return err
+// The Service targets HAProxy's bind ports. Only HAProxy uses the app server
+// and TCP targetPorts when opening connections to MarkLogic.
+func haproxyServicePorts(proxy *marklogicv1.HAProxy, config *HAProxyConfig) ([]corev1.ServicePort, error) {
+	if config.pathError != nil {
+		return nil, config.pathError
 	}
-	logger.Info("HAProxy Deployment creation is successful")
-	return nil
-}
-
-func (cc *ClusterContext) generateHaproxyServiceDef(meta metav1.ObjectMeta) *corev1.Service {
-	cr := cc.MarklogicCluster
-	defaultPort := []corev1.ServicePort{
-		{
-			Name:       "qconsole",
-			Port:       8000,
-			TargetPort: intstr.FromInt(int(8000)),
-			Protocol:   corev1.ProtocolTCP,
-		},
-		{
-			Name:       "admin",
-			Port:       8001,
-			TargetPort: intstr.FromInt(int(8001)),
-			Protocol:   corev1.ProtocolTCP,
-		},
-		{
-			Name:       "manage",
-			Port:       8002,
-			TargetPort: intstr.FromInt(int(8002)),
-			Protocol:   corev1.ProtocolTCP,
-		},
+	if len(config.BackendConfigMap) == 0 && len(config.TCPConfigMap) == 0 && !proxy.Stats.Enabled {
+		return nil, fmt.Errorf("spec.haproxy has no enabled listeners")
 	}
-	servicePort := []corev1.ServicePort{}
-
-	if *cr.Spec.HAProxy.PathBasedRouting {
-		servicePort = []corev1.ServicePort{
-			{
-				Name:       "frontend",
-				Port:       cr.Spec.HAProxy.FrontendPort,
-				TargetPort: intstr.FromInt(int(cr.Spec.HAProxy.FrontendPort)),
-				Protocol:   corev1.ProtocolTCP,
-			},
+	var ports []corev1.ServicePort
+	usedNames := map[string]bool{}
+	add := func(name string, port int32) {
+		if usedNames[name] || len(validation.IsDNS1123Label(name)) != 0 ||
+			(name == "stats" && proxy.Stats.Enabled && port != proxy.Stats.Port) ||
+			(name == "frontend" && config.IsPathBased && port != proxy.FrontendPort) {
+			name = ""
 		}
+		usedNames[name] = true
+		ports = append(ports, corev1.ServicePort{
+			Name: name, Port: port, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt32(port),
+		})
+	}
+	// Keep the order and names of cluster ports that are still listening.
+	// The first port is also used for Kubernetes' SERVICE_PORT env variable.
+	frontends := maps.Clone(config.FrontEndConfigMap)
+	clusterPath := config.IsPathBased && proxy.PathBasedRouting != nil && *proxy.PathBasedRouting
+	if clusterPath {
+		add("frontend", proxy.FrontendPort)
 	} else {
-		if len(cr.Spec.HAProxy.AppServers) == 0 {
-			servicePort = append(servicePort, defaultPort...)
-		} else {
-			for _, appServer := range cr.Spec.HAProxy.AppServers {
-				port := corev1.ServicePort{
-					Name: appServer.Name,
-					Port: appServer.Port,
-				}
-				if appServer.TargetPort != 0 {
-					port.TargetPort = intstr.FromInt(int(appServer.TargetPort))
-				} else {
-					port.TargetPort = intstr.FromInt(int(appServer.Port))
-				}
-				servicePort = append(servicePort, port)
+		for _, app := range proxy.AppServers {
+			key := listenerKey(app.Port, app.TargetPort)
+			if _, present := frontends[key]; present {
+				add(app.Name, app.Port)
+				delete(frontends, key)
 			}
 		}
 	}
-	if cr.Spec.HAProxy.Stats.Enabled {
-		servicePort = append(servicePort, corev1.ServicePort{
-			Name: "stats",
-			Port: cr.Spec.HAProxy.Stats.Port,
-		})
+	if proxy.Stats.Enabled {
+		add("stats", proxy.Stats.Port)
+	}
+	if config.IsPathBased && !clusterPath {
+		add("frontend", proxy.FrontendPort)
+	}
+	// Groups sharing a listener have one frontend/listen section. Each one
+	// needs only a single Service port, regardless of the number of backends.
+	for _, key := range slices.Sorted(maps.Keys(frontends)) {
+		frontend := frontends[key]
+		add(frontend.PortName, int32(frontend.Port))
+	}
+	for _, key := range slices.Sorted(maps.Keys(config.TCPConfigMap)) {
+		listener := config.TCPConfigMap[key][0]
+		add(listener.PortName, int32(listener.Port))
+	}
+	bound := map[int32]bool{}
+	for i := range ports {
+		p := &ports[i]
+		if p.Port < 1 || p.Port > 65535 || bound[p.Port] {
+			return nil, fmt.Errorf("spec.haproxy has an invalid or conflicting listener on port %d", p.Port)
+		}
+		bound[p.Port] = true
+		// Reserve valid user names before assigning names to anonymous,
+		// invalid or duplicate entries. Multi-port Services require unique names.
+		if p.Name == "" {
+			p.Name = fmt.Sprintf("port-%d", p.Port)
+			for suffix := 2; usedNames[p.Name]; suffix++ {
+				p.Name = fmt.Sprintf("port-%d-%d", p.Port, suffix)
+			}
+			usedNames[p.Name] = true
+		}
+	}
+	return ports, nil
+}
+
+func (cc *ClusterContext) generateHaproxyServiceDef(meta metav1.ObjectMeta) (*corev1.Service, error) {
+	cr := cc.MarklogicCluster
+	servicePort, err := haproxyServicePorts(cr.Spec.HAProxy, generateHAProxyConfig(cc.Ctx, cr))
+	if err != nil {
+		return nil, err
 	}
 	selectorLabels := getHAProxySelectorLabels(cr.GetObjectMeta().GetName())
 	serviceDef := &corev1.Service{
@@ -394,23 +290,7 @@ func (cc *ClusterContext) generateHaproxyServiceDef(meta metav1.ObjectMeta) *cor
 			Type:     corev1.ServiceTypeClusterIP,
 		},
 	}
-	return serviceDef
-}
-
-func (cc *ClusterContext) createHAProxyService(serviceDef *corev1.Service) error {
-	logger := cc.ReqLogger
-	logger.Info("Creating HAProxy Service")
-	cr := cc.MarklogicCluster
-	ownerDef := marklogicClusterAsOwner(cr)
-	client := cc.Client
-	AddOwnerRefToObject(serviceDef, ownerDef)
-	err := client.Create(cc.Ctx, serviceDef)
-	if err != nil {
-		logger.Error(err, "HAProxy Service creation failed")
-		return err
-	}
-	logger.Info("HAProxy Service creation is successful")
-	return nil
+	return serviceDef, nil
 }
 
 func generateHAProxyConfigMap(objectMeta metav1.ObjectMeta, owner metav1.OwnerReference, data map[string]string) *corev1.ConfigMap {
@@ -427,27 +307,4 @@ func generateHAProxyConfigMap(objectMeta metav1.ObjectMeta, owner metav1.OwnerRe
 		},
 		Data: data,
 	}
-}
-
-func calculateHash(data map[string]string) string {
-	// Create a slice to hold the sorted keys
-	keys := make([]string, 0, len(data))
-	for k := range data {
-		keys = append(keys, k)
-	}
-
-	// Sort the keys to ensure consistent ordering
-	sort.Strings(keys)
-
-	// Create a SHA256 hash
-	hash := sha256.New()
-
-	// Iterate over the sorted keys and write key-value pairs to the hash
-	for _, k := range keys {
-		_, _ = hash.Write([]byte(k))
-		_, _ = hash.Write([]byte(data[k]))
-	}
-
-	// Get the final hash and convert to hexadecimal string
-	return hex.EncodeToString(hash.Sum(nil))
 }

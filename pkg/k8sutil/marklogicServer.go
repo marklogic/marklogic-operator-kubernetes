@@ -12,6 +12,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -40,6 +41,7 @@ type MarkLogicGroupParameters struct {
 	UpdateStrategy                 appsv1.StatefulSetUpdateStrategyType
 	Affinity                       *corev1.Affinity
 	NodeSelector                   map[string]string
+	Tolerations                    []corev1.Toleration
 	TopologySpreadConstraints      []corev1.TopologySpreadConstraint
 	HugePages                      *marklogicv1.HugePages
 	LivenessProbe                  marklogicv1.ContainerProbe
@@ -72,6 +74,7 @@ type MarkLogicClusterParameters struct {
 	License                        *marklogicv1.License
 	Affinity                       *corev1.Affinity
 	NodeSelector                   map[string]string
+	Tolerations                    []corev1.Toleration
 	TopologySpreadConstraints      []corev1.TopologySpreadConstraint
 	PriorityClassName              string
 	EnableConverters               bool
@@ -152,7 +155,8 @@ func (cc *ClusterContext) GenerateMarkLogicGroupDef(cr *marklogicv1.MarklogicClu
 			UpdateStrategy:                 params.UpdateStrategy,
 			Affinity:                       params.Affinity,
 			NodeSelector:                   params.NodeSelector,
-			Persistence:                    params.Persistence,
+			Tolerations:                    params.Tolerations,
+			Persistence:                    params.Persistence.DeepCopy(),
 			Service:                        params.Service,
 			LivenessProbe:                  params.LivenessProbe,
 			ReadinessProbe:                 params.ReadinessProbe,
@@ -208,15 +212,41 @@ func (cc *ClusterContext) ReconsileMarklogicCluster() (reconcile.Result, error) 
 				return result.Error(err).Output()
 			}
 		} else {
+			// Two clusters declaring the same group name in one namespace would otherwise overwrite
+			// each other's child on every reconcile. A same-named parent may still re-adopt it.
+			if owner := metav1.GetControllerOf(currentMlg); owner != nil && owner.UID != cr.UID &&
+				(owner.Kind != "MarklogicCluster" || owner.Name != cr.Name) {
+				err := fmt.Errorf("MarklogicGroup %s/%s is controlled by %s %s; group names must be unique within a namespace", namespace, name, owner.Kind, owner.Name)
+				logger.Error(err, "MarkLogicGroup is owned by another resource")
+				return result.Error(err).Output()
+			}
 			if err := immutableMarklogicGroupSpecMismatch(currentMlg, markLogicGroupDef); err != nil {
 				logger.Error(err, "Existing MarkLogicGroup cannot be reconciled to desired immutable spec")
 				return result.Error(err).Output()
+			}
+			if markLogicGroupDef.Spec.IsDynamic && dynamicAutoscalingEnabled(markLogicGroupDef.Spec.Dynamic) {
+				if !metav1.IsControlledBy(currentMlg, cr) || currentMlg.DeletionTimestamp != nil {
+					return result.Error(fmt.Errorf("cannot preserve autoscaled replicas for unverified group %s/%s", namespace, name)).Output()
+				}
+				markLogicGroupDef.Spec.Replicas = currentMlg.Spec.Replicas
+			}
+			// Retry tokens are set directly on the child group and must survive parent updates.
+			for _, annotation := range []string{volumeAttributesClassAdmissionRetryAnnotation, DynamicDrainRetryAnnotation} {
+				if token, exists := currentMlg.Annotations[annotation]; exists {
+					if _, requested := markLogicGroupDef.Annotations[annotation]; !requested {
+						if markLogicGroupDef.Annotations == nil {
+							markLogicGroupDef.Annotations = map[string]string{}
+						}
+						markLogicGroupDef.Annotations[annotation] = token
+					}
+				}
 			}
 
 			patchDiff, err := patch.DefaultPatchMaker.Calculate(currentMlg, markLogicGroupDef,
 				patch.IgnoreStatusFields(),
 				patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
-				patch.IgnoreField("kind"))
+				patch.IgnoreField("kind"),
+				patch.IgnoreField("apiVersion"))
 
 			if err != nil {
 				logger.Error(err, "Error calculating patch")
@@ -227,10 +257,14 @@ func (cc *ClusterContext) ReconsileMarklogicCluster() (reconcile.Result, error) 
 				// currentMlg.Spec = markLogicGroupDef.Spec
 				// currentMlg.ObjectMeta.Labels = markLogicGroupDef.ObjectMeta.Labels
 				// currentMlg.ObjectMeta.Annotations = markLogicGroupDef.ObjectMeta.Annotations
-				markLogicGroupDef.ObjectMeta.ResourceVersion = currentMlg.ObjectMeta.ResourceVersion
+				// The last-applied annotation must not record the resourceVersion, or every later
+				// comparison differs and the group is updated on every reconcile.
 				if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(markLogicGroupDef); err != nil {
 					logger.Error(err, "Failed to set last applied annotation")
 				}
+				markLogicGroupDef.ObjectMeta.ResourceVersion = currentMlg.ObjectMeta.ResourceVersion
+				// A full update would otherwise drop the finalizers that the group controller owns.
+				markLogicGroupDef.ObjectMeta.Finalizers = currentMlg.ObjectMeta.Finalizers
 				err := cc.Client.Update(cc.Ctx, markLogicGroupDef)
 				if err != nil {
 					logger.Error(err, "Error updating MarklogicGroup")
@@ -269,6 +303,7 @@ func generateMarkLogicClusterParams(cr *marklogicv1.MarklogicCluster) *MarkLogic
 		Persistence:                    cr.Spec.Persistence,
 		Affinity:                       cr.Spec.Affinity,
 		NodeSelector:                   cr.Spec.NodeSelector,
+		Tolerations:                    cr.Spec.Tolerations,
 		TopologySpreadConstraints:      cr.Spec.TopologySpreadConstraints,
 		PriorityClassName:              cr.Spec.PriorityClassName,
 		License:                        cr.Spec.License,
@@ -324,6 +359,7 @@ func generateMarkLogicGroupParams(cr *marklogicv1.MarklogicCluster, index int, c
 		ClusterDomain:                  clusterParams.ClusterDomain,
 		Affinity:                       clusterParams.Affinity,
 		NodeSelector:                   clusterParams.NodeSelector,
+		Tolerations:                    clusterParams.Tolerations,
 		TopologySpreadConstraints:      clusterParams.TopologySpreadConstraints,
 		HugePages:                      clusterParams.HugePages,
 		LivenessProbe:                  clusterParams.LivenessProbe,
@@ -381,6 +417,9 @@ func generateMarkLogicGroupParams(cr *marklogicv1.MarklogicCluster, index int, c
 	}
 	if cr.Spec.MarkLogicGroups[index].NodeSelector != nil {
 		markLogicGroupParameters.NodeSelector = cr.Spec.MarkLogicGroups[index].NodeSelector
+	}
+	if cr.Spec.MarkLogicGroups[index].Tolerations != nil {
+		markLogicGroupParameters.Tolerations = cr.Spec.MarkLogicGroups[index].Tolerations
 	}
 	if cr.Spec.MarkLogicGroups[index].TopologySpreadConstraints != nil {
 		markLogicGroupParameters.TopologySpreadConstraints = cr.Spec.MarkLogicGroups[index].TopologySpreadConstraints

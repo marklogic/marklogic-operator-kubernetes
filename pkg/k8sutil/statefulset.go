@@ -5,6 +5,7 @@ package k8sutil
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/cisco-open/k8s-objectmatcher/patch"
@@ -12,6 +13,7 @@ import (
 	"github.com/marklogic/marklogic-operator-kubernetes/pkg/result"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,6 +38,7 @@ type statefulSetParameters struct {
 	AdditionalVolumeClaimTemplates *[]corev1.PersistentVolumeClaim
 	ServiceAccountName             string
 	AutomountServiceAccountToken   *bool
+	Tolerations                    []corev1.Toleration
 }
 
 type containerParameters struct {
@@ -76,15 +79,35 @@ func (oc *OperatorContext) ReconcileStatefulset() (reconcile.Result, error) {
 	}
 	groupLabels["app.kubernetes.io/instance"] = cr.Spec.Name
 	groupLabels["app.kubernetes.io/component"] = getMarkLogicComponentLabel(cr.Spec.IsDynamic)
-	groupAnnotations := cr.GetAnnotations()
+	groupAnnotations := propagatedAnnotations(cr.GetAnnotations())
 	delete(groupAnnotations, "banzaicloud.com/last-applied")
 	objectMeta := generateObjectMeta(cr.Spec.Name, cr.Namespace, groupLabels, groupAnnotations)
 	currentSts, err := oc.GetStatefulSet(cr.Namespace, objectMeta.Name)
 	containerParams := generateContainerParams(cr)
 	statefulSetParams := generateStatefulSetsParams(cr)
 	statefulSetDef := generateStatefulSetsDef(objectMeta, statefulSetParams, marklogicServerAsOwner(cr), containerParams)
+	validation, statusErr := oc.validateVolumeAttributesClassTemplates(statefulSetDef.Spec.VolumeClaimTemplates)
+	if statusErr != nil {
+		return result.Error(statusErr).Output()
+	}
+	for index := range statefulSetDef.Spec.VolumeClaimTemplates {
+		if volumeAttributesClassProvisioningFallback(validation.templates[index]) {
+			statefulSetDef.Spec.VolumeClaimTemplates[index].Spec.VolumeAttributesClassName = nil
+		}
+	}
+	validationErr := validation.blocking
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			if validationErr != nil {
+				if !applyStatefulSetRecovery(cr, statefulSetDef) {
+					return result.RequeueSoon(30).Output()
+				}
+				message := fmt.Sprintf("Recreating StatefulSet for resize recovery with its last verified VolumeAttributesClass selections; the desired selection remains invalid: %v", validationErr)
+				logger.Info("WARNING: " + message)
+				if oc.Recorder != nil {
+					oc.Recorder.Event(cr, corev1.EventTypeWarning, "StatefulSetRecoveredWithPreviousVAC", message)
+				}
+			}
 			err := oc.createStatefulSet(statefulSetDef, cr)
 			if err != nil {
 				logger.Error(err, "Failed to create statefulSet")
@@ -97,19 +120,52 @@ func (oc *OperatorContext) ReconcileStatefulset() (reconcile.Result, error) {
 		return result.Error(err).Output()
 	}
 
+	if err := validateClaimTemplateChanges(currentSts.Spec.VolumeClaimTemplates, statefulSetDef.Spec.VolumeClaimTemplates); err != nil {
+		logger.Error(err, "Unsupported PVC claim-template change")
+		if oc.Recorder != nil {
+			oc.Recorder.Event(cr, corev1.EventTypeWarning, "UnsupportedClaimTemplateChange", err.Error())
+		}
+		return result.Error(err).Output()
+	}
+	reconcileResult := result.Done()
+	prepared := true
+	var preparationErr error
+	if validationErr == nil {
+		preparationErr = oc.ensureScaleUpDataPVCs(cr, currentSts, statefulSetDef.Spec.VolumeClaimTemplates)
+	} else if statefulSetDef.Spec.Replicas != nil && currentSts.Spec.Replicas != nil && *statefulSetDef.Spec.Replicas > *currentSts.Spec.Replicas {
+		prepared, preparationErr = oc.scaleUpPVCsAlreadyPrepared(cr, currentSts, statefulSetDef.Spec.VolumeClaimTemplates)
+	}
+	if preparationErr != nil || !prepared {
+		if cr.UID == "" || currentSts.UID == "" || currentSts.DeletionTimestamp != nil || !metav1.IsControlledBy(currentSts, cr) {
+			if preparationErr == nil {
+				preparationErr = fmt.Errorf("cannot prepare scale-up PVCs for an unverified or terminating StatefulSet")
+			}
+			return result.Error(preparationErr).Output()
+		}
+		statefulSetDef.Spec.Replicas = currentSts.Spec.Replicas
+		reconcileResult = result.RequeueSoon(30)
+		if preparationErr != nil {
+			logger.Error(preparationErr, "Cannot prepare data PVCs for scale-up; holding replicas at the live count")
+			if oc.Recorder != nil {
+				oc.Recorder.Eventf(cr, corev1.EventTypeWarning, "ScaleUpPVCPreparationFailed", "Scale-up held at %d replicas: %v", *currentSts.Spec.Replicas, preparationErr)
+			}
+		}
+	}
+	statefulSetDef.Spec.Ordinals = currentSts.Spec.Ordinals.DeepCopy()
+	statefulSetDef.Spec.PersistentVolumeClaimRetentionPolicy = currentSts.Spec.PersistentVolumeClaimRetentionPolicy.DeepCopy()
+	statefulSetDef.Spec.VolumeClaimTemplates = currentSts.Spec.DeepCopy().VolumeClaimTemplates
+
 	patchDiff, err := patch.DefaultPatchMaker.Calculate(currentSts, statefulSetDef,
 		patch.IgnoreStatusFields(),
 		patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
 		patch.IgnoreField("kind"))
-	if shouldDelayDynamicEmptyDirScaleDown(cr, currentSts) {
+	if holdDynamicStatefulSetReplicas(cr, currentSts) {
 		statefulSetDef.Spec.Replicas = currentSts.Spec.Replicas
 		patchDiff, err = patch.DefaultPatchMaker.Calculate(currentSts, statefulSetDef,
 			patch.IgnoreStatusFields(),
 			patch.IgnoreVolumeClaimTemplateTypeMetaAndStatus(),
 			patch.IgnoreField("kind"))
 	}
-	logger.Info("Patch Diff:", "Diff", patchDiff.String())
-	logger.Info("statefulSetDef Spec:", "Spec", statefulSetDef.Spec.Replicas)
 	if err != nil {
 		logger.Error(err, "Error calculating patch")
 		return result.Error(err).Output()
@@ -117,10 +173,11 @@ func (oc *OperatorContext) ReconcileStatefulset() (reconcile.Result, error) {
 
 	if !patchDiff.IsEmpty() {
 		logger.Info("MarkLogic statefulSet spec is different from the MarkLogicGroup spec, updating the statefulSet")
+		original := currentSts.DeepCopy()
 		currentSts.Spec = statefulSetDef.Spec
 		currentSts.ObjectMeta.Annotations = statefulSetDef.ObjectMeta.Annotations
 		currentSts.ObjectMeta.Labels = statefulSetDef.ObjectMeta.Labels
-		err := oc.Client.Update(oc.Ctx, currentSts)
+		err := oc.Client.Patch(oc.Ctx, currentSts, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
 		if err != nil {
 			logger.Error(err, "Error updating statefulSet")
 			return result.Error(err).Output()
@@ -131,22 +188,26 @@ func (oc *OperatorContext) ReconcileStatefulset() (reconcile.Result, error) {
 	logger.Info("Operator Status:", "Stage", cr.Status.Stage)
 	if cr.Status.Stage == "STS_CREATED" {
 		logger.Info("MarkLogic statefulSet created successfully, waiting for pods to be ready")
-		pods, err := GetPodsForStatefulSet(oc.Ctx, cr.Namespace, cr.Spec.Name)
+		pods := &corev1.PodList{}
+		err := oc.Client.List(oc.Ctx, pods, client.InNamespace(cr.Namespace), client.MatchingLabels{
+			"app.kubernetes.io/name":     "marklogic",
+			"app.kubernetes.io/instance": cr.Spec.Name,
+		})
 		if err != nil {
 			logger.Error(err, "Error getting pods for statefulset")
 		}
-		logger.Info("Pods in statefulSet: ", "Pods", pods)
+		logger.Info("Pods in statefulSet", "count", len(pods.Items))
 	}
 
 	patchClient := client.MergeFrom(oc.MarklogicGroup.DeepCopy())
 	updated := false
-	if currentSts.Status.ReadyReplicas == 0 || currentSts.Status.ReadyReplicas != currentSts.Status.Replicas {
+	if ready, reason, message := statefulSetReadiness(currentSts, cr.Spec.Replicas); !ready {
 		logger.Info("MarkLogic statefulSet is not ready, setting condition and requeue")
 		condition := metav1.Condition{
 			Type:    "Ready",
 			Status:  metav1.ConditionFalse,
-			Reason:  "MarkLogicGroupStatefulSetNotReady",
-			Message: "MarkLogicGroup statefulSet is not ready",
+			Reason:  reason,
+			Message: message,
 		}
 		updated = oc.setCondition(&condition)
 		if updated {
@@ -155,14 +216,14 @@ func (oc *OperatorContext) ReconcileStatefulset() (reconcile.Result, error) {
 				oc.ReqLogger.Error(err, "error updating the MarkLogic Operator Internal status")
 			}
 		}
-		return result.Done().Output()
+		return reconcileResult.Output()
 	} else {
 		logger.Info("MarkLogic statefulSet is ready, setting condition")
 		condition := metav1.Condition{
 			Type:    "Ready",
 			Status:  metav1.ConditionTrue,
-			Reason:  "MarkLogicGroupStatefulSetReady",
-			Message: "MarkLogicGroup statefulSet is ready",
+			Reason:  reason,
+			Message: message,
 		}
 		updated = oc.setCondition(&condition)
 	}
@@ -173,39 +234,296 @@ func (oc *OperatorContext) ReconcileStatefulset() (reconcile.Result, error) {
 		}
 	}
 
-	return result.Done().Output()
+	return reconcileResult.Output()
 }
 
-func shouldDelayDynamicEmptyDirScaleDown(cr *marklogicv1.MarklogicGroup, currentSts *appsv1.StatefulSet) bool {
-	if cr == nil || currentSts == nil || !cr.Spec.IsDynamic {
+const dataPVCGroupUIDAnnotation = "marklogic.progress.com/storage-group-uid"
+
+// statefulSetReadiness reports whether the StatefulSet has converged on its desired replica count.
+// A group scaled to zero is Ready once all pods are gone, matching Deployment availability semantics.
+// groupReplicas is the replica count requested on the group; a scale-up held back below it is not Ready.
+func statefulSetReadiness(sts *appsv1.StatefulSet, groupReplicas *int32) (ready bool, reason, message string) {
+	const (
+		notReadyReason = "MarkLogicGroupStatefulSetNotReady"
+		notReadyMsg    = "MarkLogicGroup statefulSet is not ready"
+	)
+	desired := int32(1)
+	if sts.Spec.Replicas != nil {
+		desired = *sts.Spec.Replicas
+	}
+	status := sts.Status
+	switch {
+	case status.ObservedGeneration < sts.Generation:
+		return false, notReadyReason, notReadyMsg
+	case groupReplicas != nil && *groupReplicas > desired:
+		return false, notReadyReason, notReadyMsg
+	case desired == 0 && status.Replicas == 0:
+		return true, "MarkLogicGroupScaledToZero", "MarkLogicGroup statefulSet is scaled to zero"
+	case desired == 0, status.Replicas != desired, status.ReadyReplicas != desired:
+		return false, notReadyReason, notReadyMsg
+	}
+	return true, "MarkLogicGroupStatefulSetReady", "MarkLogicGroup statefulSet is ready"
+}
+
+func validateClaimTemplateChanges(current, desired []corev1.PersistentVolumeClaim) error {
+	if len(current) != len(desired) {
+		return fmt.Errorf("StatefulSet claim templates are immutable: adding or removing templates requires an explicit storage migration")
+	}
+	currentByName := make(map[string]corev1.PersistentVolumeClaim, len(current))
+	for _, template := range current {
+		currentByName[template.Name] = template
+	}
+	for _, template := range desired {
+		previous, found := currentByName[template.Name]
+		if !found {
+			return fmt.Errorf("PVC template %q is new or renamed; StatefulSet claim templates are immutable and require an explicit storage migration", template.Name)
+		}
+		delete(currentByName, template.Name)
+		if !apiequality.Semantic.DeepEqual(claimTemplateSpecForComparison(previous.Spec), claimTemplateSpecForComparison(template.Spec)) {
+			return fmt.Errorf("PVC template %q has unsupported non-VAC spec changes; StatefulSet claim templates are immutable except for separately reconciled VAC and storage-size changes; revert the change or migrate storage explicitly", template.Name)
+		}
+		for key, value := range template.Labels {
+			if previousValue, exists := previous.Labels[key]; !exists || previousValue != value {
+				return fmt.Errorf("PVC template %q label %q differs from its immutable StatefulSet template; revert the change or migrate storage explicitly", template.Name, key)
+			}
+		}
+		for key, value := range template.Annotations {
+			if previousValue, exists := previous.Annotations[key]; !exists || previousValue != value {
+				return fmt.Errorf("PVC template %q annotation %q differs from its immutable StatefulSet template; revert the change or migrate storage explicitly", template.Name, key)
+			}
+		}
+	}
+	return nil
+}
+
+func claimTemplateSpecForComparison(spec corev1.PersistentVolumeClaimSpec) *corev1.PersistentVolumeClaimSpec {
+	normalized := spec.DeepCopy()
+	normalized.VolumeAttributesClassName = nil
+	if size, exists := normalized.Resources.Requests[corev1.ResourceStorage]; exists && size.Sign() > 0 {
+		normalized.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("1")
+	}
+	if len(normalized.Resources.Requests) == 0 {
+		normalized.Resources.Requests = nil
+	}
+	if len(normalized.Resources.Limits) == 0 {
+		normalized.Resources.Limits = nil
+	}
+	if normalized.VolumeMode == nil {
+		mode := corev1.PersistentVolumeFilesystem
+		normalized.VolumeMode = &mode
+	}
+	slices.Sort(normalized.AccessModes)
+	if normalized.DataSourceRef != nil {
+		if normalized.DataSourceRef.Namespace != nil && *normalized.DataSourceRef.Namespace == "" {
+			normalized.DataSourceRef.Namespace = nil
+		}
+		if normalized.DataSourceRef.APIGroup != nil && *normalized.DataSourceRef.APIGroup == "" {
+			normalized.DataSourceRef.APIGroup = nil
+		}
+	}
+	if normalized.DataSource != nil {
+		if normalized.DataSource.APIGroup != nil && *normalized.DataSource.APIGroup == "" {
+			normalized.DataSource.APIGroup = nil
+		}
+		source := &corev1.TypedObjectReference{
+			APIGroup: normalized.DataSource.APIGroup,
+			Kind:     normalized.DataSource.Kind,
+			Name:     normalized.DataSource.Name,
+		}
+		if normalized.DataSourceRef == nil {
+			normalized.DataSourceRef = source
+		}
+		if apiequality.Semantic.DeepEqual(normalized.DataSourceRef, source) {
+			normalized.DataSource = nil
+		}
+	}
+	return normalized
+}
+
+func (oc *OperatorContext) ensureScaleUpDataPVCs(cr *marklogicv1.MarklogicGroup, currentSts *appsv1.StatefulSet, templates []corev1.PersistentVolumeClaim) error {
+	if cr.Spec.Replicas == nil || currentSts.Spec.Replicas == nil || *cr.Spec.Replicas <= *currentSts.Spec.Replicas {
+		return nil
+	}
+	for _, template := range templates {
+		for _, liveTemplate := range currentSts.Spec.VolumeClaimTemplates {
+			if liveTemplate.Name != template.Name {
+				continue
+			}
+			liveClass, desiredClass := liveTemplate.Spec.VolumeAttributesClassName, template.Spec.VolumeAttributesClassName
+			if liveClass == nil && desiredClass == nil || liveClass != nil && desiredClass != nil && *liveClass == *desiredClass {
+				break
+			}
+			if cr.UID == "" || currentSts.DeletionTimestamp != nil {
+				return fmt.Errorf("cannot precreate PVCs without a group UID or for a terminating StatefulSet")
+			}
+			if !metav1.IsControlledBy(currentSts, cr) {
+				return fmt.Errorf("cannot precreate PVCs for a StatefulSet not controlled by this group")
+			}
+			start := int64(0)
+			if currentSts.Spec.Ordinals != nil {
+				start = int64(currentSts.Spec.Ordinals.Start)
+			}
+			for ordinal := start + int64(*currentSts.Spec.Replicas); ordinal < start+int64(*cr.Spec.Replicas); ordinal++ {
+				claim := template.DeepCopy()
+				claim.Name = fmt.Sprintf("%s-%s-%d", template.Name, currentSts.Name, ordinal)
+				claim.Namespace = currentSts.Namespace
+				if claim.Labels == nil {
+					claim.Labels = map[string]string{}
+				}
+				for key, value := range currentSts.Spec.Selector.MatchLabels {
+					claim.Labels[key] = value
+				}
+				if claim.Annotations == nil {
+					claim.Annotations = map[string]string{}
+				}
+				claim.Annotations[dataPVCGroupUIDAnnotation] = string(cr.UID)
+				if err := oc.Client.Create(oc.Ctx, claim); err != nil {
+					if !apierrors.IsAlreadyExists(err) {
+						return fmt.Errorf("create scale-up PVC %s: %w", claim.Name, err)
+					}
+					existing := &corev1.PersistentVolumeClaim{}
+					if err := oc.volumeAttributesClassReader().Get(oc.Ctx, client.ObjectKeyFromObject(claim), existing); err != nil {
+						return fmt.Errorf("read existing scale-up PVC %s: %w", claim.Name, err)
+					}
+					if err := verifyScaleUpPVC(cr, currentSts, &template, existing); err != nil {
+						return err
+					}
+				}
+			}
+			break
+		}
+	}
+	return nil
+}
+
+func verifyScaleUpPVC(cr *marklogicv1.MarklogicGroup, currentSts *appsv1.StatefulSet, template, existing *corev1.PersistentVolumeClaim) error {
+	verified := cr.UID != "" && existing.Annotations[dataPVCGroupUIDAnnotation] == string(cr.UID)
+	for _, owner := range existing.OwnerReferences {
+		if owner.Kind == "MarklogicGroup" && cr.UID != "" && owner.UID == cr.UID || owner.Kind == "StatefulSet" && currentSts.UID != "" && owner.UID == currentSts.UID {
+			verified = true
+		} else {
+			return fmt.Errorf("scale-up PVC %s has an unverified owner", existing.Name)
+		}
+	}
+	if !verified {
+		return fmt.Errorf("scale-up PVC %s has no verified group identity", existing.Name)
+	}
+	if existing.DeletionTimestamp != nil {
+		return fmt.Errorf("scale-up PVC %s is terminating", existing.Name)
+	}
+	if template.Spec.StorageClassName != nil && (existing.Spec.StorageClassName == nil || *existing.Spec.StorageClassName != *template.Spec.StorageClassName) {
+		return fmt.Errorf("scale-up PVC %s has a different StorageClass", existing.Name)
+	}
+	templateMode, existingMode := corev1.PersistentVolumeFilesystem, corev1.PersistentVolumeFilesystem
+	if template.Spec.VolumeMode != nil {
+		templateMode = *template.Spec.VolumeMode
+	}
+	if existing.Spec.VolumeMode != nil {
+		existingMode = *existing.Spec.VolumeMode
+	}
+	if templateMode != existingMode {
+		return fmt.Errorf("scale-up PVC %s has incompatible volume mode %s (required %s)", existing.Name, existingMode, templateMode)
+	}
+	for _, required := range template.Spec.AccessModes {
+		compatible := false
+		for _, available := range existing.Spec.AccessModes {
+			compatible = compatible || available == required
+		}
+		if !compatible {
+			return fmt.Errorf("scale-up PVC %s does not provide required access mode %s", existing.Name, required)
+		}
+	}
+	requiredSize := template.Spec.Resources.Requests[corev1.ResourceStorage]
+	availableSize := existing.Spec.Resources.Requests[corev1.ResourceStorage]
+	if capacity := existing.Status.Capacity[corev1.ResourceStorage]; existing.Status.Phase == corev1.ClaimBound && !capacity.IsZero() {
+		availableSize = capacity
+	}
+	if availableSize.Cmp(requiredSize) < 0 {
+		return fmt.Errorf("scale-up PVC %s has insufficient storage %s (required %s); expand the retained claim before reuse", existing.Name, availableSize.String(), requiredSize.String())
+	}
+	return nil
+}
+
+func (oc *OperatorContext) scaleUpPVCsAlreadyPrepared(cr *marklogicv1.MarklogicGroup, currentSts *appsv1.StatefulSet, templates []corev1.PersistentVolumeClaim) (bool, error) {
+	if cr.UID == "" || currentSts.DeletionTimestamp != nil || !metav1.IsControlledBy(currentSts, cr) {
+		return false, nil
+	}
+	start := int64(0)
+	if currentSts.Spec.Ordinals != nil {
+		start = int64(currentSts.Spec.Ordinals.Start)
+	}
+	for _, template := range templates {
+		for ordinal := start + int64(*currentSts.Spec.Replicas); ordinal < start+int64(*cr.Spec.Replicas); ordinal++ {
+			existing := &corev1.PersistentVolumeClaim{}
+			key := client.ObjectKey{Namespace: currentSts.Namespace, Name: fmt.Sprintf("%s-%s-%d", template.Name, currentSts.Name, ordinal)}
+			if err := oc.volumeAttributesClassReader().Get(oc.Ctx, key, existing); err != nil {
+				if apierrors.IsNotFound(err) {
+					return false, nil
+				}
+				return false, err
+			}
+			if err := verifyScaleUpPVC(cr, currentSts, &template, existing); err != nil {
+				return false, err
+			}
+		}
+	}
+	return true, nil
+}
+
+// holdDynamicStatefulSetReplicas keeps a dynamic group's live replica count. Only the planned
+// scale-in state machine reduces it, one drained and retired host at a time, for both emptyDir
+// and PVC-backed groups. A selected target must remain the highest ordinal until
+// cancellation or retirement completes, even if the desired count increases.
+func holdDynamicStatefulSetReplicas(cr *marklogicv1.MarklogicGroup, currentSts *appsv1.StatefulSet) bool {
+	if cr == nil || currentSts == nil || !cr.Spec.IsDynamic || cr.Spec.Replicas == nil || currentSts.Spec.Replicas == nil {
 		return false
 	}
-	if cr.Spec.Persistence != nil && cr.Spec.Persistence.Enabled {
-		return false
-	}
-	if cr.Spec.Replicas == nil || currentSts.Spec.Replicas == nil {
-		return false
-	}
-	desiredReplicas := *cr.Spec.Replicas
-	currentReplicas := *currentSts.Spec.Replicas
-	if desiredReplicas >= currentReplicas {
-		return false
-	}
-	if cr.Status.Dynamic == nil {
+	if *cr.Spec.Replicas < *currentSts.Spec.Replicas {
 		return true
 	}
-	return cr.Status.Dynamic.ReadyReplicas > desiredReplicas
+	drain := dynamicDrainRecord(cr)
+	if legacyDynamicDrain(drain) {
+		return drain.Phase != dynamicDrainPrepared
+	}
+	if drain == nil || dynamicDrainTerminal(drain.Phase) || drain.Target.StatefulSetUID != string(currentSts.UID) {
+		return false
+	}
+	// This pass runs before the lifecycle observes Pod deletion. Even
+	// during cancellation the selected ordinal can first appear or start
+	// terminating, so keep it in place while the operation verifies it.
+	if drain.UnplannedTermination || (drain.Target.PodName != "" && *cr.Spec.Replicas > *currentSts.Spec.Replicas) {
+		return true
+	}
+	checkpoint := drain.Checkpoint
+	if checkpoint == nil {
+		return false
+	}
+	phase := drain.Phase
+	if phase == marklogicv1.DynamicDrainPhaseBlocked {
+		phase = drain.ResumePhase
+	}
+	// A removal may have been sent but not yet confirmed; growing the StatefulSet now would move
+	// the target off the highest ordinal before its retirement completes.
+	removalPending := checkpoint.MembershipAction == membershipActionRemove && checkpoint.DrainVerifiedAt != nil && phase == marklogicv1.DynamicDrainPhaseRetiringHost
+	return checkpoint.RemovalRequested || checkpoint.AuthorizedAt != nil || checkpoint.MembershipConfirmedAt != nil || removalPending
 }
 
 func (oc *OperatorContext) setCondition(condition *metav1.Condition) bool {
 	group := oc.MarklogicGroup
-	if group.Status.GetConditionStatus(condition.Type) != condition.Status {
-		// We are changing the status, so record the transition time
-		condition.LastTransitionTime = metav1.Now()
-		group.SetCondition(*condition)
-		return true
+	condition.LastTransitionTime = metav1.Now()
+	for _, existing := range group.Status.Conditions {
+		if existing.Type != condition.Type {
+			continue
+		}
+		if existing.Status == condition.Status && existing.Reason == condition.Reason && existing.Message == condition.Message {
+			return false
+		}
+		if existing.Status == condition.Status {
+			condition.LastTransitionTime = existing.LastTransitionTime
+		}
 	}
-	return false
+	group.SetCondition(*condition)
+	return true
 }
 
 func (oc *OperatorContext) GetStatefulSet(namespace string, stateful string) (*appsv1.StatefulSet, error) {
@@ -214,6 +532,9 @@ func (oc *OperatorContext) GetStatefulSet(namespace string, stateful string) (*a
 	err := oc.Client.Get(oc.Ctx, client.ObjectKey{Namespace: namespace, Name: stateful}, statefulInfo)
 	if err != nil {
 		logger.Info("MarkLogic statefulSet get action failed")
+		return nil, err
+	}
+	if err := oc.verifyGroupResource(statefulInfo, "StatefulSet"); err != nil {
 		return nil, err
 	}
 	logger.Info("MarkLogic statefulSet get action was successful")
@@ -257,6 +578,7 @@ func generateStatefulSetsDef(stsMeta metav1.ObjectMeta, params statefulSetParame
 					TopologySpreadConstraints:     params.TopologySpreadConstraints,
 					PriorityClassName:             params.PriorityClassName,
 					ImagePullSecrets:              params.ImagePullSecrets,
+					Tolerations:                   params.Tolerations,
 				},
 			},
 		},
@@ -307,7 +629,7 @@ func generateStatefulSetsDef(stsMeta metav1.ObjectMeta, params statefulSetParame
 		statefulSet.Spec.Template.Spec.InitContainers = []corev1.Container{
 			{
 				Name:            "copy-certs",
-				Image:           "redhat/ubi9:9.8",
+				Image:           "redhat/ubi9:9.9",
 				ImagePullPolicy: "IfNotPresent",
 				Command:         []string{"/bin/sh", "/tmp/helm-scripts/copy-certs.sh"},
 				VolumeMounts:    copyCertsVM,
@@ -423,9 +745,20 @@ func generateStatefulSetsParams(cr *marklogicv1.MarklogicGroup) statefulSetParam
 		PriorityClassName:              cr.Spec.PriorityClassName,
 		ImagePullSecrets:               cr.Spec.ImagePullSecrets,
 		AdditionalVolumeClaimTemplates: cr.Spec.AdditionalVolumeClaimTemplates,
+		Tolerations:                    cr.Spec.Tolerations,
 	}
 	if cr.Spec.Persistence != nil && cr.Spec.Persistence.Enabled {
 		params.PersistentVolumeClaim = generatePVCTemplate(cr.Spec.Persistence)
+	}
+	if cr.Spec.AdditionalVolumeClaimTemplates != nil {
+		claims := make([]corev1.PersistentVolumeClaim, len(*cr.Spec.AdditionalVolumeClaimTemplates))
+		for index := range *cr.Spec.AdditionalVolumeClaimTemplates {
+			(*cr.Spec.AdditionalVolumeClaimTemplates)[index].DeepCopyInto(&claims[index])
+			if className := claims[index].Spec.VolumeAttributesClassName; className != nil && *className == "" {
+				claims[index].Spec.VolumeAttributesClassName = nil
+			}
+		}
+		params.AdditionalVolumeClaimTemplates = &claims
 	}
 	return params
 }
@@ -466,9 +799,6 @@ func generateContainerParams(cr *marklogicv1.MarklogicGroup) containerParameters
 	}
 	if cr.Spec.HugePages.Enabled {
 		containerParams.HugePages = cr.Spec.HugePages
-	}
-	if cr.Spec.LogCollection.Enabled {
-		containerParams.LogCollection = cr.Spec.LogCollection
 	}
 
 	return containerParams
@@ -537,7 +867,7 @@ func generateVolumes(stsName string, containerParams containerParameters) []core
 			VolumeSource: corev1.VolumeSource{
 				ConfigMap: &corev1.ConfigMapVolumeSource{
 					LocalObjectReference: corev1.LocalObjectReference{
-						Name: "fluent-bit",
+						Name: fluentBitConfigName(stsName),
 					},
 				},
 			},
@@ -609,6 +939,10 @@ func generatePVCTemplate(persistence *marklogicv1.Persistence) corev1.Persistent
 	if persistence.StorageClassName != "" {
 		pvcTemplate.Spec.StorageClassName = &persistence.StorageClassName
 	}
+	if persistence.VolumeAttributesClassName != nil && *persistence.VolumeAttributesClassName != "" {
+		className := *persistence.VolumeAttributesClassName
+		pvcTemplate.Spec.VolumeAttributesClassName = &className
+	}
 	pvcTemplate.Spec.AccessModes = persistence.AccessModes
 	pvcTemplate.ObjectMeta.Annotations = persistence.Annotations
 	pvcTemplate.Spec.Resources.Requests = corev1.ResourceList{
@@ -620,12 +954,14 @@ func generatePVCTemplate(persistence *marklogicv1.Persistence) corev1.Persistent
 func getEnvironmentVariables(containerParams containerParameters) []corev1.EnvVar {
 	envVars := []corev1.EnvVar{}
 	groupName := "Default"
-	enableXdqpSsl := false
+	enableXdqpSsl := true
 	if containerParams.GroupConfig != nil {
 		if containerParams.GroupConfig.Name != "" {
 			groupName = containerParams.GroupConfig.Name
 		}
-		enableXdqpSsl = containerParams.GroupConfig.EnableXdqpSsl
+		if containerParams.GroupConfig.EnableXdqpSsl != nil {
+			enableXdqpSsl = *containerParams.GroupConfig.EnableXdqpSsl
+		}
 	}
 	envVars = append(envVars, corev1.EnvVar{
 		Name:  "MARKLOGIC_ADMIN_USERNAME_FILE",

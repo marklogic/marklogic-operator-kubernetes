@@ -168,7 +168,7 @@ When HAProxy is enabled, dynamic groups should be able to receive the traffic cl
 
 Acceptance criteria:
 
-1.  If cluster-level HAProxy is enabled and a dynamic group is configured to participate in HAProxy, the generated HAProxy backend configuration includes that group's Pods for the HAProxy app server or TCP ports resolved for that group.
+1.  If cluster-level HAProxy is enabled and a dynamic group is configured to participate in HAProxy, the generated HAProxy backend configuration includes only ready, non-terminating Pods whose current UID matches the recorded joined member. This applies to HTTP and TCP, including after a cancelled retirement.
 2.  In v1, the primary HAProxy use case for dynamic groups is evaluator or application traffic, such as App-Services or other query-facing app servers that can benefit from burst capacity.
 3.  Admin and Manage traffic should continue to target static groups by default. Dynamic groups are not required to participate in those control-plane endpoints in v1.
 4.  Excluding a dynamic group from HAProxy must not affect that group's dynamic-host join, remove, or restart-recovery lifecycle.
@@ -214,8 +214,8 @@ Acceptance criteria:
 
 1.  If a MarkLogic cluster restart removes dynamic hosts from membership, the operator detects the mismatch between desired replicas, Pods, and registered dynamic hosts.
 2.  For `EmptyDir`-backed dynamic hosts, the operator reissues tokens and rejoins the existing Pods instead of requiring users to recreate the group.
-3.  For PVC-backed dynamic hosts, the operator clears the retained dynamic-host datadir state before rejoin so the Pod can join as a fresh dynamic host again.
-4.  When clearing PVC-backed dynamic-host state for restart recovery, the operator should preserve the log folder if possible, but successful rejoin takes precedence over log retention.
+3.  For a previously registered PVC-backed host, the operator preserves the data, withholds the host from traffic and pauses automatic rejoin. The Group status directs the administrator to Progress Support.
+4.  When the registration is again visible and the Pod is ready, the operator resumes normal routing without issuing a new token for that host.
 5.  Restart recovery is safe after operator restarts and MarkLogic restarts.
 
 #### Status and Observability
@@ -263,7 +263,9 @@ Acceptance criteria:
 #### Out of Scope
 
 1.  Schedule-based autoscaling in v1.
-2.  Metrics-based autoscaling in v1.
+2.  Built-in metrics collection, scaler policy and automatic scale-from-zero.
+    Standard HPA integration is supported through the opt-in
+    [group scale API](../dynamic-enode-hpa-technical.md).
 3.  Dynamic hosts with persistent forests.
 4.  Making the bootstrap group itself dynamic.
 5.  Replacing the existing static group initialization workflow.
@@ -277,6 +279,12 @@ Users manage dynamic capacity by editing entries in `spec.markLogicGroups`.
 Static groups keep their current behavior. A group becomes dynamic when `isDynamic: true` is set. Users scale a dynamic group by changing that group's `replicas` field. Users remove a dynamic group entirely by removing the entry from `markLogicGroups` after scaling it to zero, or by allowing the operator to scale it to zero as part of deletion handling.
 
 `MarklogicCluster` remains the user-authored source of truth. Child `MarklogicGroup` resources are controller-managed projections of that intent. Users should not edit propagated dynamic-group fields on child resources directly, because the `MarklogicCluster` controller may overwrite them on the next reconcile.
+
+Exception: `dynamic.autoscaling.enabled: true` on a parent group entry delegates
+only child `spec.replicas` to an external HPA through the group's `/scale`
+subresource. Parent replicas seed newly created children; existing child counts
+are preserved, including on enable. Other child configuration remains
+parent-owned. See the [HPA guides](../dynamic-enode-hpa-guide.md).
 
 Example:
 
@@ -422,12 +430,24 @@ For static groups, the existing `status.conditions`, `status.stage`, and `status
 | Field | Type | Description |
 |---|---|---|
 | `podName` | string | Kubernetes Pod name |
+| `podUID` | string | Pod instance observed by the controller |
+| `memberPodUID` | string | Instance that owns the membership. The controller uses `unknown-previous-instance` for missing legacy ownership and `unconfirmed-replacement` until a replacement has a new host ID. |
 | `hostname` | string | FQDN registered in MarkLogic |
 | `hostId` | string | MarkLogic host ID used for removal |
-| `state` | enum | Wire values are lowercase. Core values: `pending`, `joining`, `joined`, `retained`, `removing`, `removed`, `failed`. Restart-recovery values: `rejoin-pending`, `rejoining`, `rejoined`. |
+| `state` | enum | Wire values are lowercase. Core values include `pending`, `joining`, `joined`, `retained`, `removing`, `removed` and `failed`. After stale membership disappears, `replacement-pending` identifies a first join that still excludes the old host ID. Restart recovery uses `rejoin-pending`, `rejoining`, `rejoining-replacement`, `init-uncertain` and `rejoined`. |
+| `pendingInit` | object | Holds the Pod UID and earliest membership recheck time for an EmptyDir join. It prevents another init while the controller waits for the result. |
+| `identityHistory` | object | Tracks up to 16 additional observed host IDs and possible Pod UIDs during unresolved EmptyDir replacements. It excludes known predecessors. If no previous ID was ever observed, it cannot distinguish which of two Pods joined after both lost their init responses. See [dynamic host identity recovery](../dynamic-enode-hpa-technical.md#dynamic-host-identity-recovery). |
 | `message` | string | Human-readable detail |
 | `attempts` | integer | Retry-attempt counter tracked per host |
 | `lastUpdated` | timestamp | Time of last state change |
+
+The controller records the target Pod UID and a retry deadline before sending an EmptyDir init POST. If the result cannot be saved, the next reconcile waits for the request deadline and a ten-second membership observation window. A conflict while saving the initial record stops the request. A known connection or TLS handshake failure before transmission restores the previous owner.
+
+An accepted POST can take time to appear in membership. A pre-dispatch record or an accepted response alone never authorizes Pod recreation. When restart recovery records a partial write or lost response as `init-uncertain`, the controller must read membership again after the observation window. Only the same Pod UID is eligible for recovery if the host is still absent. A valid new member clears the pending record. The old host ID stays excluded even if it disappears and returns between checks.
+
+For a replacement EmptyDir Pod, a same-name member with a missing ID cannot establish ownership or authorize removal. The controller waits for an identifiable member. When an old member disappears, the controller resets the removal count and retains the excluded ID across token requests and init retries. A confirmed new ID permits the replacement to serve traffic once the Pod is ready.
+
+During an upgrade from 1.3.x the controller may encounter a joined host without a recorded Pod UID. If the Pod predates the recorded membership and the current host ID matches, temporary loss of readiness does not count as a startup timeout. HAProxy still excludes the Pod until it is ready.
 
 ### Phase Values
 
@@ -453,7 +473,8 @@ The `reason` enum carries the actionable category of a non-`Idle` state. Finer-g
 | `JoinFailed` | Joining one or more hosts failed (covers token request rejection, token expiry before join, and `/admin/v1/init` failures) |
 | `RemoveFailed` | Deregistering one or more hosts from MarkLogic failed, or an orphaned host entry could not be cleaned up |
 | `PodStartupTimeout` | One or more Pods did not reach `Running` and local readiness in time |
-| `ClusterRestartDetected` | MarkLogic restart cleared dynamic membership and the operator is rejoining existing Pods |
+| `HostIdentityHistoryFull` | Another identity cannot be recorded safely. The controller retains existing evidence and blocks automatic recovery and routing for the affected ordinal. Other replicas can still progress. |
+| `ClusterRestartDetected` | The operator detected missing membership. It retries eligible EmptyDir hosts and waits for external recovery of retained PVC-backed hosts. |
 | `InvalidConfiguration` | Dynamic group configuration is invalid or unsupported (covers missing bootstrap group, MarkLogic version below the minimum supported version, StatefulSet sync errors caused by invalid spec, and reuse of a MarkLogic group that already has forests) |
 | `RetryBudgetExhausted` | Maximum retries per host or per operation reached without success; the affected operation has been escalated to `Failed` |
 
@@ -567,20 +588,61 @@ Dynamic groups use `EmptyDir` for the main MarkLogic datadir mounted at `/var/op
 1.  **Pros:** `EmptyDir` avoids a default storage-class dependency for the main datadir and keeps default recovery semantics simple.
 2.  **Pros:** PVC-backed persistence gives users an explicit escape hatch when they need retained local host state for a dynamic ordinal.
 3.  **Pros:** scale-down behavior can be aligned with storage intent: disposable `EmptyDir` hosts are removed, retained PVC-backed hosts are preserved.
-4.  **Cons:** PVC-backed dynamic hosts make lifecycle and reconciliation logic more complex because the operator must distinguish retained hosts from orphans and must sanitize retained datadir state before restart-driven rejoin.
+4.  **Cons:** A previously registered PVC-backed host needs assistance from Progress Support if MarkLogic loses its registration.
 5.  **Cons:** any local state under `/var/opt/MarkLogic` is still lost for the default `EmptyDir` path when the Pod is deleted and recreated.
 6.  **Cons:** if a workload requires durable forests or full data-host semantics, it is still not a fit for the dynamic-host model and should be represented as a static persistent group instead.
 
 #### PVC-Backed Restart Recovery Handling
 
-PVC-backed dynamic hosts are only retained across ordinary replica scale-down while their MarkLogic host registration remains valid. A whole-cluster restart is different: once MarkLogic clears dynamic-host membership, the PVC-backed Pod must not reuse the retained local dynamic-host state as-is.
+In 1.4.0, ordinary scale-down retains a PVC-backed dynamic host's registration.
+A ready Pod that reattaches its PVC can resume service when MarkLogic confirms
+its membership. A new ordinal with no previous registration can join normally.
 
-Required handling in this design:
+When the operator detects that a previously registered host is missing, it
+preserves the PVC, removes the host from routing and pauses automatic rejoin.
+It never creates, adopts or deletes cleanup Jobs, even with additional RBAC.
+A completed Job from an earlier version cannot authorize a new token.
+The Group reports `Degraded` with `ClusterRestartDetected` and a message
+identifying the affected host. The operator periodically checks for restored
+membership. Replacing the Pod or scaling down and back up does not authorize
+reinitializing that volume.
 
-1.  If a PVC-backed dynamic host loses cluster membership because of a MarkLogic cluster restart, the operator must treat rejoin as a fresh dynamic-host join.
-2.  Before issuing a new token join for that PVC-backed host, the operator must clear the retained dynamic-host data in the mounted volume so stale local MarkLogic state does not interfere with rejoin.
-3.  The operator should preserve the log folder in that volume if possible, but correctness of restart recovery takes precedence over log retention.
-4.  This cleanup requirement is specific to restart-driven rejoin after membership loss. It does not change the ordinary replica scale-down rule that PVC-backed hosts may remain registered while their Pods are scaled down.
+**If registration is lost**, preserve the PVC and contact Progress Support.
+Provide the namespace, Group and Pod names, the PVC name and the affected
+entry in `status.dynamic.hosts`. Do not send credentials or tokens. Do not
+clear the volume or edit controller status to force a rejoin.
+
+**After an API outage or concurrent Group update**, check any retained PVC
+whose host history is missing. The operator cannot save an observation if
+all writes fail or the Group generation changes before the write. If the
+member or legacy cleanup Pod then disappears, the operator can mistake the
+volume for a first join. Preserve the PVC and contact Progress Support if
+you cannot confirm its previous registration.
+
+**Before upgrading**, compare each retained data claim with its Pod ordinal,
+the Group's `status.dynamic.hosts` entries and current MarkLogic membership.
+Include scaled-in ordinals. In 1.3.1 a host entry can disappear when both
+the Pod and the member are absent. Without a prior record or a visible
+cleanup Pod, the operator can mistake a reused volume for a first join.
+If a previously used claim has no matching registration or its history
+is unclear, pause the upgrade and contact Progress Support.
+
+Check for legacy cleanup Jobs and their Pods in each affected namespace.
+Resolve outstanding work with Progress Support before
+allowing the server to use the volume. An old Job may still be queued with
+no Pod. The controller checks for visible legacy cleanup Pods but cannot
+cancel earlier work or prove that a queued Job will never start.
+
+```sh
+kubectl get jobs -n "$NAMESPACE" -l marklogic.progress.com/task=dynamic-restart-recovery-cleanup
+kubectl get pods -n "$NAMESPACE" -l app.kubernetes.io/component=dynamic-host -o 'custom-columns=NAME:.metadata.name,OWNER:.metadata.ownerReferences[0].name,PHASE:.status.phase,CLAIMS:.spec.volumes[*].persistentVolumeClaim.claimName'
+```
+
+A failed first token request can be retried. If `init` may have reached
+the Pod, the controller waits for confirmation in the membership list.
+A lost reply, a later empty list, or a status conflict does not authorize
+another `init`. A confirmed rejection or a request known to be unsent
+can follow the normal retry rules.
 
 #### `EmptyDir` Capacity and Limit Handling
 
@@ -593,6 +655,9 @@ Required handling in this design:
 3.  Implementations should set container `ephemeral-storage` requests and limits consistently with the expected `EmptyDir` usage so scheduling and eviction behavior are more predictable.
 4.  If `EmptyDir` consumption exceeds the configured `sizeLimit`, or if the node runs out of ephemeral storage, Kubernetes may evict the Pod.
 5.  An eviction or Pod restart that loses `EmptyDir` state is handled the same way as any other replacement of an `EmptyDir`-backed dynamic host: the old host entry is treated as disposable, the operator removes or repairs stale membership as needed, and the replacement Pod follows the normal token-join flow.
+    A same-named member known to belong to the old Pod UID does not count toward `readyReplicas`. While that member remains visible, the operator preserves its ownership and removal retry state even if the replacement Pod disappears. Exhausting the removal budget does not make the member eligible for reuse by a replacement.
+    For an eligible `EmptyDir` join or a first PVC-backed join, the operator obtains the token and reads the Pod directly from the API. It requires the same UID, a running and ready Pod with no deletion timestamp, and a usable unicast IP. It records the owner and sends `init` to that IP, preserving the Pod FQDN for HTTP Host and TLS SNI. A failed token request or Pod check does not claim ownership. An EmptyDir join records a timed pending-init checkpoint. A PVC-backed first join records the Pod UID and waits for membership after an uncertain response. The management API does not report Pod UIDs, so the operator still cannot prove who owns a member that becomes visible between the last membership read and `init`, or guarantee identity if the Pod IP is immediately reused.
+    A stale removal retains the observed `hostId`, even when an older status has no UID. Each dispatch consumes one `removalAttempts` before the request, regardless of the request outcome. While that member remains listed, the operator does not exceed the removal budget. Confirming its absence clears the removal state, so the same Pod can join without inheriting removal failures as join attempts.
 6.  If a workload requires predictable larger local capacity or retained local state across Pod recreation, the user should set `persistence.enabled=true` instead of relying on the default `EmptyDir` behavior.
 
 ### Auxiliary PVCs for Dynamic Groups
@@ -661,7 +726,7 @@ Rationale:
 
 1.  Dynamic host loss on restart is normal product behavior, not an exceptional failure.
 2.  Users should not need to recreate group entries after a restart.
-3.  Recovery must rejoin existing Pods when possible instead of destroying and recreating them unnecessarily.
+3.  Automatic restart rejoin is limited to `EmptyDir`. A missing registration on a retained PVC requires help from Progress Support.
 
 ## Detailed Workflow
 
@@ -711,10 +776,11 @@ The group controller must:
 
 When `spec.tls.enableOnDefaultAppServers=true` (or the equivalent group-level TLS setting), the operator's Management API client must use HTTPS for all bootstrap-cluster calls and for the join POST to each dynamic Pod. Behavior:
 
-1.  The client trusts the CA certificate referenced by the existing TLS configuration on the bootstrap group. If a custom CA is configured, the operator mounts and uses that CA.
+1.  The bootstrap client uses the bootstrap group’s effective TLS configuration. The join client uses the joining group’s TLS configuration when enabled. Each client reads `cacert.pem` from its configured CA Secret. A missing or invalid configured CA stops the request. The operator checks the joining CA before recording member ownership.
 2.  When TLS is enabled, the join URL becomes `https://{joining-host}:8001/admin/v1/init` (the secured Admin port) instead of `http://{joining-host}:8001/admin/v1/init`. The token request URL likewise becomes `https://{bootstrap-host}:8002/...`.
-3.  Server name verification uses the Pod FQDN computed from StatefulSet name, ordinal, namespace, and `spec.clusterDomain`. Certificates issued by the operator-managed CA must include this SAN.
-4.  Plain-text fallback is not permitted when TLS is enabled.
+3.  With a configured CA, server name verification uses the Pod FQDN computed from StatefulSet name, ordinal, namespace, and `spec.clusterDomain`. Certificates issued by the operator-managed CA must include this SAN.
+4.  Plain-text fallback is not permitted when TLS is enabled. For compatibility with self-signed servers, TLS without a CA Secret skips certificate verification.
+5.  The operator prefers Digest and permits Basic fallback for a bootstrap server configured for path-based routing. Basic over HTTP exposes credentials to observers. Use a trusted CA and TLS where possible.
 
 ### One-Time Group Configuration
 
@@ -743,6 +809,8 @@ A bootstrap cluster is considered "ready enough" to accept dynamic-host configur
 1.  `GET /manage/v2/hosts?format=json` returns 200 and lists at least one host.
 2.  Every host listed by the bootstrap is in `online` status (per the host status response).
 3.  The bootstrap MarkLogic version satisfies the [minimum supported version](#compatibility).
+
+If the configured bootstrap host appears offline in the listing, the controller confirms its state with a follow-up host probe. An online confirmation continues version validation using the listed version; only a confirmed offline result enters offline handling. Probe errors are surfaced rather than treated as readiness.
 
 If the host-list check fails, the controller transitions to `Degraded` with `BootstrapNotReady` and retries with backoff. If the version check fails, the controller transitions to `Failed` with `InvalidConfiguration` (the `message` identifies the version mismatch) and does not retry until user action changes the bootstrap state.
 
@@ -792,7 +860,7 @@ For each Pod that exists but is not yet joined:
 
 The leader-elected controller replica performs token requests and `/admin/v1/init` joins after local Pod readiness is observed. Pods do not self-join. The controller processes unjoined pods sequentially — one token request and join per reconcile iteration, or one at a time within a single reconcile. This avoids token expiry from batch-requesting tokens for many pods. Implementations may parallelize if they can guarantee each token is used within its validity window, but sequential processing is the recommended default.
 
-For PVC-backed ordinals returning after an earlier scale-down, the controller must first check whether that ordinal's host is still registered in MarkLogic. If the retained host entry still exists and the Pod has resumed successfully with its PVC-backed local state, the controller marks the host `Joined` and skips token issuance for that Pod. This optimization applies only when MarkLogic still recognizes that retained host. It does not apply to restart recovery after cluster membership has been cleared.
+For PVC-backed ordinals returning after an earlier scale-down, the controller must first check whether that ordinal's host is still registered in MarkLogic. If the retained host entry still exists and the Pod has resumed successfully with its PVC-backed local state, the controller marks the host `Joined` and skips token issuance for that Pod. If the prior registration is missing, follow [PVC-backed restart recovery handling](#pvc-backed-restart-recovery-handling) and stop before requesting a token for that host.
 
 1.  Compute the Pod FQDN from StatefulSet name, ordinal, namespace, and cluster domain.
 2.  Request a dynamic host token from the bootstrap cluster for that FQDN.
@@ -817,6 +885,11 @@ Failure behavior:
 
 ### Dynamic Scale-Down Workflow
 
+The implemented phase/status, timeout/retry, cancellation and upgrade contract is
+defined in the [teardown specification and operational reference](./dynamic-enode-teardown-functional-spec.md).
+It applies to standalone and HAProxy-disabled groups as well as cluster-owned
+HAProxy-enabled groups. Manual deletion, eviction and outages are separate paths.
+
 Entry criteria:
 
 1.  Desired replicas < number of currently joined hosts.
@@ -824,11 +897,13 @@ Entry criteria:
 
 Phase: `Reconciling` (scale-down sub-activity; `message` indicates scale-down)
 
-#### Step 1: Identify Hosts to Remove
+#### Step 1: Hold Replicas and Drain One Target
 
-1.  Compute the highest ordinal Pods above the desired replica count.
-2.  Resolve the corresponding `hostId` values from `status.dynamic.hosts[]`.
-3.  Determine the resolved main datadir storage mode for those ordinals from the group's effective `persistence.enabled` setting.
+1.  Hold the live StatefulSet count and persist an operation for its highest ordinal above the desired count.
+2.  Resolve the exact pod UID, FQDN and current MarkLogic host ID through fresh observations, not status alone.
+3.  Exclude HAProxy routes and verify all current reports and naturally finished old workers, or explicitly record routing as not applicable.
+4.  Require zero active requests and queued/executing tasks for this target. Lower retiring ordinals may remain busy.
+5.  Revalidate identity, routing, workload and PVC retention before irreversible actions.
 
 Note: Scale-down removes only the highest-ordinal hosts. If a lower-ordinal host (e.g., pod-2 in a 5-replica group) is in `Failed` state, it persists until the user scales below that ordinal or manually intervenes. The `Degraded` phase remains active as long as any `Failed` host exists in the group.
 
@@ -838,24 +913,23 @@ The leader-elected controller replica branches on the resolved storage mode.
 
 For `EmptyDir`-backed hosts:
 
-1.  Call `DELETE /manage/v2/clusters/{cluster-name}/dynamic-hosts` with the host IDs to remove.
-2.  Wait for a successful response.
-3.  Update each host state to `Removed`.
-4.  Remove the dynamic cleanup finalizer from successfully deregistered Pods.
+1.  Persist removal intent for the one target before calling `DELETE /manage/v2/clusters/{cluster-name}/dynamic-hosts`.
+2.  Confirm exact target absence, including after an uncertain DELETE outcome; HTTP success alone is insufficient.
+3.  Keep routing excluded and retain the checkpoint until pod disappearance is confirmed.
 
 For PVC-backed hosts:
 
 1.  Do not call the dynamic-host remove API during ordinary replica scale-down.
 2.  Preserve the host's `hostId` and MarkLogic registration.
-3.  Update each retained host state to `Retained`.
-4.  Remove the dynamic cleanup finalizer from the Pods being scaled down so Kubernetes can terminate them.
+3.  Enforce both StatefulSet PVC policies as `Retain` and wait for unsafe garbage-collection owner references to disappear.
+4.  Preserve PVC identity, contents and configuration; never delete/reset the claim during ordinary scale-down.
 
 #### Step 3: Scale Down the StatefulSet
 
-1.  Reduce the StatefulSet replica count to the desired value.
-2.  Allow Kubernetes to delete Pods whose finalizers have been removed.
-3.  Remove deleted `EmptyDir`-backed hosts from `status.dynamic.hosts[]`.
-4.  Keep PVC-backed retained hosts in `status.dynamic.hosts[]` with state `Retained`.
+1.  Persist and apply exactly one replica reduction after fresh action-boundary checks, not the full desired reduction.
+2.  Recover uncertain updates by exact StatefulSet UID and recorded from/to counts; never decrement twice.
+3.  Release only the operator's finalizer on the matching pod UID, preserving other finalizers, and wait for disappearance.
+4.  Update removed/retained membership status and repeat with a fresh operation if further scale-in is requested.
 
 #### Step 4: Update Group Status
 
@@ -870,7 +944,7 @@ Failure behavior:
 
 ### Restart Recovery Workflow
 
-Phase: `Reconciling` (restart-recovery sub-activity; `reason=ClusterRestartDetected`)
+The operator reports `ClusterRestartDetected` while reconciling EmptyDir hosts or waiting in `Degraded` for external recovery of PVC-backed hosts.
 
 Restart recovery is entered when the operator detects that one or more dynamic Pods still exist but the corresponding hosts are no longer registered in MarkLogic.
 
@@ -884,13 +958,13 @@ Actions:
 1.  Query MarkLogic for the current dynamic hosts in the target group using `GET /manage/v2/hosts?group-id={group-name}&format=json` (or the equivalent `/manage/v2/groups/{name}/hosts` form supported by the target MarkLogic version).
 2.  Compare the result with desired replicas and actual Pods.
 3.  For each `EmptyDir`-backed Pod that exists but is no longer registered, request a new token and rejoin it.
-4.  For each PVC-backed Pod that exists but is no longer registered, clear the retained dynamic-host datadir state on the volume, preserving the log folder if possible, then request a new token and rejoin it.
+4.  For each previously registered PVC-backed host that is missing, preserve the data and follow [PVC-backed restart recovery handling](#pvc-backed-restart-recovery-handling).
 5.  Rebuild `status.dynamic.hosts[]` from observed MarkLogic state and successful rejoins.
 6.  Return to `Idle` when desired replicas and registered hosts match again.
 
 Host-to-Pod mapping: when reconstructing state from the Management API response, the operator maps a registered MarkLogic hostname back to its Pod by taking the leftmost DNS label of the FQDN. For example, `enode-burst-3.enode-burst.marklogic.svc.cluster.local` maps to Pod `enode-burst-3`. `status.dynamic.hosts[]` remains the primary source of `hostId` values; the Management API query is the recovery fallback when persisted status is missing or stale.
 
-Pod replacement with lost local state is treated as an orphan-recovery case, not as a healthy retained membership. If a dynamic Pod is recreated and the replacement Pod reuses the same StatefulSet ordinal and DNS name but has lost its local MarkLogic state (for example because the previous Pod's `EmptyDir` was deleted or the Pod was evicted under ephemeral-storage pressure), any stale MarkLogic host entry associated with the previous incarnation must be removed before the replacement Pod is considered joined. The replacement Pod must then follow the normal unjoined-Pod path and receive a new token and new `hostId`. If the ordinal is PVC-backed and the same PVC is reattached while MarkLogic still recognizes the retained host, the controller may reuse that retained state. If MarkLogic membership has been cleared, such as after a whole-cluster restart, the controller must clear the retained dynamic-host datadir state before issuing a fresh token join, while preserving the log folder if possible.
+Pod replacement with lost local state is treated as an orphan-recovery case, not as a healthy retained membership. If a dynamic Pod is recreated and the replacement Pod reuses the same StatefulSet ordinal and DNS name but has lost its local MarkLogic state (for example because the previous Pod's `EmptyDir` was deleted or the Pod was evicted under ephemeral-storage pressure), any stale MarkLogic host entry associated with the previous incarnation must be removed before the replacement Pod is considered joined. The replacement Pod must then follow the normal unjoined-Pod path and receive a new token and new `hostId`. If the ordinal is PVC-backed and the same PVC is reattached while MarkLogic still recognizes the retained host, the controller may reuse that retained state. If that registration is missing, the controller withholds the host from routing and directs the administrator to Progress Support.
 
 Failure behavior:
 
@@ -942,11 +1016,12 @@ The matrix groups scenarios that share the same phase and reason outcome. Direct
 | Group configuration API transient failure (`transport`, timeout, or `5xx`) | Retry with backoff. | `Degraded` | `GroupConfigFailed` |
 | Group configuration API permanent rejection (`auth`, permission, or validation) | Stop retrying and require user action. | `Failed` | `GroupConfigFailed` |
 | Token expires before join completes | Request a new token and retry; treat as transient and surface detail in `message`. | `Reconciling` | — |
-| Join step transient transport failure | Retry the affected host with backoff. | `Degraded` | `JoinFailed` |
+| Join step transient transport failure | Retry eligible failures. If a PVC init may have reached the Pod, wait for membership. | `Degraded` | `JoinFailed` |
 | Join step permanent rejection or auth failure | Fail the affected host, or fail the group if the error blocks all joins. | `Degraded` or `Failed` | `JoinFailed` |
 | Pod does not reach `Running` and local readiness before timeout | Fail the affected host after timeout. | `Degraded` | `PodStartupTimeout` |
 | Deregistration API or orphan cleanup failure for `EmptyDir`-backed scale-down or explicit group cleanup | Retry and do not advance that cleanup path until removal succeeds. | `Degraded` | `RemoveFailed` |
-| MarkLogic membership is lost while Pods still exist | Detect the mismatch and rejoin existing Pods. | `Reconciling` | `ClusterRestartDetected` |
+| PVC-backed registration is lost | Preserve the volume, pause rejoin and contact Progress Support. | `Degraded` | `ClusterRestartDetected` |
+| EmptyDir membership is lost while Pods still exist | Detect the mismatch and rejoin eligible Pods. | `Reconciling` | `ClusterRestartDetected` |
 | Invalid or unsupported configuration | Stop automatic retry and require user action. Examples include missing bootstrap group, unsupported MarkLogic version, invalid StatefulSet spec, or reuse of a MarkLogic group that already has forests. | `Failed` | `InvalidConfiguration` |
 | Per-host or per-operation retry budget exhausted | Stop retrying for that host or operation. | `Failed` | `RetryBudgetExhausted` |
 
@@ -963,9 +1038,9 @@ On every reconcile of a dynamic group, the operator must compare:
 | Pods exist | MarkLogic host registered | Action |
 |---|---|---|
 | Yes | Yes | Host is healthy. No action needed. |
-| Yes | No | Pod exists but is not joined. Join or rejoin it. |
+| Yes | No | Join a new host or recover an eligible EmptyDir host. Keep a previously registered PVC-backed host paused. |
 | No | Yes | If the group uses `EmptyDir`, this is an orphaned MarkLogic host entry and it should be removed. If the group uses PVC-backed datadir persistence and the ordinal is intentionally scaled down, retain the host entry instead. |
-| No | No | Clean state. No action needed. |
+| No | No | Preserve prior PVC registration and dispatch evidence across a temporary scale-in. |
 
 The orphan-removal case (`Pods: No`, `MarkLogic: Yes`) always applies to `EmptyDir`-backed dynamic hosts. For PVC-backed dynamic hosts, `Pods: No`, `MarkLogic: Yes` may represent an intentionally retained host after ordinary replica scale-down; that case is not treated as an orphan unless the dynamic group is being deleted or the retained host can no longer be matched to an intended ordinal.
 
@@ -1103,7 +1178,7 @@ This is the primary non-E2E test layer in the current repository. These tests ru
 6.  **Happy path reconciliation:** scale-up, scale-down, and scale-to-zero converge correctly, including sequential token issuance, correct `hosts[]` / `hostId` tracking, `EmptyDir`-backed deregistration before StatefulSet scale-down, PVC-backed retained-host behavior during ordinary scale-down, and `phase` returning to `Idle` when `readyReplicas == desiredReplicas`.
 7.  **Representative failure and retry paths:** partial join failure, bootstrap unreachable, token-expiry retry, and orphan MarkLogic host cleanup produce the expected `phase`, `reason`, and retry behavior.
 8.  **Deletion and finalizer flow:** Pod finalizers block premature deletion, parent-spec removal triggers dynamic-group cleanup, full-cluster teardown skips the remove API when bootstrap is gone, and Pod-watch events requeue the owning `MarklogicGroup`.
-9.  **Restart and direction-change recovery:** restart recovery rebuilds `status.dynamic.hosts[]`, rejoins existing Pods, overwrites prior `hostId` values on rejoin, and converges correctly when `replicas` changes mid-operation.
+9.  **Restart and direction-change recovery:** verify EmptyDir rejoin, PVC registration loss and scale changes during recovery.
 10. **Multiple-pool isolation and leader-election gating:** multiple dynamic groups reconcile independently, and non-leader controller replicas observe state but do not issue tokens, execute joins, or call the remove API.
 11. **Integration surfaces at controller level:** HAProxy backend generation includes dynamic pods only when configured, and TLS transport uses `https://` for bootstrap (`8002`) and join (`8001`) URLs without plain-text fallback.
 12. **Observability contract:** `DynamicHostsReady` condition, events from the [Kubernetes Events](#kubernetes-events) table, and token redaction in logs/events/status all behave as specified.
@@ -1113,7 +1188,7 @@ This is the primary non-E2E test layer in the current repository. These tests ru
 The repository already has a general E2E suite under `test/e2e`, but it does not yet include dynamic-host-specific end-to-end coverage. The cases below describe the dynamic-host acceptance tests that should be added for this feature.
 
 1.  **Dynamic capacity lifecycle:** scale up from `0` to `N`, scale back down to `0`, and reverse direction mid-operation while verifying the correct storage-mode-specific behavior: deregistration for `EmptyDir`-backed hosts, retained membership for PVC-backed hosts during ordinary scale-down, Pod cleanup, and convergence to the final desired count.
-2.  **Restart and pod-loss recovery:** restart MarkLogic, then separately delete or kill a dynamic host Pod, and verify rejoin, finalizer behavior, operator cleanup, and steady-state recovery. Coverage must include both `EmptyDir`-backed hosts and PVC-backed hosts, with the PVC-backed path verifying datadir cleanup before rejoin and preservation of the log folder when possible.
+2.  **Restart and pod-loss recovery:** restart MarkLogic, then separately delete or kill a dynamic host Pod, and verify rejoin, finalizer behavior, operator cleanup, and steady-state recovery. Coverage must include both `EmptyDir`-backed hosts and PVC-backed hosts, with the PVC-backed path verifying normal reattachment while registered, a Support message on registration loss, and no cleanup Job or second init.
 3.  **Isolation across groups:** verify dynamic scaling does not disrupt static groups, and verify multiple dynamic pools scale independently under concurrent changes.
 4.  **TLS end-to-end:** dynamic group with TLS enabled uses HTTPS Management API and join calls successfully.
 5.  **HAProxy end-to-end:** dynamic group with `haproxy.enabled=true` receives traffic on the configured app server.
@@ -1192,8 +1267,13 @@ Why a separate CR rather than nesting scaling policy under `markLogicGroups[i].d
 
 1.  **Single writer per field.** Keeping the scaler CR separate means `MarklogicCluster.spec.markLogicGroups[i].replicas` has exactly one writer (the scaler) and the rest of that object has one writer (the user or GitOps). This matches the pattern Kubernetes already uses for HPA vs. Deployment and avoids write-write contention between the MarkLogic Operator and a scaler that both edit the same CR.
 2.  **Clear schema ownership.** The MarkLogic Operator's CRD only defines fields it actually implements. Scaling policy lives on a CRD owned by the scaler project and versions independently.
-3.  **Pluggable.** Users who prefer HPA, KEDA `ScaledObject`, or a custom scheduler can point those at `spec.markLogicGroups[i].replicas` directly without installing the MarkLogic scaler CRD or carrying unused fields under `dynamic`.
-4.  **Minimal surface in v1.** The only dynamic-host field v1 defines under `dynamic` is `tokenDuration` (see [`markLogicGroups[].dynamic`](#marklogicgroupsdynamic)). Nothing in the MarkLogic Operator CRD has to change when or if a scaler project ships later.
+3.  **Pluggable.** A custom scheduler may write the parent replica field in manual
+    mode. Native HPA instead targets an opted-in child `MarklogicGroup /scale`;
+    it cannot target a nested parent list entry. KEDA requires its own setup
+    and validation and is not included in this implementation.
+4.  **Separate policy.** The implemented dynamic configuration also includes
+    drain settings and the autoscaling ownership switch. Replica bounds and
+    metrics policies stay in the standard HPA, not in this future scaler proposal.
 
 ## Open Questions
 

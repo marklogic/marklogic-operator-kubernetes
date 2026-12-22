@@ -20,6 +20,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
@@ -30,13 +31,14 @@ import (
 // MarklogicGroupSpec defines the desired state of MarklogicGroup
 type MarklogicGroupSpec struct {
 	// +kubebuilder:default:=1
+	// +kubebuilder:validation:Minimum=0
 	Replicas    *int32            `json:"replicas,omitempty"`
 	Name        string            `json:"name,omitempty"`
 	Labels      map[string]string `json:"labels,omitempty"`
 	Annotations map[string]string `json:"annotations,omitempty"`
 	// +kubebuilder:default:="cluster.local"
 	ClusterDomain string `json:"clusterDomain,omitempty"`
-	// +kubebuilder:default:="progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6"
+	// +kubebuilder:default:="progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0"
 	// +kubebuilder:validation:MaxLength=256
 	Image string `json:"image"`
 	// +kubebuilder:default:="IfNotPresent"
@@ -67,7 +69,7 @@ type MarklogicGroupSpec struct {
 	LivenessProbe ContainerProbe `json:"livenessProbe,omitempty"`
 	// +kubebuilder:default:={enabled: true, initialDelaySeconds: 10, timeoutSeconds: 5, periodSeconds: 30, successThreshold: 1, failureThreshold: 3}
 	ReadinessProbe ContainerProbe `json:"readinessProbe,omitempty"`
-	// +kubebuilder:default:={enabled: false, image: "fluent/fluent-bit:5.1.0", resources: {requests: {cpu: "100m", memory: "200Mi"}, limits: {cpu: "200m", memory: "500Mi"}}, files: {errorLogs: true, accessLogs: true, requestLogs: true}, outputs: "stdout"}
+	// +kubebuilder:default:={enabled: false, image: "fluent/fluent-bit:5.2.1", resources: {requests: {cpu: "100m", memory: "200Mi"}, limits: {cpu: "200m", memory: "500Mi"}}, files: {errorLogs: true, accessLogs: true, requestLogs: true}, outputs: "stdout"}
 	LogCollection *LogCollection `json:"logCollection,omitempty"`
 	// +kubebuilder:default:={name: "Default", enableXdqpSsl: true}
 	GroupConfig *GroupConfig `json:"groupConfig,omitempty"`
@@ -87,6 +89,7 @@ type MarklogicGroupSpec struct {
 	AdditionalVolumeClaimTemplates *[]corev1.PersistentVolumeClaim `json:"additionalVolumeClaimTemplates,omitempty"`
 	SecretName                     string                          `json:"secretName,omitempty"`
 	Tls                            *Tls                            `json:"tls,omitempty"`
+	Tolerations                    []corev1.Toleration             `json:"tolerations,omitempty"`
 }
 
 // InternalState defines the observed state of MarklogicGroup
@@ -190,23 +193,121 @@ type VolumeResizeStatus struct {
 	PVCStatuses      []PVCResizeStatus    `json:"pvcStatuses,omitempty"`
 	FailedPVCs       []FailedPVCStatus    `json:"failedPVCs,omitempty"`
 	// Internal crash-recovery workflow markers for resize reconciliation.
-	Markers            []string     `json:"markers,omitempty"`
-	Warnings           []string     `json:"warnings,omitempty"`
-	RetryCount         int32        `json:"retryCount,omitempty"`
-	NextRetryTime      *metav1.Time `json:"nextRetryTime,omitempty"`
-	LastTransitionTime *metav1.Time `json:"lastTransitionTime,omitempty"`
-	FirstStartedTime   *metav1.Time `json:"firstStartedTime,omitempty"`
-	CompletionTime     *metav1.Time `json:"completionTime,omitempty"`
+	Markers []string `json:"markers,omitempty"`
+	// Last verified claim-template configuration of the StatefulSet orphan-deleted for template synchronization.
+	StatefulSetRecovery *StatefulSetRecoveryStatus `json:"statefulSetRecovery,omitempty"`
+	Warnings            []string                   `json:"warnings,omitempty"`
+	RetryCount          int32                      `json:"retryCount,omitempty"`
+	NextRetryTime       *metav1.Time               `json:"nextRetryTime,omitempty"`
+	LastTransitionTime  *metav1.Time               `json:"lastTransitionTime,omitempty"`
+	FirstStartedTime    *metav1.Time               `json:"firstStartedTime,omitempty"`
+	CompletionTime      *metav1.Time               `json:"completionTime,omitempty"`
+}
+
+type StatefulSetRecoveryStatus struct {
+	StatefulSetUID string                        `json:"statefulSetUID"`
+	ClaimTemplates []RecoveryClaimTemplateStatus `json:"claimTemplates"`
+}
+
+type RecoveryClaimTemplateStatus struct {
+	Name                      string  `json:"name"`
+	VolumeAttributesClassName *string `json:"volumeAttributesClassName,omitempty"`
+}
+
+type VolumeAttributesClassState string
+
+const (
+	VolumeAttributesClassPending    VolumeAttributesClassState = "Pending"
+	VolumeAttributesClassInProgress VolumeAttributesClassState = "InProgress"
+	VolumeAttributesClassCompleted  VolumeAttributesClassState = "Completed"
+	VolumeAttributesClassFailed     VolumeAttributesClassState = "Failed"
+	VolumeAttributesClassStalled    VolumeAttributesClassState = "Stalled"
+	VolumeAttributesClassUnknown    VolumeAttributesClassState = "Unknown"
+)
+
+type PVCVolumeAttributesClassStatus struct {
+	Name               string  `json:"name"`
+	UID                string  `json:"uid,omitempty"`
+	TemplateName       string  `json:"templateName"`
+	DesiredClassName   string  `json:"desiredClassName"`
+	RequestedClassName *string `json:"requestedClassName,omitempty"`
+	CurrentClassName   *string `json:"currentClassName,omitempty"`
+	ModifyVolumeError  bool    `json:"modifyVolumeError,omitempty"`
+	// +kubebuilder:validation:Enum=Pending;InProgress;Completed;Failed;Stalled;Unknown
+	State            VolumeAttributesClassState `json:"state"`
+	Reason           string                     `json:"reason"`
+	Message          string                     `json:"message"`
+	LastProgressTime metav1.Time                `json:"lastProgressTime"`
+}
+
+type GroupVolumeAttributesClassStatus struct {
+	Name               string `json:"name"`
+	ObservedGeneration int64  `json:"observedGeneration"`
+	// +kubebuilder:validation:Enum=Pending;InProgress;Completed;Failed;Stalled;Unknown
+	State   VolumeAttributesClassState `json:"state"`
+	Reason  string                     `json:"reason"`
+	Message string                     `json:"message"`
+}
+
+type VolumeAttributesClassStatus struct {
+	ObservedGeneration int64 `json:"observedGeneration"`
+	// +kubebuilder:validation:Enum=Pending;InProgress;Completed;Failed;Stalled;Unknown
+	State   VolumeAttributesClassState         `json:"state"`
+	Reason  string                             `json:"reason"`
+	Message string                             `json:"message"`
+	PVCs    []PVCVolumeAttributesClassStatus   `json:"pvcs,omitempty"`
+	Groups  []GroupVolumeAttributesClassStatus `json:"groups,omitempty"`
+}
+
+type UnusedPVCStatus struct {
+	Name                      string                            `json:"name"`
+	UID                       string                            `json:"uid"`
+	TemplateName              string                            `json:"templateName"`
+	Phase                     corev1.PersistentVolumeClaimPhase `json:"phase,omitempty"`
+	VolumeName                string                            `json:"volumeName,omitempty"`
+	VolumeAttributesClassName *string                           `json:"volumeAttributesClassName,omitempty"`
+	Reason                    string                            `json:"reason"`
+	Message                   string                            `json:"message"`
+	FirstObservedTime         metav1.Time                       `json:"firstObservedTime"`
+}
+
+type StorageOperationStatus struct {
+	ID              string                                 `json:"id"`
+	PVCName         string                                 `json:"pvcName"`
+	PVCUID          string                                 `json:"pvcUID"`
+	AdmissionTarget *VolumeAttributesClassAdmissionFailure `json:"admissionTarget,omitempty"`
+}
+
+type VolumeAttributesClassAdmissionFailure struct {
+	PVCName          string `json:"pvcName"`
+	PVCUID           string `json:"pvcUID"`
+	TemplateName     string `json:"templateName"`
+	DesiredClassName string `json:"desiredClassName"`
+	// +kubebuilder:validation:MaxLength=64
+	Fingerprint string `json:"fingerprint"`
+}
+
+type StorageStatus struct {
+	Operation                              *StorageOperationStatus                 `json:"operation,omitempty"`
+	VolumeAttributesClass                  *VolumeAttributesClassStatus            `json:"volumeAttributesClass,omitempty"`
+	UnusedPVCs                             []UnusedPVCStatus                       `json:"unusedPVCs,omitempty"`
+	VolumeAttributesClassAdmissionFailures []VolumeAttributesClassAdmissionFailure `json:"volumeAttributesClassAdmissionFailures,omitempty"`
 }
 
 // MarklogicGroupStatus defines the observed state of MarklogicGroup
 type MarklogicGroupStatus struct {
+	// Replicas is the owned StatefulSet's observed pod count, including pods held for draining.
+	// +optional
+	Replicas int32 `json:"replicas"`
+	// Selector is the serialized label selector for this group's pods.
+	Selector string `json:"selector,omitempty"`
 	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
 	Conditions         []metav1.Condition       `json:"conditions,omitempty"`
 	Stage              string                   `json:"stage,omitempty"`
 	MarkLogicPods      []corev1.ObjectReference `json:"active,omitempty"`
 	VolumeResizeStatus *VolumeResizeStatus      `json:"volumeResizeStatus,omitempty"`
+	Storage            *StorageStatus           `json:"storage,omitempty"`
 
 	// +optional
 	MarklogicGroupStatus InternalState `json:"markLogicGroupStatus,omitempty"`
@@ -226,16 +327,173 @@ type DynamicGroupStatus struct {
 	LocalReadyReplicas  int32               `json:"localReadyReplicas,omitempty"`
 	ReadyReplicas       int32               `json:"readyReplicas,omitempty"`
 	Hosts               []DynamicHostStatus `json:"hosts,omitempty"`
+	Drain               *DynamicDrainStatus `json:"drain,omitempty"`
+}
+
+// DynamicDrainPhase is the phase of a planned scale-in, including legacy phases
+// accepted during checkpoint migration.
+// +kubebuilder:validation:Enum=Prepared;RemovingHost;Pending;DrainingHAProxy;WaitingForWork;RetiringHost;DeletingPod;Completed;Blocked;Cancelling;Cancelled
+type DynamicDrainPhase string
+
+const (
+	DynamicDrainPhasePending         DynamicDrainPhase = "Pending"
+	DynamicDrainPhaseDrainingHAProxy DynamicDrainPhase = "DrainingHAProxy"
+	DynamicDrainPhaseWaitingForWork  DynamicDrainPhase = "WaitingForWork"
+	DynamicDrainPhaseRetiringHost    DynamicDrainPhase = "RetiringHost"
+	DynamicDrainPhaseDeletingPod     DynamicDrainPhase = "DeletingPod"
+	DynamicDrainPhaseCompleted       DynamicDrainPhase = "Completed"
+	DynamicDrainPhaseBlocked         DynamicDrainPhase = "Blocked"
+	DynamicDrainPhaseCancelling      DynamicDrainPhase = "Cancelling"
+	DynamicDrainPhaseCancelled       DynamicDrainPhase = "Cancelled"
+)
+
+// +kubebuilder:validation:Enum=Unknown;Verified;NotApplicable
+type DynamicDrainObservationState string
+
+const (
+	DynamicDrainObservationUnknown       DynamicDrainObservationState = "Unknown"
+	DynamicDrainObservationVerified      DynamicDrainObservationState = "Verified"
+	DynamicDrainObservationNotApplicable DynamicDrainObservationState = "NotApplicable"
+)
+
+// DynamicDrainStatus records one retirement. Flat identity fields are retained
+// for upgrading legacy checkpoints; new operations use Target and Checkpoint.
+type DynamicDrainStatus struct {
+	OperationID              string                        `json:"operationId,omitempty"`
+	Attempt                  int32                         `json:"attempt,omitempty"`
+	ObservedGeneration       int64                         `json:"observedGeneration,omitempty"`
+	RequestedReplicas        int32                         `json:"requestedReplicas,omitempty"`
+	HeldReplicas             int32                         `json:"heldReplicas,omitempty"`
+	Target                   DynamicDrainTarget            `json:"target,omitempty"`
+	Phase                    DynamicDrainPhase             `json:"phase"`
+	ResumePhase              DynamicDrainPhase             `json:"resumePhase,omitempty"`
+	Reason                   string                        `json:"reason,omitempty"`
+	Message                  string                        `json:"message,omitempty"`
+	TimeoutSeconds           int32                         `json:"timeoutSeconds,omitempty"`
+	StartedAt                *metav1.Time                  `json:"startedAt,omitempty"`
+	Deadline                 *metav1.Time                  `json:"deadline,omitempty"`
+	LastTransitionTime       *metav1.Time                  `json:"lastTransitionTime,omitempty"`
+	LastObservationTime      *metav1.Time                  `json:"lastObservationTime,omitempty"`
+	NextRetryAt              *metav1.Time                  `json:"nextRetryAt,omitempty"`
+	RetryCount               int32                         `json:"retryCount,omitempty"`
+	HAProxy                  *DynamicDrainHAProxyStatus    `json:"haproxy,omitempty"`
+	MarkLogic                *DynamicDrainMarkLogicStatus  `json:"marklogic,omitempty"`
+	LastError                *DynamicDrainError            `json:"lastError,omitempty"`
+	Checkpoint               *DynamicDrainRetirementRecord `json:"retirementCheckpoint,omitempty"`
+	LastHandledRetryToken    string                        `json:"lastHandledRetryToken,omitempty"`
+	TrafficRestoreAuthorized bool                          `json:"trafficRestoreAuthorized,omitempty"`
+	// UnplannedTermination records degraded cleanup of an externally terminating target.
+	// It does not assert that traffic or work drained successfully.
+	UnplannedTermination bool         `json:"unplannedTermination,omitempty"`
+	CompletedAt          *metav1.Time `json:"completedAt,omitempty"`
+	PodName              string       `json:"podName,omitempty"`
+	PodUID               types.UID    `json:"podUID,omitempty"`
+	Hostname             string       `json:"hostname,omitempty"`
+	HostID               string       `json:"hostId,omitempty"`
+	GroupName            string       `json:"groupName,omitempty"`
+	StatefulSetUID       types.UID    `json:"statefulSetUID,omitempty"`
+	ClusterName          string       `json:"clusterName,omitempty"`
+	ClusterUID           types.UID    `json:"clusterUID,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	FromReplicas int32       `json:"fromReplicas,omitempty"`
+	PVCBacked    bool        `json:"pvcBacked,omitempty"`
+	ObservedAt   metav1.Time `json:"observedAt,omitempty,omitzero"`
+}
+
+type DynamicDrainTarget struct {
+	PodName        string `json:"podName,omitempty"`
+	PodUID         string `json:"podUID,omitempty"`
+	Ordinal        int32  `json:"ordinal,omitempty"`
+	Hostname       string `json:"hostname,omitempty"`
+	HostID         string `json:"hostId,omitempty"`
+	StatefulSetUID string `json:"statefulSetUID,omitempty"`
+	GroupUID       string `json:"groupUID,omitempty"`
+	GroupName      string `json:"groupName,omitempty"`
+	ClusterName    string `json:"clusterName,omitempty"`
+	ClusterUID     string `json:"clusterUID,omitempty"`
+	PVCBacked      bool   `json:"pvcBacked,omitempty"`
+}
+
+type DynamicDrainHAProxyStatus struct {
+	State               DynamicDrainObservationState `json:"state,omitempty"`
+	ConfigHash          string                       `json:"configHash,omitempty"`
+	ServingPods         int32                        `json:"servingPods,omitempty"`
+	ConfirmedPods       int32                        `json:"confirmedPods,omitempty"`
+	OldWorkers          *int32                       `json:"oldWorkers,omitempty"`
+	Message             string                       `json:"message,omitempty"`
+	LastSuccessfulCheck *metav1.Time                 `json:"lastSuccessfulCheck,omitempty"`
+}
+
+type DynamicDrainMarkLogicStatus struct {
+	State               DynamicDrainObservationState `json:"state,omitempty"`
+	HostID              string                       `json:"hostId,omitempty"`
+	ActiveRequests      *int64                       `json:"activeRequests,omitempty"`
+	QueuedTasks         *int64                       `json:"queuedTasks,omitempty"`
+	ExecutingTasks      *int64                       `json:"executingTasks,omitempty"`
+	Message             string                       `json:"message,omitempty"`
+	LastSuccessfulCheck *metav1.Time                 `json:"lastSuccessfulCheck,omitempty"`
+}
+
+type DynamicDrainError struct {
+	Component string       `json:"component,omitempty"`
+	Reason    string       `json:"reason,omitempty"`
+	Message   string       `json:"message,omitempty"`
+	Time      *metav1.Time `json:"time,omitempty"`
+}
+
+type DynamicDrainRetirementRecord struct {
+	RemovalRequested      bool         `json:"removalRequested,omitempty"`
+	DrainVerifiedAt       *metav1.Time `json:"drainVerifiedAt,omitempty"`
+	MembershipAction      string       `json:"membershipAction,omitempty"`
+	MembershipConfirmedAt *metav1.Time `json:"membershipConfirmedAt,omitempty"`
+	ReplicasFrom          int32        `json:"replicasFrom,omitempty"`
+	ReplicasTo            int32        `json:"replicasTo,omitempty"`
+	AuthorizedAt          *metav1.Time `json:"authorizedAt,omitempty"`
 }
 
 type DynamicHostStatus struct {
-	PodName     string       `json:"podName,omitempty"`
-	Hostname    string       `json:"hostname,omitempty"`
-	HostID      string       `json:"hostId,omitempty"`
-	State       string       `json:"state,omitempty"`
-	Message     string       `json:"message,omitempty"`
-	Attempts    int32        `json:"attempts,omitempty"`
-	LastUpdated *metav1.Time `json:"lastUpdated,omitempty"`
+	PodName string `json:"podName,omitempty"`
+	// PodUID identifies the pod instance this entry was last recorded for, so a recreated pod
+	// with the same name can be told apart.
+	PodUID string `json:"podUID,omitempty"`
+	// MemberPodUID identifies the pod instance whose MarkLogic host the recorded membership belongs
+	// to. A same-named member seen for another pod instance is a leftover of the replaced pod. The
+	// value "unknown-previous-instance" marks a leftover whose owner was never recorded (status
+	// written by 1.3.x).
+	MemberPodUID string       `json:"memberPodUID,omitempty"`
+	Hostname     string       `json:"hostname,omitempty"`
+	HostID       string       `json:"hostId,omitempty"`
+	State        string       `json:"state,omitempty"`
+	Message      string       `json:"message,omitempty"`
+	Attempts     int32        `json:"attempts,omitempty"`
+	LastUpdated  *metav1.Time `json:"lastUpdated,omitempty"`
+	// RemovalAttempts counts dispatch attempts for the stale member identified by HostID,
+	// regardless of the request outcome. It resets when that member is no longer listed.
+	RemovalAttempts int32 `json:"removalAttempts,omitempty"`
+	// PendingInit records a restart-recovery init whose outcome is unknown. It belongs to the pod
+	// instance the init was sent to and is dropped when that pod is replaced.
+	PendingInit *DynamicHostPendingInit `json:"pendingInit,omitempty"`
+	// IdentityHistory preserves additional host IDs across unresolved EmptyDir replacements.
+	// It is cleared when membership is confirmed.
+	IdentityHistory *DynamicHostIdentityHistory `json:"identityHistory,omitempty"`
+}
+
+// DynamicHostIdentityHistory records exclusions, never permission to route traffic.
+type DynamicHostIdentityHistory struct {
+	// Observed maps each additional host ID to the only Pod UID that could have joined
+	// with it, or an empty string if it predates the pending join.
+	// +kubebuilder:validation:MaxProperties=16
+	Observed map[string]string `json:"observed,omitempty"`
+	// Exhausted stops automatic recovery if another identity cannot be recorded safely.
+	Exhausted bool `json:"exhausted,omitempty"`
+}
+
+// DynamicHostPendingInit identifies an init request whose outcome is unknown.
+type DynamicHostPendingInit struct {
+	// PodUID is the pod instance the init request was sent to.
+	PodUID string `json:"podUID"`
+	// RecheckAfter is the earliest time the host may be treated as not joined if it is still absent.
+	RecheckAfter metav1.Time `json:"recheckAfter"`
 }
 
 func (status *MarklogicGroupStatus) SetCondition(condition metav1.Condition) {
@@ -272,7 +530,8 @@ type GroupConfig struct {
 	// +kubebuilder:default:="Default"
 	Name string `json:"name,omitempty"`
 	// +kubebuilder:default:=true
-	EnableXdqpSsl bool `json:"enableXdqpSsl,omitempty"`
+	// +optional
+	EnableXdqpSsl *bool `json:"enableXdqpSsl,omitempty"`
 }
 
 type License struct {
@@ -283,6 +542,7 @@ type License struct {
 //+kubebuilder:object:root=true
 //+kubebuilder:metadata:annotations="helm.sh/resource-policy=keep"
 //+kubebuilder:subresource:status
+//+kubebuilder:subresource:scale:specpath=.spec.replicas,statuspath=.status.replicas,selectorpath=.status.selector
 
 // MarklogicGroup is the Schema for the marklogicgroup API
 type MarklogicGroup struct {

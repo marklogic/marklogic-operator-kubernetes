@@ -1,5 +1,21 @@
 # Fluent Bit Log Collection
 
+## Group configuration and upgrades
+
+Each group with logging enabled mounts `<group>-fluent-bit` at `/fluent-bit/etc/`.
+The container, volume and configuration file names stay the same. Set `outputs` to
+a YAML list as shown below, use `stdout`, or omit it for JSON lines on standard
+output. Use a YAML list for custom filters, inputs and parsers as well. Classic
+`[OUTPUT]` sections cannot be embedded in the generated YAML.
+
+During an upgrade from 1.3.x, existing pods continue to mount the old `fluent-bit`
+ConfigMap. The operator leaves that object untouched. Check its owner and keep
+that group until all old pods have been replaced. With `OnDelete`, rotate pods
+in a maintenance window following your normal availability checks. Verify the
+ConfigMap reference, sidecar readiness and destination for each group before
+retiring the old configuration. A conflicting group-specific ConfigMap must be
+resolved by its owner before reconciliation can proceed.
+
 ## Secret-Backed Environment Variables
 
 The Fluent Bit sidecar can consume Kubernetes environment variables configured in `spec.logCollection.env`. This uses the standard Kubernetes `EnvVar` schema, including `valueFrom.secretKeyRef`, so secret values are not written to the Fluent Bit ConfigMap.

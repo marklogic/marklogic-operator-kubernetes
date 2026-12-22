@@ -26,8 +26,11 @@ import (
 	"testing"
 	"time"
 
+	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
+	testutils "github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/e2e-framework/klient/conf"
@@ -57,7 +60,7 @@ const helmChart = "charts/marklogic-operator-kubernetes"
 // watchedNamespaces is the comma-separated list of namespaces the operator watches.
 // Every test namespace in this suite must appear here — the namespace-scoped operator
 // only has a Role/RoleBinding in these namespaces (no ClusterRole backstop).
-var watchedNamespaces = envOrDefault("E2E_WATCHED_NAMESPACES", "ml-ns-test,ml-ns-ednode,ml-ns-tls,ml-ns-tls-named,ml-ns-tls-ednode,ml-ns-haproxy-path,ml-ns-haproxy,ml-ns-log,ml-ns-resize-a,ml-ns-resize-b")
+var watchedNamespaces = envOrDefault("E2E_WATCHED_NAMESPACES", "ml-ns-test,ml-ns-ednode,ml-ns-tls,ml-ns-tls-named,ml-ns-tls-ednode,ml-ns-haproxy-path,ml-ns-haproxy,ml-ns-log,ml-ns-resize-a,ml-ns-resize-b,ml-ns-vac,ml-ns-object-storage")
 
 var (
 	testEnv             env.Environment
@@ -81,8 +84,9 @@ func namespaceLabels() map[string]string {
 // ── Test summary tracker ──────────────────────────────────────────────────────
 
 type testResult struct {
-	name   string
-	passed bool
+	name    string
+	passed  bool
+	skipped bool
 }
 
 var (
@@ -91,12 +95,16 @@ var (
 )
 
 // trackTest registers t in the global summary. Call it at the top of each Test* function.
-// t.Cleanup runs after the test (and all its sub-tests) complete, so t.Failed() is final.
+// t.Cleanup runs after the test (and all its sub-tests) complete, so t.Failed()/t.Skipped() are final.
 func trackTest(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {
 		trackMu.Lock()
-		trackedTests = append(trackedTests, testResult{name: t.Name(), passed: !t.Failed()})
+		trackedTests = append(trackedTests, testResult{
+			name:    t.Name(),
+			passed:  !t.Failed() && !t.Skipped(),
+			skipped: t.Skipped(),
+		})
 		trackMu.Unlock()
 	})
 }
@@ -111,8 +119,11 @@ func printTestSummary() {
 	total := len(results)
 	passed := 0
 	var failed []string
+	skipped := 0
 	for _, r := range results {
-		if r.passed {
+		if r.skipped {
+			skipped++
+		} else if r.passed {
 			passed++
 		} else {
 			failed = append(failed, r.name)
@@ -123,9 +134,10 @@ func printTestSummary() {
 	fmt.Println("╔══════════════════════════════════════════════════════════════╗")
 	fmt.Println("║               E2E-HELM TEST SUITE SUMMARY                   ║")
 	fmt.Println("╠══════════════════════════════════════════════════════════════╣")
-	fmt.Printf("║  Total  : %-51d║\n", total)
-	fmt.Printf("║  Passed : %-51d║\n", passed)
-	fmt.Printf("║  Failed : %-51d║\n", len(failed))
+	fmt.Printf("║  Top-level tests: %-42d║\n", total)
+	fmt.Printf("║  Passed  : %-50d║\n", passed)
+	fmt.Printf("║  Skipped : %-50d║\n", skipped)
+	fmt.Printf("║  Failed  : %-50d║\n", len(failed))
 	if len(failed) > 0 {
 		fmt.Println("╠══════════════════════════════════════════════════════════════╣")
 		fmt.Println("║  Failed tests:                                               ║")
@@ -138,6 +150,7 @@ func printTestSummary() {
 		}
 	}
 	fmt.Println("╚══════════════════════════════════════════════════════════════╝")
+	testutils.PrintSkippedChecks()
 	fmt.Println()
 }
 
@@ -162,6 +175,17 @@ func logDiagnostics(t *testing.T, ns string) {
 	t.Logf("Operator logs (last 50 lines):\n%s", p.Result())
 }
 
+func cleanupWatchedWorkload(ctx context.Context, t *testing.T, cfg *envconf.Config, namespace string) {
+	t.Helper()
+	resources := cfg.Client().Resources(namespace)
+	if err := marklogicv1.AddToScheme(resources.GetScheme()); err != nil {
+		t.Fatal(err)
+	}
+	if err := testutils.CleanupWatchedWorkload(ctx, resources.GetControllerRuntimeClient(), namespace); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMain(m *testing.M) {
 	path := conf.ResolveKubeConfigFile()
 	cfg, err := envconf.NewFromFlags()
@@ -177,6 +201,11 @@ func TestMain(m *testing.M) {
 	log.Printf("e2e-helm: operator namespace: %s", helmNS)
 	log.Printf("e2e-helm: reuse existing operator install: %v", useExistingOperator)
 
+	// Finish also runs after a failed setup. On persistent EKS only remove
+	// namespaces successfully created by this installation.
+	eks := os.Getenv("E2E_RUNTIME") == "eks"
+	created := map[string]*corev1.Namespace{}
+	var installAttempted, uninstallFailed, cleanupFailed bool
 	testEnv.Setup(
 		// Ensure the operator namespace is clean before installing.
 		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
@@ -187,6 +216,9 @@ func TestMain(m *testing.M) {
 			log.Printf("Ensuring clean operator namespace: %s", helmNS)
 			client := cfg.Client()
 			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: helmNS}}
+			if eks {
+				return ctx, nil // Require a successful Create below instead of adopting the namespace.
+			}
 			if err := client.Resources().Get(ctx, helmNS, "", ns); err == nil {
 				log.Printf("Deleting existing namespace %s", helmNS)
 				_ = client.Resources().Delete(ctx, ns)
@@ -206,6 +238,14 @@ func TestMain(m *testing.M) {
 			if useExistingOperator {
 				return ctx, nil
 			}
+			if eks {
+				ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: helmNS}}
+				if err := cfg.Client().Resources().Create(ctx, ns); err != nil {
+					return ctx, fmt.Errorf("creating EKS operator namespace: %w", err)
+				}
+				created[helmNS] = ns
+				return ctx, nil
+			}
 			return envfuncs.CreateNamespace(helmNS)(ctx, cfg)
 		},
 
@@ -214,10 +254,13 @@ func TestMain(m *testing.M) {
 		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
 			client := cfg.Client()
 			for _, ns := range strings.Split(watchedNamespaces, ",") {
-				if err := client.Resources().Create(ctx, &corev1.Namespace{
-					ObjectMeta: metav1.ObjectMeta{Name: ns},
-				}); err != nil && !apierrors.IsAlreadyExists(err) {
-					return ctx, fmt.Errorf("failed to create watched namespace %s: %w", ns, err)
+				watched := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}
+				if err := client.Resources().Create(ctx, watched); err != nil {
+					if !apierrors.IsAlreadyExists(err) || (eks && !useExistingOperator) {
+						return ctx, fmt.Errorf("failed to create watched namespace %s: %w", ns, err)
+					}
+				} else {
+					created[ns] = watched
 				}
 				log.Printf("Watched namespace ready: %s", ns)
 			}
@@ -244,15 +287,23 @@ func TestMain(m *testing.M) {
 			}
 			log.Printf("Installing operator via Helm (scope=namespace, metrics.secure=false)...")
 
-			if err := resetMarkLogicCRDsForHelmInstall(); err != nil {
-				return ctx, err
+			// EKS uses the read-only suite boundary check. Adopt empty retained
+			// definitions without stripping finalizers or deleting cluster-wide RBAC.
+			if !eks {
+				if err := resetMarkLogicCRDsForHelmInstall(); err != nil {
+					return ctx, err
+				}
+
+				if err := cleanupClusterScopedRBACArtifacts(); err != nil {
+					return ctx, err
+				}
 			}
 
-			if err := cleanupClusterScopedRBACArtifacts(); err != nil {
+			resources := cfg.Client().Resources()
+			if err := apiextensionsv1.AddToScheme(resources.GetScheme()); err != nil {
 				return ctx, err
 			}
-
-			if err := adoptExistingCRDsForHelm(); err != nil {
+			if err := marklogicv1.AddToScheme(resources.GetScheme()); err != nil {
 				return ctx, err
 			}
 
@@ -283,9 +334,38 @@ func TestMain(m *testing.M) {
 				if tag != "" {
 					args = append(args, "--set", "controllerManager.manager.image.tag="+tag)
 				}
-				args = append(args, "--set", "controllerManager.manager.image.pullPolicy=Never")
+				// EKS pulls a unique build tag from ECR. Only Minikube preloads the image.
+				if !eks {
+					args = append(args, "--set", "controllerManager.manager.image.pullPolicy=Never")
+				}
+				// The chart's fixed reloader tag does not exist for a locally built operator image, so use
+				// the operator image's tag (empty falls back to the chart's operator tag). The repository
+				// still comes from the chart's default <image.repository>:<haproxyReloaderTag>.
+				args = append(args, "--set", "controllerManager.manager.haproxyReloaderTag="+tag)
 			}
 
+			if eks {
+				template := exec.CommandContext(ctx, "helm", "template", helmRelease, helmChart,
+					"--namespace", helmNS, "--show-only", "templates/marklogiccluster-crd.yaml",
+					"--show-only", "templates/marklogicgroup-crd.yaml")
+				out, err := template.Output()
+				if err != nil {
+					return ctx, fmt.Errorf("rendering fresh Helm CRDs: %w", err)
+				}
+				expected, err := testutils.DecodeMarkLogicCRDs(string(out))
+				if err != nil {
+					return ctx, err
+				}
+				for _, ns := range created {
+					if err := testutils.CheckEKSNamespace(ctx, resources.GetControllerRuntimeClient(), ns); err != nil {
+						return ctx, err
+					}
+				}
+				if err := testutils.AdoptEmptyMarkLogicCRDs(ctx, resources.GetControllerRuntimeClient(), helmRelease, helmNS, expected, 2*time.Minute); err != nil {
+					return ctx, err
+				}
+			}
+			installAttempted = true
 			// #nosec G204 — fixed args are package constants; E2E_DOCKER_IMAGE is validated above
 			cmd := exec.Command("helm", args...)
 			cmd.Stdout = os.Stdout
@@ -315,6 +395,11 @@ func TestMain(m *testing.M) {
 			); err != nil {
 				return ctx, fmt.Errorf("operator deployment not available: %w", err)
 			}
+			if eks {
+				if err := testutils.CheckEKSOperatorImage(ctx, client, helmNS, dockerImage); err != nil {
+					return ctx, err
+				}
+			}
 			log.Println("Operator deployment is available")
 			return ctx, nil
 		},
@@ -323,8 +408,18 @@ func TestMain(m *testing.M) {
 	testEnv.Finish(
 		// Uninstall the Helm release.
 		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-			if useExistingOperator {
+			if useExistingOperator || (eks && created[helmNS] == nil) {
 				return ctx, nil
+			}
+			if eks {
+				if !installAttempted {
+					return ctx, nil
+				}
+				if err := testutils.CheckEKSNamespace(ctx, cfg.Client().Resources().GetControllerRuntimeClient(), created[helmNS]); err != nil {
+					uninstallFailed = true
+					log.Printf("Refusing Helm uninstall in unverified namespace %s", helmNS)
+					return ctx, nil
+				}
 			}
 			log.Printf("Uninstalling Helm release %s", helmRelease)
 			// #nosec G204 — helmRelease and helmNS are package constants
@@ -332,12 +427,24 @@ func TestMain(m *testing.M) {
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
 			if err := cmd.Run(); err != nil {
+				uninstallFailed = true
 				log.Printf("Warning: helm uninstall failed: %v", err)
 			}
 			return ctx, nil
 		},
 		func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-			if useExistingOperator {
+			if useExistingOperator || (eks && created[helmNS] == nil) {
+				return ctx, nil
+			}
+			if eks && uninstallFailed {
+				log.Printf("Preserving EKS namespace %s and release metadata after failed uninstall", helmNS)
+				return ctx, nil
+			}
+			if eks {
+				if err := testutils.DeleteEKSNamespace(ctx, cfg.Client().Resources().GetControllerRuntimeClient(), created[helmNS]); err != nil {
+					cleanupFailed = true
+					log.Printf("Operator namespace cleanup failed: %v", err)
+				}
 				return ctx, nil
 			}
 			return envfuncs.DeleteNamespace(helmNS)(ctx, cfg)
@@ -350,6 +457,15 @@ func TestMain(m *testing.M) {
 			}
 			client := cfg.Client()
 			for _, ns := range strings.Split(watchedNamespaces, ",") {
+				if eks {
+					if created[ns] != nil {
+						if err := testutils.DeleteEKSNamespace(ctx, client.Resources().GetControllerRuntimeClient(), created[ns]); err != nil {
+							cleanupFailed = true
+							log.Printf("Watched namespace cleanup failed: %v", err)
+						}
+					}
+					continue
+				}
 				if err := client.Resources().Delete(ctx, &corev1.Namespace{
 					ObjectMeta: metav1.ObjectMeta{Name: ns},
 				}); err != nil && !apierrors.IsNotFound(err) {
@@ -361,47 +477,11 @@ func TestMain(m *testing.M) {
 	)
 
 	exitCode := testEnv.Run(m)
+	if eks && (uninstallFailed || cleanupFailed) {
+		exitCode = 1
+	}
 	printTestSummary()
 	os.Exit(exitCode)
-}
-
-func adoptExistingCRDsForHelm() error {
-	crds := []string{
-		"marklogicclusters.marklogic.progress.com",
-		"marklogicgroups.marklogic.progress.com",
-	}
-
-	for _, crd := range crds {
-		checkCmd := exec.Command("kubectl", "--request-timeout=20s", "get", "crd", crd, "-o", "name", "--ignore-not-found")
-		checkOut, err := checkCmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("failed checking CRD %s: %w: %s", crd, err, strings.TrimSpace(string(checkOut)))
-		}
-		if strings.TrimSpace(string(checkOut)) == "" {
-			continue
-		}
-
-		log.Printf("Adopting existing CRD %s into Helm release ownership", crd)
-
-		labelCmd := exec.Command("kubectl", "--request-timeout=20s", "label", "crd", crd, "app.kubernetes.io/managed-by=Helm", "--overwrite")
-		labelOut, err := labelCmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("failed labeling CRD %s for Helm ownership: %w: %s", crd, err, strings.TrimSpace(string(labelOut)))
-		}
-
-		annotateCmd := exec.Command(
-			"kubectl", "--request-timeout=20s", "annotate", "crd", crd,
-			"meta.helm.sh/release-name="+helmRelease,
-			"meta.helm.sh/release-namespace="+helmNS,
-			"--overwrite",
-		)
-		annotateOut, err := annotateCmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("failed annotating CRD %s for Helm ownership: %w: %s", crd, err, strings.TrimSpace(string(annotateOut)))
-		}
-	}
-
-	return nil
 }
 
 func resetMarkLogicCRDsForHelmInstall() error {

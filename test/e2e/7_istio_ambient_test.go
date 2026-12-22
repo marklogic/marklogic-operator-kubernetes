@@ -55,46 +55,8 @@ func isIstioAmbientEnabled() bool {
 }
 
 // createAmbientNamespace creates a namespace with the Istio Ambient mode label.
-// It deletes any pre-existing namespace first to ensure idempotent re-runs.
 func createAmbientNamespace(ctx context.Context, t *testing.T, c *envconf.Config, nsName string) error {
 	client := c.Client()
-
-	// Clean up any existing namespace from a previous interrupted run
-	existing := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}
-	if err := client.Resources().Delete(ctx, existing); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("failed to delete pre-existing namespace %s: %w", nsName, err)
-		}
-		// Namespace doesn't exist, proceed with creation
-	} else {
-		t.Logf("Deleted pre-existing namespace %s, waiting for cleanup...", nsName)
-		deletionCompleted := false
-		for i := 0; i < 60; i++ {
-			check := &corev1.Namespace{}
-			err := client.Resources().Get(ctx, nsName, "", check)
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					deletionCompleted = true
-					break
-				}
-				return fmt.Errorf("error checking namespace deletion status: %w", err)
-			}
-			time.Sleep(2 * time.Second)
-		}
-		if !deletionCompleted {
-			// Final verification to avoid attempting to recreate a namespace that is still terminating.
-			check := &corev1.Namespace{}
-			if err := client.Resources().Get(ctx, nsName, "", check); err != nil {
-				if !apierrors.IsNotFound(err) {
-					return fmt.Errorf("error verifying namespace deletion status: %w", err)
-				}
-				// NotFound here means deletion completed just after the loop ended; safe to proceed.
-			} else {
-				return fmt.Errorf("namespace %s still exists or is terminating after waiting for deletion", nsName)
-			}
-		}
-	}
-
 	namespace := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: nsName,
@@ -103,17 +65,9 @@ func createAmbientNamespace(ctx context.Context, t *testing.T, c *envconf.Config
 			},
 		},
 	}
-	if err := client.Resources().Create(ctx, namespace); err != nil {
-		return fmt.Errorf("failed to create ambient namespace: %w", err)
+	if isEKS() {
+		return utils.CreateTestFixture(ctx, t, client.Resources().GetControllerRuntimeClient(), namespace)
 	}
-	t.Logf("Created Istio Ambient namespace: %s", nsName)
-	return nil
-}
-
-// createStandardNamespace creates a namespace without Istio labels.
-// It deletes any pre-existing namespace first to ensure idempotent re-runs.
-func createStandardNamespace(ctx context.Context, t *testing.T, c *envconf.Config, nsName string) error {
-	client := c.Client()
 
 	// Clean up any existing namespace from a previous interrupted run
 	existing := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}
@@ -151,11 +105,61 @@ func createStandardNamespace(ctx context.Context, t *testing.T, c *envconf.Confi
 		}
 	}
 
+	if err := client.Resources().Create(ctx, namespace); err != nil {
+		return fmt.Errorf("failed to create ambient namespace: %w", err)
+	}
+	t.Logf("Created Istio Ambient namespace: %s", nsName)
+	return nil
+}
+
+// createStandardNamespace creates a namespace without Istio labels.
+func createStandardNamespace(ctx context.Context, t *testing.T, c *envconf.Config, nsName string) error {
+	client := c.Client()
 	namespace := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: nsName,
 		},
 	}
+	if isEKS() {
+		return utils.CreateTestFixture(ctx, t, client.Resources().GetControllerRuntimeClient(), namespace)
+	}
+
+	// Clean up any existing namespace from a previous interrupted run
+	existing := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}
+	if err := client.Resources().Delete(ctx, existing); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("failed to delete pre-existing namespace %s: %w", nsName, err)
+		}
+		// Namespace doesn't exist, proceed with creation
+	} else {
+		t.Logf("Deleted pre-existing namespace %s, waiting for cleanup...", nsName)
+		deletionCompleted := false
+		for i := 0; i < 60; i++ {
+			check := &corev1.Namespace{}
+			err := client.Resources().Get(ctx, nsName, "", check)
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					deletionCompleted = true
+					break
+				}
+				return fmt.Errorf("error checking namespace deletion status: %w", err)
+			}
+			time.Sleep(2 * time.Second)
+		}
+		if !deletionCompleted {
+			// Final verification to avoid attempting to recreate a namespace that is still terminating.
+			check := &corev1.Namespace{}
+			if err := client.Resources().Get(ctx, nsName, "", check); err != nil {
+				if !apierrors.IsNotFound(err) {
+					return fmt.Errorf("error verifying namespace deletion status: %w", err)
+				}
+				// NotFound here means deletion completed just after the loop ended; safe to proceed.
+			} else {
+				return fmt.Errorf("namespace %s still exists or is terminating after waiting for deletion", nsName)
+			}
+		}
+	}
+
 	if err := client.Resources().Create(ctx, namespace); err != nil {
 		return fmt.Errorf("failed to create standard namespace: %w", err)
 	}
@@ -429,6 +433,7 @@ func waitForPodRestart(ctx context.Context, t *testing.T, c *envconf.Config, nam
 
 func TestIstioAmbientProvisioning(t *testing.T) {
 	trackTest(t)
+	runTopLevelParallel(t)
 	if !isIstioAmbientEnabled() {
 		t.Skip("Skipping: Istio ambient mode tests not enabled (set E2E_ISTIO_AMBIENT=true)")
 	}
@@ -445,7 +450,6 @@ func TestIstioAmbientProvisioning(t *testing.T) {
 		}
 
 		client := c.Client()
-		marklogicv1.AddToScheme(client.Resources(istioAmbientNs).GetScheme())
 
 		// Create admin secret
 		p := e2eutils.RunCommand(fmt.Sprintf(
@@ -622,7 +626,7 @@ func TestIstioAmbientProvisioning(t *testing.T) {
 	})
 
 	// Teardown
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		mlcluster := &marklogicv1.MarklogicCluster{
 			ObjectMeta: metav1.ObjectMeta{
@@ -649,6 +653,7 @@ func TestIstioAmbientProvisioning(t *testing.T) {
 
 func TestIstioAmbientResilience(t *testing.T) {
 	trackTest(t)
+	runTopLevelParallel(t)
 	if !isIstioAmbientEnabled() {
 		t.Skip("Skipping: Istio ambient mode tests not enabled (set E2E_ISTIO_AMBIENT=true)")
 	}
@@ -669,7 +674,6 @@ func TestIstioAmbientResilience(t *testing.T) {
 		}
 
 		client := c.Client()
-		marklogicv1.AddToScheme(client.Resources(resilienceNs).GetScheme())
 
 		p := e2eutils.RunCommand(fmt.Sprintf(
 			"kubectl -n %s create secret generic %s --from-literal=username=%s --from-literal=password=%s",
@@ -934,7 +938,7 @@ func TestIstioAmbientResilience(t *testing.T) {
 	})
 
 	// Teardown
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		mlcluster := &marklogicv1.MarklogicCluster{
 			ObjectMeta: metav1.ObjectMeta{
@@ -961,6 +965,7 @@ func TestIstioAmbientResilience(t *testing.T) {
 
 func TestIstioAmbientNetworkGatekeeper(t *testing.T) {
 	trackTest(t)
+	runTopLevelParallel(t)
 	if !isIstioAmbientEnabled() {
 		t.Skip("Skipping: Istio ambient mode tests not enabled (set E2E_ISTIO_AMBIENT=true)")
 	}
@@ -975,7 +980,6 @@ func TestIstioAmbientNetworkGatekeeper(t *testing.T) {
 		}
 
 		client := c.Client()
-		marklogicv1.AddToScheme(client.Resources(istioMultinodeNs).GetScheme())
 
 		p := e2eutils.RunCommand(fmt.Sprintf(
 			"kubectl -n %s create secret generic %s --from-literal=username=%s --from-literal=password=%s",
@@ -1101,7 +1105,7 @@ func TestIstioAmbientNetworkGatekeeper(t *testing.T) {
 	})
 
 	// Teardown
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		mlcluster := &marklogicv1.MarklogicCluster{
 			ObjectMeta: metav1.ObjectMeta{
@@ -1128,6 +1132,7 @@ func TestIstioAmbientNetworkGatekeeper(t *testing.T) {
 
 func TestNonIstioRegression(t *testing.T) {
 	trackTest(t)
+	runTopLevelParallel(t)
 	if !isIstioAmbientEnabled() {
 		t.Skip("Skipping: Istio ambient mode tests not enabled (set E2E_ISTIO_AMBIENT=true)")
 	}
@@ -1144,7 +1149,6 @@ func TestNonIstioRegression(t *testing.T) {
 		}
 
 		client := c.Client()
-		marklogicv1.AddToScheme(client.Resources(nonIstioNs).GetScheme())
 
 		p := e2eutils.RunCommand(fmt.Sprintf(
 			"kubectl -n %s create secret generic %s --from-literal=username=%s --from-literal=password=%s",
@@ -1275,7 +1279,7 @@ func TestNonIstioRegression(t *testing.T) {
 	})
 
 	// Teardown
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		mlcluster := &marklogicv1.MarklogicCluster{
 			ObjectMeta: metav1.ObjectMeta{

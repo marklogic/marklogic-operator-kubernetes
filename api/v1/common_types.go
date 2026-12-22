@@ -31,10 +31,34 @@ const (
 )
 
 type DynamicGroupConfig struct {
+	// Autoscaling delegates replica ownership to an external autoscaler.
+	// +optional
+	Autoscaling *DynamicAutoscalingConfig `json:"autoscaling,omitempty"`
 	// +kubebuilder:default:="PT15M"
 	// +kubebuilder:validation:Pattern="^$|^P(?:[0-9]+Y)?(?:[0-9]+M)?(?:[0-9]+W)?(?:[0-9]+D)?(?:T(?:[0-9]+H)?(?:[0-9]+M)?(?:[0-9]+(?:\\.[0-9]+)?S)?)?$"
 	// +kubebuilder:validation:XValidation:rule="self == '' || (self != 'P' && self != 'PT')",message="tokenDuration must include at least one ISO-8601 duration component"
 	TokenDuration string `json:"tokenDuration,omitempty"`
+	// DrainTimeoutSeconds bounds how long one planned scale-in operation may wait for its dynamic host
+	// to drain. A timeout blocks the operation; it never authorizes pod deletion.
+	// The value is captured when an operation attempt starts.
+	// +kubebuilder:default:=300
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	DrainTimeoutSeconds *int32 `json:"drainTimeoutSeconds,omitempty"`
+	// DrainPollIntervalSeconds is the interval between drain observations while work is still running.
+	// Transient failures back off exponentially from this interval up to 30 seconds.
+	// +kubebuilder:default:=5
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=60
+	// +optional
+	DrainPollIntervalSeconds *int32 `json:"drainPollIntervalSeconds,omitempty"`
+}
+
+type DynamicAutoscalingConfig struct {
+	// Enabled preserves externally managed child replicas during parent reconciliation.
+	// +kubebuilder:default:=false
+	Enabled bool `json:"enabled,omitempty"`
 }
 
 // Storage is the inteface to add pvc and pv support in marklogic
@@ -46,6 +70,9 @@ type Persistence struct {
 	// +kubebuilder:default:=parallel
 	ResizeStrategy   VolumeResizeStrategy `json:"resizeStrategy,omitempty"`
 	StorageClassName string               `json:"storageClassName,omitempty"`
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern="^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+	VolumeAttributesClassName *string `json:"volumeAttributesClassName,omitempty"`
 	// +kubebuilder:default:={ReadWriteOnce}
 	AccessModes []corev1.PersistentVolumeAccessMode `json:"accessModes,omitempty"`
 	Annotations map[string]string                   `json:"annotations,omitempty"`
@@ -79,7 +106,7 @@ type AdminAuth struct {
 type LogCollection struct {
 	// +kubebuilder:default:=false
 	Enabled bool `json:"enabled,omitempty"`
-	// +kubebuilder:default:="fluent/fluent-bit:5.1.0"
+	// +kubebuilder:default:="fluent/fluent-bit:5.2.1"
 	Image            string                        `json:"image,omitempty"`
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 	SecurityContext  *corev1.SecurityContext       `json:"securityContext,omitempty"`
@@ -111,7 +138,7 @@ type NetworkPolicy struct {
 }
 type HAProxy struct {
 	Enabled bool `json:"enabled,omitempty"`
-	// +kubebuilder:default:="haproxytech/haproxy-alpine:3.4.3"
+	// +kubebuilder:default:="haproxytech/haproxy:alpine-3.4.9"
 	Image                    string                        `json:"image,omitempty"`
 	ImagePullSecrets         []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 	PodSecurityContext       *corev1.PodSecurityContext    `json:"podSecurityContext,omitempty"`
@@ -134,6 +161,7 @@ type HAProxy struct {
 	Resources    corev1.ResourceRequirements `json:"resources,omitempty"`
 	Affinity     *corev1.Affinity            `json:"affinity,omitempty"`
 	NodeSelector map[string]string           `json:"nodeSelector,omitempty"`
+	Tolerations  []corev1.Toleration         `json:"tolerations,omitempty"`
 	Ingress      Ingress                     `json:"ingress,omitempty"`
 }
 
