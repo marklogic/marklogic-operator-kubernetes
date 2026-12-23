@@ -155,13 +155,35 @@ func failCreateOf[T client.Object](err error) func(client.Object) error {
 
 func TestClusterHandlerHappyPathAppliesObjectStorageAfterGroups(t *testing.T) {
 	t.Parallel()
-	h := handlerHarness(t, nil)
+	h := newOSHarnessWithoutBootstrap(t, func(c *marklogicv1.MarklogicCluster) { c.Spec.ObjectStorage.Azure = nil })
+	h.setSecret("aws-creds", "aws-uid-1", awsMaterial("1"))
 	res, err := h.context().ReconsileMarklogicClusterHandler()
-	if err != nil || res.RequeueAfter != 0 {
-		t.Fatalf("unexpected result %+v, %v", res, err)
+	if err != nil || res.RequeueAfter != objectStorageBootstrapRetry || h.creds.probes != 0 {
+		t.Fatalf("must await the group's governing Service, got %+v, %v", res, err)
 	}
-	if !h.groupExists("dnode") {
-		t.Fatalf("core group reconciliation should have run")
+	assertPhase(t, h.entry(providerAWS), marklogicv1.ObjectStoragePhasePending, marklogicv1.ObjectStorageReasonBootstrapNotReady)
+	// The fake API server does not assign a UID on Create.
+	group := &marklogicv1.MarklogicGroup{}
+	if err := h.c.Get(t.Context(), client.ObjectKey{Namespace: osNamespace, Name: "dnode"}, group); err != nil {
+		t.Fatal(err)
+	}
+	group.UID = "new-group"
+	if err := h.c.Update(t.Context(), group); err != nil {
+		t.Fatal(err)
+	}
+	oc := &OperatorContext{Ctx: t.Context(), Client: h.c, MarklogicGroup: group}
+	if step := oc.ReconcileServices(); step.Completed() {
+		_, err := step.Output()
+		t.Fatalf("creating bootstrap Service: %v", err)
+	}
+	res, err = h.context().ReconsileMarklogicClusterHandler()
+	if err != nil || res.RequeueAfter != objectStorageBootstrapRetry || h.creds.probes != 0 {
+		t.Fatalf("Service alone must not authorize bootstrap access, got %+v, %v", res, err)
+	}
+	h.seedBootstrapWorkload(group)
+	res, err = h.context().ReconsileMarklogicClusterHandler()
+	if err != nil || res.RequeueAfter != 0 || h.creds.probes != 1 || len(h.creds.aws) != 1 {
+		t.Fatalf("expected one application after bootstrap, got %+v, %v", res, err)
 	}
 	assertPhase(t, h.entry(providerAWS), marklogicv1.ObjectStoragePhaseApplied, "")
 }
@@ -169,7 +191,8 @@ func TestClusterHandlerHappyPathAppliesObjectStorageAfterGroups(t *testing.T) {
 func TestClusterHandlerServiceAccountFailureStillEvaluatesObjectStorage(t *testing.T) {
 	t.Parallel()
 	failure := errors.New("serviceaccount create failed")
-	h := handlerHarness(t, func(c *marklogicv1.MarklogicCluster) { c.Spec.ServiceAccountName = "workload" })
+	h := newOSHarnessWithoutBootstrap(t, func(c *marklogicv1.MarklogicCluster) { c.Spec.ServiceAccountName = "workload" })
+	h.setSecret("aws-creds", "aws-uid-1", awsMaterial("1"))
 	h.createErr = failCreateOf[*corev1.ServiceAccount](failure)
 
 	res, err := h.context().ReconsileMarklogicClusterHandler()
@@ -179,7 +202,11 @@ func TestClusterHandlerServiceAccountFailureStillEvaluatesObjectStorage(t *testi
 	if h.groupExists("dnode") {
 		t.Fatalf("existing prerequisite ordering must be preserved: groups are not created after a service account failure")
 	}
-	assertPhase(t, h.entry(providerAWS), marklogicv1.ObjectStoragePhaseApplied, "")
+	assertPhase(t, h.entry(providerAWS), marklogicv1.ObjectStoragePhasePending, marklogicv1.ObjectStorageReasonBootstrapNotReady)
+	assertPhase(t, h.entry(providerAzure), marklogicv1.ObjectStoragePhaseFailed, marklogicv1.ObjectStorageReasonSecretNotFound)
+	if h.creds.probes != 0 {
+		t.Fatal("must not authenticate to an unverified bootstrap")
+	}
 }
 
 func TestClusterHandlerAdminSecretFailureStillPersistsResolutionFailures(t *testing.T) {
@@ -203,7 +230,7 @@ func TestClusterHandlerAdminSecretFailureStillPersistsResolutionFailures(t *test
 func TestClusterHandlerGroupFailureDoesNotSkipObjectStorage(t *testing.T) {
 	t.Parallel()
 	failure := errors.New("group create failed")
-	h := handlerHarness(t, nil)
+	h := handlerHarness(t, withAdditionalGroup)
 	h.createErr = failCreateOf[*marklogicv1.MarklogicGroup](failure)
 
 	_, err := h.context().ReconsileMarklogicClusterHandler()
@@ -246,7 +273,7 @@ func TestClusterHandlerObjectStorageFailureDoesNotGateGroups(t *testing.T) {
 func TestClusterHandlerCoreErrorTakesPrecedenceOverObjectStorageRetry(t *testing.T) {
 	t.Parallel()
 	failure := errors.New("group create failed")
-	h := handlerHarness(t, nil)
+	h := handlerHarness(t, withAdditionalGroup)
 	h.creds.readyErr = errors.New("not ready")
 	h.createErr = failCreateOf[*marklogicv1.MarklogicGroup](failure)
 
@@ -255,6 +282,10 @@ func TestClusterHandlerCoreErrorTakesPrecedenceOverObjectStorageRetry(t *testing
 		t.Fatalf("a core error must not be turned into a timed retry, got %+v, %v", res, err)
 	}
 	assertPhase(t, h.entry(providerAWS), marklogicv1.ObjectStoragePhasePending, marklogicv1.ObjectStorageReasonBootstrapNotReady)
+}
+
+func withAdditionalGroup(c *marklogicv1.MarklogicCluster) {
+	c.Spec.MarkLogicGroups = append(c.Spec.MarkLogicGroups, &marklogicv1.MarklogicGroups{Name: "enode"})
 }
 
 func TestClusterHandlerObjectStorageRetryIsReturnedWithoutErrors(t *testing.T) {
@@ -455,4 +486,74 @@ func TestClusterHandlerHAProxyAndIngressHappyPath(t *testing.T) {
 		t.Fatalf("the Ingress should be created when HAProxy succeeds")
 	}
 	assertPhase(t, h.entry(providerAWS), marklogicv1.ObjectStoragePhaseApplied, "")
+}
+
+func TestClusterHandlerSyncsCommittedIngressWhileDrainIsBlocked(t *testing.T) {
+	h := handlerHarness(t, func(c *marklogicv1.MarklogicCluster) {
+		withHAProxy(true)(c)
+		replicas := int32(1)
+		c.Spec.MarkLogicGroups = append(c.Spec.MarkLogicGroups, &marklogicv1.MarklogicGroups{
+			Name: "other", IsDynamic: true, Replicas: &replicas, GroupConfig: &marklogicv1.GroupConfig{Name: "Other"},
+		})
+	})
+	ctx := t.Context()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(name string, obj client.Object) {
+		t.Helper()
+		must(h.c.Get(ctx, types.NamespacedName{Namespace: osNamespace, Name: name}, obj))
+	}
+	_, err := handlerHAProxyContext(t, h, true).ReconsileMarklogicClusterHandler()
+	must(err)
+	group := &marklogicv1.MarklogicGroup{}
+	get("other", group)
+	group.Status.Dynamic = &marklogicv1.DynamicGroupStatus{DesiredReplicas: 1, Drain: &marklogicv1.DynamicDrainStatus{
+		Phase: marklogicv1.DynamicDrainPhaseBlocked, Reason: drainReasonTimedOut, ResumePhase: marklogicv1.DynamicDrainPhaseDrainingHAProxy,
+		OperationID: "op", HeldReplicas: 2, RequestedReplicas: 1,
+		Target: marklogicv1.DynamicDrainTarget{PodName: "other-1", Ordinal: 1, GroupName: "other", ClusterUID: string(h.cluster().UID)},
+	}}
+	must(h.c.Update(ctx, group))
+	h.mutateSpec(func(c *marklogicv1.MarklogicCluster) { c.Spec.HAProxy.AppServers[0].Port = 18000 })
+
+	// Neither the Service nor the Ingress may advertise the new listener
+	// before commit. A drain poll after commit must keep both in sync.
+	for i, phase := range []string{"prepare", "commit", "idle", "idle"} {
+		res, err := handlerHAProxyContext(t, h, false).ReconsileMarklogicClusterHandler()
+		must(err)
+		candidate, status := &corev1.ConfigMap{}, &corev1.ConfigMap{}
+		get(haproxyCandidateConfigMap, candidate)
+		get(haproxyReloadStatusMap, status)
+		if got := candidate.Data["phase"]; got != phase {
+			t.Fatalf("pass %d: expected %s, got %s", i, phase, got)
+		}
+		want := int32(8000)
+		if phase == "idle" {
+			want = 18000
+			if res.RequeueAfter != 5*time.Second || h.cluster().Status.HAProxyReload.Phase != "Success" {
+				t.Fatalf("missing post-commit drain poll: %+v", res)
+			}
+		}
+		svc, ing := &corev1.Service{}, &networkingv1.Ingress{}
+		get("marklogic-haproxy", svc)
+		get(osCluster, ing)
+		backend := ing.Spec.Rules[0].HTTP.Paths[0].Backend.Service
+		if backend.Name != svc.Name || backend.Port.Number != want || len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].Port != want {
+			t.Fatalf("phase %s: Ingress backend=%+v Service ports=%+v want=%d", phase, backend, svc.Spec.Ports, want)
+		}
+		report, err := json.Marshal(haproxyreload.PodStatus{
+			Transaction: candidate.Data["transaction"], Hash: candidate.Data["hash"], WorkerPID: 456,
+			Phase: map[string]string{"prepare": "prepared", "commit": "applied", "idle": "active"}[phase],
+		})
+		must(err)
+		status.Data["haproxy-1"] = string(report)
+		must(h.c.Update(ctx, status))
+	}
+	get("other", group)
+	if drain := group.Status.Dynamic.Drain; drain == nil || drain.Phase != marklogicv1.DynamicDrainPhaseBlocked || drain.HeldReplicas != 2 {
+		t.Fatalf("unexpected drain release: %+v", drain)
+	}
 }

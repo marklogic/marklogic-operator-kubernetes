@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -77,7 +78,10 @@ func newReloadHarness(t *testing.T) *reloadHarness {
 			"haproxy.cfg": original["haproxy.cfg"], "previous.cfg": original["haproxy.cfg"],
 		},
 	}
-	status := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: haproxyReloadStatusMap, Namespace: cr.Namespace}}
+	status := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: haproxyReloadStatusMap, Namespace: cr.Namespace, UID: "status-uid"}}
+	for _, cm := range []*corev1.ConfigMap{active, candidate, status} {
+		AddOwnerRefToObject(cm, marklogicClusterAsOwner(cr))
+	}
 	objects := []client.Object{cr, active, candidate, status}
 	for _, name := range []string{"haproxy-1", "haproxy-2"} {
 		objects = append(objects, &corev1.Pod{
@@ -430,7 +434,7 @@ func TestHAProxyHotReloadDeploymentUsesSidecarAndPrivateStatusRBAC(t *testing.T)
 	if spec.InitContainers[0].Image != "operator:test" {
 		t.Fatalf("reloader installer image = %s", spec.InitContainers[0].Image)
 	}
-	if err := h.cc.ensureHAProxyReloaderResources(h.desired, marklogicClusterAsOwner(h.cc.MarklogicCluster)); err != nil {
+	if err := h.cc.ensureHAProxyReloaderResources(h.active, false); err != nil {
 		t.Fatal(err)
 	}
 	role := &rbacv1.Role{}
@@ -496,6 +500,56 @@ func TestHAProxySidecarMigrationIsStableForConfigurationOnlyChanges(t *testing.T
 	}
 }
 
+func TestHAProxyRejectsForeignResourcesBeforeWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		obj  client.Object
+	}{
+		{"marklogic-haproxy", &corev1.Service{}},
+		{"marklogic-haproxy", &appsv1.Deployment{}},
+		{"marklogic-haproxy", &corev1.ConfigMap{}},
+		{haproxyCandidateConfigMap, &corev1.ConfigMap{}},
+		{haproxyReloadStatusMap, &corev1.ConfigMap{}},
+		{haproxyReloaderAccount, &corev1.ServiceAccount{}},
+		{haproxyReloaderAccount, &rbacv1.Role{}},
+		{haproxyReloaderAccount, &rbacv1.RoleBinding{}},
+	} {
+		t.Run(fmt.Sprintf("%T/%s", tc.obj, tc.name), func(t *testing.T) {
+			h := newReloadHarness(t)
+			for _, name := range []string{"marklogic-haproxy", haproxyCandidateConfigMap, haproxyReloadStatusMap} {
+				if err := h.kube.Delete(t.Context(), h.getConfigMap(t, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tc.obj.SetName(tc.name)
+			tc.obj.SetNamespace("test")
+			owner := marklogicClusterAsOwner(h.cc.MarklogicCluster)
+			owner.UID = "previous-cluster"
+			AddOwnerRefToObject(tc.obj, owner)
+			if err := h.kube.Create(t.Context(), tc.obj); err != nil {
+				t.Fatal(err)
+			}
+			h.cc.Client = interceptor.NewClient(h.kube, interceptor.Funcs{
+				Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
+					return fmt.Errorf("unexpected create of %T", obj)
+				},
+				Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+					return fmt.Errorf("unexpected update of %T", obj)
+				},
+				Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+					return fmt.Errorf("unexpected patch of %T", obj)
+				},
+			})
+			if _, err := h.reconcile(t); err == nil || !strings.Contains(err.Error(), "not controlled") || !strings.Contains(err.Error(), tc.name) {
+				t.Fatalf("expected an ownership error before writing children, got %v", err)
+			}
+			if status := h.status(t); status == nil || status.Phase != "Failed" {
+				t.Fatalf("missing failure status: %+v", status)
+			}
+		})
+	}
+}
+
 func TestHAProxyReconcileInstallsSidecarAndMigratesOnlyOnce(t *testing.T) {
 	h := newReloadHarness(t)
 	h.cc.MarklogicCluster.Spec.HAProxy.Timeout.Client = 60
@@ -504,6 +558,18 @@ func TestHAProxyReconcileInstallsSidecarAndMigratesOnlyOnce(t *testing.T) {
 	legacy := h.cc.createHAProxyDeploymentDef(meta)
 	legacy.Spec.Template.Annotations = map[string]string{"configmap-hash": "legacy-config"}
 	if err := h.cc.Client.Create(h.cc.Ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	// 1.3.1 created the Deployment, committed ConfigMap and Service with
+	// controller references, and had no reloader or coordination maps.
+	for _, name := range []string{haproxyCandidateConfigMap, haproxyReloadStatusMap} {
+		if err := h.kube.Delete(t.Context(), h.getConfigMap(t, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacyService := &corev1.Service{ObjectMeta: meta, Spec: corev1.ServiceSpec{ClusterIP: "10.0.0.1"}}
+	AddOwnerRefToObject(legacyService, marklogicClusterAsOwner(h.cc.MarklogicCluster))
+	if err := h.kube.Create(t.Context(), legacyService); err != nil {
 		t.Fatal(err)
 	}
 	step := h.cc.ReconcileHAProxy()
@@ -659,6 +725,43 @@ func TestHAProxyInstallerUsesExplicitNonRootUIDAndDefaultsFSGroups(t *testing.T)
 	if installer.RunAsNonRoot == nil || !*installer.RunAsNonRoot ||
 		installer.RunAsUser == nil || *installer.RunAsUser != haproxyReloaderInstallerUser {
 		t.Fatalf("installer must use its explicit non-root UID: %+v", installer)
+	}
+}
+
+func TestHAProxyResourcesFromSpecReachAllContainers(t *testing.T) {
+	// Without spec.haproxy.resources the pod is unchanged: default requests and no limits.
+	spec := renderHotReloadPod(t, newReloadHarness(t), nil)
+	haproxy := spec.Containers[0].Resources
+	if haproxy.Requests.Cpu().String() != "250m" || haproxy.Requests.Memory().String() != "128Mi" || len(haproxy.Limits) != 0 {
+		t.Fatalf("default HAProxy resources = %+v", haproxy)
+	}
+	if len(spec.Containers[1].Resources.Limits) != 0 || len(spec.InitContainers[0].Resources.Limits) != 0 {
+		t.Fatalf("reloader containers must not invent limits: %+v %+v", spec.Containers[1].Resources, spec.InitContainers[0].Resources)
+	}
+
+	h := newReloadHarness(t)
+	h.cc.MarklogicCluster.Spec.HAProxy.Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("16Mi")},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("250m"), corev1.ResourceMemory: resource.MustParse("16Mi"),
+			corev1.ResourceName("hugepages-2Mi"): resource.MustParse("2Mi"),
+		},
+	}
+	spec = renderHotReloadPod(t, h, nil)
+	want := h.cc.MarklogicCluster.Spec.HAProxy.Resources
+	if haproxy := spec.Containers[0].Resources; !reflect.DeepEqual(haproxy.Requests, want.Requests) || !reflect.DeepEqual(haproxy.Limits, want.Limits) {
+		t.Fatalf("HAProxy container resources = %+v, want spec.haproxy.resources %+v", haproxy, want)
+	}
+	// A ResourceQuota on limits.cpu/limits.memory rejects a pod with any container without them.
+	sidecar, installer := spec.Containers[1].Resources, spec.InitContainers[0].Resources
+	if !reflect.DeepEqual(installer.Limits, want.Limits) || !reflect.DeepEqual(installer.Requests, want.Requests) {
+		t.Fatalf("installer resources = %+v, want the HAProxy resources", installer)
+	}
+	if sidecar.Limits.Cpu().String() != "250m" || sidecar.Limits.Memory().String() != "16Mi" || len(sidecar.Limits) != 2 {
+		t.Fatalf("sidecar limits = %v, want HAProxy CPU and memory only", sidecar.Limits)
+	}
+	if sidecar.Requests.Cpu().String() != "10m" || sidecar.Requests.Memory().String() != "16Mi" {
+		t.Fatalf("sidecar requests = %v, want 10m CPU and memory capped at its limit", sidecar.Requests)
 	}
 }
 
@@ -1328,6 +1431,22 @@ func TestHAProxyConflictingUpdateIsRetriedQuietly(t *testing.T) {
 	}
 }
 
+func TestHAProxyCommitConflictRechecksOwnership(t *testing.T) {
+	h := newReloadHarness(t)
+	stale := h.getConfigMap(t, "marklogic-haproxy")
+	live := stale.DeepCopy()
+	live.OwnerReferences = nil
+	if err := h.kube.Update(t.Context(), live); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.cc.commitHAProxyConfigMap(stale, h.desired); err == nil || !strings.Contains(err.Error(), "not controlled") {
+		t.Fatalf("a commit must not retry against an unowned ConfigMap: %v", err)
+	}
+	if !reflect.DeepEqual(h.getConfigMap(t, "marklogic-haproxy").Data, live.Data) {
+		t.Fatal("unowned ConfigMap was overwritten on retry")
+	}
+}
+
 func TestHAProxyCommitConflictDoesNotRollBackActivatedReplicas(t *testing.T) {
 	h := newReloadHarness(t)
 	hash := h.toCommit(t)
@@ -1474,6 +1593,24 @@ func TestHAProxyStatusEntriesOfDeletedPodsArePruned(t *testing.T) {
 	}
 }
 
+func TestHAProxyStatusPruningSkipsReplacedOwnership(t *testing.T) {
+	h := newReloadHarness(t)
+	cm := h.getConfigMap(t, haproxyReloadStatusMap)
+	cm.Data = map[string]string{"deleted-pod": "old"}
+	if err := h.kube.Update(t.Context(), cm); err != nil {
+		t.Fatal(err)
+	}
+	stale := cm.DeepCopy()
+	cm.OwnerReferences[0].UID = "new-cluster"
+	if err := h.kube.Update(t.Context(), cm); err != nil {
+		t.Fatal(err)
+	}
+	h.cc.pruneHAProxyStatus(stale, nil)
+	if h.getConfigMap(t, haproxyReloadStatusMap).Data["deleted-pod"] != "old" {
+		t.Fatal("pruning removed a key from a ConfigMap after its owner changed")
+	}
+}
+
 func TestHAProxyStatusPruningLeavesLiveEntriesAndConcurrentWritersAlone(t *testing.T) {
 	h := newReloadHarness(t)
 	hash := h.steadyState(t)
@@ -1575,10 +1712,11 @@ func TestHAProxyReloaderRoleFromAnOlderOperatorIsUpdatedInPlace(t *testing.T) {
 			Verbs: []string{"patch"},
 		}},
 	}
+	AddOwnerRefToObject(old, marklogicClusterAsOwner(h.cc.MarklogicCluster))
 	if err := h.cc.Client.Create(h.cc.Ctx, old); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.cc.ensureHAProxyReloaderResources(h.desired, marklogicClusterAsOwner(h.cc.MarklogicCluster)); err != nil {
+	if err := h.cc.ensureHAProxyReloaderResources(h.active, false); err != nil {
 		t.Fatal(err)
 	}
 	role := &rbacv1.Role{}
@@ -1591,5 +1729,40 @@ func TestHAProxyReloaderRoleFromAnOlderOperatorIsUpdatedInPlace(t *testing.T) {
 	}
 	if !reflect.DeepEqual(granted, map[string][]string{haproxyReloadStatusMap: {"patch"}, haproxyCandidateConfigMap: {"get"}}) {
 		t.Fatalf("the existing Role was not brought up to date: %+v", role.Rules)
+	}
+}
+
+func TestHAProxyRejectsNonPositiveReplicas(t *testing.T) {
+	h := newReloadHarness(t)
+	cr := h.cc.MarklogicCluster
+	for _, n := range []int32{0, -1} {
+		cr.Spec.HAProxy.ReplicaCount = n
+		step := h.cc.ReconcileHAProxy()
+		if !step.Completed() {
+			t.Fatal("invalid configuration was accepted")
+		}
+		if _, err := step.Output(); err == nil || !strings.Contains(err.Error(), "spec.haproxy.replicas") {
+			t.Fatalf("replicas %d: %v", n, err)
+		}
+		if status := h.status(t); status == nil || status.Phase != "Failed" || !strings.Contains(status.Message, "spec.haproxy.replicas") {
+			t.Fatalf("unexpected status: %+v", status)
+		}
+	}
+	key := types.NamespacedName{Name: "marklogic-haproxy", Namespace: cr.Namespace}
+	if err := h.kube.Get(h.cc.Ctx, key, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("invalid replica count reached deployment: %v", err)
+	}
+	cr.Spec.HAProxy.ReplicaCount = 1
+	if step := h.cc.ReconcileHAProxy(); step.Completed() {
+		if _, err := step.Output(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deployment := &appsv1.Deployment{}
+	if err := h.kube.Get(h.cc.Ctx, key, deployment); err != nil {
+		t.Fatal(err)
+	}
+	if deployment.Spec.Replicas == nil || *deployment.Spec.Replicas != 1 {
+		t.Fatal("corrected replica count was not applied")
 	}
 }

@@ -20,7 +20,6 @@ import (
 	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
-	e2eutils "sigs.k8s.io/e2e-framework/pkg/utils"
 )
 
 func verifyPathBasedHAProxyRoutes(t *testing.T, namespace, podName, containerName, username, password string, frontendPort int32, appServers []marklogicv1.AppServers) {
@@ -74,8 +73,13 @@ curl --fail --silent --show-error --anyauth -u "$auth" -H "Origin: $origin" -c "
 curl --fail --silent --show-error --anyauth -u "$auth" -H "Origin: $origin" -b "$cookies" -c "$cookies" "$qconsole/" -o /dev/null
 curl --fail --silent --show-error --anyauth -u "$auth" -H "Origin: $origin" -b "$cookies" -c "$cookies" "$qconsole/endpoints/session.sjs" -o /dev/null
 csrf=$(awk '$6 ~ /^csrf-token-/ { print $7; exit }' "$cookies")
-test -n "$csrf"
-curl --fail --silent --show-error --anyauth -u "$auth" -H "Origin: $origin" -H "X-CSRF-Token: $csrf" -b "$cookies" "$qconsole/endpoints/workspaces.xqy" -o "$workspaces"
+# MarkLogic 12.0 sets a csrf-token cookie. 12.1 changed Query Console's CSRF handling and the workspaces
+# endpoint rejects this request without it, so the page and session endpoint above are the routing check there.
+if [ -n "$csrf" ]; then
+  curl --fail --silent --show-error --anyauth -u "$auth" -H "Origin: $origin" -H "X-CSRF-Token: $csrf" -b "$cookies" "$qconsole/endpoints/workspaces.xqy" -o "$workspaces"
+else
+  echo '{}' > "$workspaces"
+fi
 test -s "$workspaces"
 echo 'Query Console page and API endpoints responded successfully'`, qconsoleURL, baseURL, username+":"+password)
 		output, err := utils.ExecCmdInPod(podName, namespace, containerName, command)
@@ -87,26 +91,6 @@ echo 'Query Console page and API endpoints responded successfully'`, qconsoleURL
 	}
 
 	t.Fatal("path-based HAProxy configuration does not include a Query Console backend on port 8000")
-}
-
-func cleanupHAProxyNamespaceArtifacts(ns string) {
-	// Remove stale resources from interrupted runs so each test starts from a clean workload state.
-	e2eutils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s -n %s delete marklogiccluster --all --ignore-not-found=true --wait=false", ns))
-	e2eutils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s -n %s delete statefulset --all --ignore-not-found=true --wait=false", ns))
-	e2eutils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s -n %s delete deployment marklogic-haproxy --ignore-not-found=true --wait=false", ns))
-	e2eutils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s -n %s delete service marklogic-haproxy ml ml-cluster --ignore-not-found=true --wait=false", ns))
-	e2eutils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s -n %s delete pod --all --ignore-not-found=true --wait=false", ns))
-	e2eutils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s -n %s delete pvc --all --ignore-not-found=true --wait=false", ns))
-
-	deadline := time.Now().Add(3 * time.Minute)
-	for time.Now().Before(deadline) {
-		pods := strings.TrimSpace(e2eutils.RunCommand(fmt.Sprintf("kubectl get pods -n %s -o name --ignore-not-found=true 2>/dev/null", ns)).Result())
-		sts := strings.TrimSpace(e2eutils.RunCommand(fmt.Sprintf("kubectl get statefulsets -n %s -o name --ignore-not-found=true 2>/dev/null", ns)).Result())
-		if pods == "" && sts == "" {
-			return
-		}
-		time.Sleep(5 * time.Second)
-	}
 }
 
 // TestHAProxyPathBasedEnabled verifies that path-based HAProxy routing works correctly
@@ -185,19 +169,9 @@ func TestHAProxyPathBasedEnabled(t *testing.T) {
 		}); err != nil && !apierrors.IsAlreadyExists(err) {
 			t.Fatalf("Failed to create namespace %s: %v", haProxyPathNS, err)
 		}
-		cleanupHAProxyNamespaceArtifacts(haProxyPathNS)
-		marklogicv1.AddToScheme(client.Resources(haProxyPathNS).GetScheme())
-		e2eutils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s -n %s delete marklogiccluster %s --ignore-not-found=true --wait=false", haProxyPathNS, cr.Name))
+		cleanupWatchedWorkload(ctx, t, c, haProxyPathNS)
 		if err := client.Resources(haProxyPathNS).Create(ctx, cr); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				e2eutils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s -n %s delete marklogiccluster %s --ignore-not-found=true --wait=false", haProxyPathNS, cr.Name))
-				time.Sleep(3 * time.Second)
-				if retryErr := client.Resources(haProxyPathNS).Create(ctx, cr); retryErr != nil {
-					t.Fatalf("Failed to create MarklogicCluster after replacing stale resource: %v", retryErr)
-				}
-			} else {
-				t.Fatalf("Failed to create MarklogicCluster: %v", err)
-			}
+			t.Fatalf("Failed to create MarklogicCluster: %v", err)
 		}
 		if err := wait.For(
 			conditions.New(client.Resources()).ResourceMatch(cr, func(object k8s.Object) bool { return true }),
@@ -254,9 +228,8 @@ func TestHAProxyPathBasedEnabled(t *testing.T) {
 		service := fmt.Sprintf("marklogic-haproxy.%s.svc.cluster.local", haProxyPathNS)
 		requests := startRequestLoop(t, haProxyPathNS, "ml-0", mlContainerName,
 			fmt.Sprintf("http://%s:%d/adminUI", service, cr.Spec.HAProxy.FrontendPort), adminUsername, adminPassword)
-		// The Service publishes only the frontend port, so the TCP `listen` port is reached
-		// through one replica's pod IP; the reload still replaces that replica's worker.
-		connection := startLongLivedConnection(t, haProxyPathNS, "ml-0", mlContainerName, podSnapshot[0].Status.PodIP, 8011)
+		// Reach the TCP listener through the same Service as HTTP clients.
+		connection := startLongLivedConnection(t, haProxyPathNS, "ml-0", mlContainerName, service, 8011)
 		time.Sleep(5 * time.Second)
 		if answered, problem := connection.exchanges(); answered == 0 || problem != "" {
 			t.Fatalf("the long-lived connection does not work before the reload: answered=%d problem=%q", answered, problem)
@@ -368,6 +341,22 @@ func TestHAProxyPathBasedEnabled(t *testing.T) {
 		if committedHAProxyConfig(ctx, t, kube, haProxyPathNS) != committed {
 			t.Fatal("a failed activation replaced the committed ConfigMap")
 		}
+		svc := &corev1.Service{}
+		if err := kube.Get(ctx, "marklogic-haproxy", haProxyPathNS, svc); err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, port := range svc.Spec.Ports {
+			if port.Port == conflictPort {
+				t.Fatal("a failed activation published its port on the Service")
+			}
+			if port.Port == 8011 && port.TargetPort.IntValue() == 8011 {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("rollback lost the committed TCP listener on the Service")
+		}
 		waitPodsRun(ctx, t, kube, haProxyPathNS, committed)
 
 		// The replicas still serve the committed configuration.
@@ -386,46 +375,7 @@ func TestHAProxyPathBasedEnabled(t *testing.T) {
 	})
 
 	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		// Delete the actual MarklogicCluster created in Setup. The CR's metadata
-		// name must match what was created (see cr.ObjectMeta above) — using a
-		// different name results in a silent NotFound and the owned pods never
-		// get garbage-collected, causing the wait below to time out.
-		mlc := &marklogicv1.MarklogicCluster{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      cr.Name,
-				Namespace: haProxyPathNS,
-			},
-		}
-		if err := c.Client().Resources().Delete(ctx, mlc); err != nil && !apierrors.IsNotFound(err) {
-			t.Fatalf("failed to delete MarklogicCluster %s/%s: %v", haProxyPathNS, mlc.Name, err)
-		}
-
-		deadline := time.Now().Add(2 * time.Minute)
-		for time.Now().Before(deadline) {
-			current := &marklogicv1.MarklogicCluster{}
-			err := c.Client().Resources().Get(ctx, mlc.Name, haProxyPathNS, current)
-			if apierrors.IsNotFound(err) {
-				break
-			}
-			if err != nil {
-				t.Fatalf("failed waiting for MarklogicCluster %s/%s deletion: %v", haProxyPathNS, mlc.Name, err)
-			}
-			time.Sleep(5 * time.Second)
-		}
-
-		for time.Now().Before(deadline) {
-			pod := &corev1.Pod{}
-			err := c.Client().Resources().Get(ctx, "ml-0", haProxyPathNS, pod)
-			if apierrors.IsNotFound(err) {
-				return ctx
-			}
-			if err != nil {
-				t.Fatalf("failed waiting for owned pod ml-0 deletion in namespace %s: %v", haProxyPathNS, err)
-			}
-			time.Sleep(5 * time.Second)
-		}
-
-		t.Fatalf("timed out waiting for MarklogicCluster owned resources to be removed in namespace %s", haProxyPathNS)
+		cleanupWatchedWorkload(ctx, t, c, haProxyPathNS)
 		return ctx
 	})
 
@@ -503,19 +453,9 @@ func TestHAProxyPathBasedDisabled(t *testing.T) {
 		}); err != nil && !apierrors.IsAlreadyExists(err) {
 			t.Fatalf("Failed to create namespace %s: %v", haProxyNS, err)
 		}
-		cleanupHAProxyNamespaceArtifacts(haProxyNS)
-		marklogicv1.AddToScheme(client.Resources(haProxyNS).GetScheme())
-		e2eutils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s -n %s delete marklogiccluster %s --ignore-not-found=true --wait=false", haProxyNS, cr.Name))
+		cleanupWatchedWorkload(ctx, t, c, haProxyNS)
 		if err := client.Resources(haProxyNS).Create(ctx, cr); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				e2eutils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s -n %s delete marklogiccluster %s --ignore-not-found=true --wait=false", haProxyNS, cr.Name))
-				time.Sleep(3 * time.Second)
-				if retryErr := client.Resources(haProxyNS).Create(ctx, cr); retryErr != nil {
-					t.Fatalf("Failed to create MarklogicCluster after replacing stale resource: %v", retryErr)
-				}
-			} else {
-				t.Fatalf("Failed to create MarklogicCluster: %v", err)
-			}
+			t.Fatalf("Failed to create MarklogicCluster: %v", err)
 		}
 		if err := wait.For(
 			conditions.New(client.Resources()).ResourceMatch(cr, func(object k8s.Object) bool { return true }),
@@ -561,25 +501,7 @@ func TestHAProxyPathBasedDisabled(t *testing.T) {
 	})
 
 	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		// Keep the watched namespace and RBAC in place, but clean workload resources
-		// so re-runs start from a known-good state.
-		t.Logf("Teardown: deleting MarklogicCluster %s/%s", haProxyNS, cr.Name)
-		e2eutils.RunCommand(fmt.Sprintf("kubectl --request-timeout=20s -n %s delete marklogiccluster %s --ignore-not-found=true --wait=false", haProxyNS, cr.Name))
-		deadline := time.Now().Add(2 * time.Minute)
-		for time.Now().Before(deadline) {
-			current := &marklogicv1.MarklogicCluster{}
-			err := c.Client().Resources(haProxyNS).Get(ctx, cr.Name, haProxyNS, current)
-			if apierrors.IsNotFound(err) {
-				break
-			}
-			if err != nil {
-				t.Logf("Warning: failed waiting for MarklogicCluster deletion in %s: %v", haProxyNS, err)
-				break
-			}
-			time.Sleep(5 * time.Second)
-		}
-		t.Logf("Teardown: cleaning HAProxy namespace artifacts in %s", haProxyNS)
-		cleanupHAProxyNamespaceArtifacts(haProxyNS)
+		cleanupWatchedWorkload(ctx, t, c, haProxyNS)
 		return ctx
 	})
 

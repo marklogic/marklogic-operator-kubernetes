@@ -66,6 +66,9 @@ func validateHAProxySpec(cr *marklogicv1.MarklogicCluster) error {
 		return nil
 	}
 	var p specProblems
+	if h.Enabled && h.ReplicaCount < 1 {
+		p.add("spec.haproxy.replicas", "must be at least 1 when HAProxy is enabled")
+	}
 	if cr.Spec.ClusterDomain != "" && (len(cr.Spec.ClusterDomain) > 253 || !dnsSubdomainPattern.MatchString(cr.Spec.ClusterDomain)) {
 		p.add("spec.clusterDomain", "must be a DNS domain name such as cluster.local")
 	}
@@ -105,6 +108,16 @@ func validateHAProxySpec(cr *marklogicv1.MarklogicCluster) error {
 		p = append(p, err.Error())
 	}
 	if len(p) == 0 {
+		// Reject unresolved public routes before changing the committed
+		// proxy configuration or its Service underneath a working Ingress.
+		if h.Enabled {
+			config := effectiveHAProxyListeners(cr)
+			if h.Ingress.Enabled {
+				_, err := ingressRules(h, config)
+				return err
+			}
+			return config.pathError
+		}
 		return nil
 	}
 	// Map iteration order is random; sort so the message (and the status that carries it) is stable.

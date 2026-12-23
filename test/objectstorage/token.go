@@ -39,7 +39,7 @@ func tokenClearingAvailable(f *fixture) bool {
 func (s *scenario) tokenClearingScenarios(t *testing.T, f *fixture) bool {
 	return t.Run("OS-T02_session_token_clearing", func(t *testing.T) {
 		if !tokenClearingAvailable(f) {
-			t.Skip("BLOCKED: token clearing requires AWS initial temporary credentials with a nonempty sessionToken and rotated static credentials without a token")
+			testutils.SkipCheckf(t, "BLOCKED: token clearing requires AWS initial temporary credentials with a nonempty sessionToken and rotated static credentials without a token")
 		}
 		// Reads use a distinct identity. The controller itself still has no credential GET/DELETE.
 		verifier := s.createCredentialVerifier(t)
@@ -88,11 +88,7 @@ func (s *scenario) createCredentialVerifier(t *testing.T) managementIdentity {
 	verifier := managementIdentity{username: s.name + "-reader", password: hex.EncodeToString(password[:])}
 	s.values = append(s.values, verifier.password)
 	role := s.name + "-credential-read"
-	roleBody, _ := json.Marshal(map[string]any{
-		"role-name": role,
-		"role":      []string{"manage"},
-		"privilege": []map[string]string{{"privilege-name": "credentials-get-aws", "action": "http://marklogic.com/xdmp/privileges/credentials-get-aws", "kind": "execute"}},
-	})
+	roleBody := credentialVerifierRoleBody(role)
 	// Register cleanup before each POST: a lost response can leave a successfully
 	// created identity behind. These are security-resource operations, never a
 	// credential PUT or DELETE. LIFO cleanup removes the user before its role.
@@ -118,6 +114,20 @@ func (s *scenario) createCredentialVerifier(t *testing.T) managementIdentity {
 		t.Fatalf("create verifier user: %v", err)
 	}
 	return verifier
+}
+
+func credentialVerifierRoleBody(role string) []byte {
+	// The Management API checks both provider reads even when type=aws filters the response.
+	body, _ := json.Marshal(map[string]any{
+		"role-name": role,
+		"role":      []string{"manage"},
+		"privilege": []map[string]string{
+			{"privilege-name": "manage-admin", "action": "http://marklogic.com/xdmp/privileges/manage-admin", "kind": "execute"},
+			{"privilege-name": "credentials-get-aws", "action": "http://marklogic.com/xdmp/privileges/credentials-get-aws", "kind": "execute"},
+			{"privilege-name": "credentials-get-azure", "action": "http://marklogic.com/xdmp/privileges/credentials-get-azure", "kind": "execute"},
+		},
+	})
+	return body
 }
 
 func (s *scenario) assertStoredToken(t *testing.T, identity managementIdentity, expected string) {

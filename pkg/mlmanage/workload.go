@@ -62,11 +62,7 @@ func (c *managementClient) RemoveHost(ctx context.Context, id string) error {
 }
 
 func newWorkloadClient(opts ClientOptions) *workloadClient {
-	return &workloadClient{
-		manage: &managementClient{
-			baseURL: buildBaseURL(opts.Host, opts.UseTLS), username: opts.Username, password: opts.Password, httpClient: buildHTTPClient(opts),
-		},
-	}
+	return &workloadClient{manage: newManagementClient(opts)}
 }
 
 func (c *workloadClient) ObserveHostWorkload(ctx context.Context, group, hostname string) (HostWorkload, error) {

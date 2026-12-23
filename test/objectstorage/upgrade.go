@@ -23,6 +23,7 @@ import (
 	testutils "github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -542,7 +543,7 @@ func RunUpgrade(ctx context.Context, t *testing.T, opts UpgradeOptions) {
 				return errors.New("candidate installation did not set the requested operator image")
 			}
 			actual := &ml.MarklogicCluster{}
-			if apiClient.Get(ctx, s.key(s.name), actual) != nil || !reflect.DeepEqual(heldCluster.Spec.ObjectStorage, actual.Spec.ObjectStorage) || !reflect.DeepEqual(heldCluster.Status.ObjectStorage, actual.Status.ObjectStorage) {
+			if apiClient.Get(ctx, s.key(s.name), actual) != nil || !matchesUpgradeStorage(heldCluster.Spec.ObjectStorage, heldCluster.Status.ObjectStorage, actual) {
 				return errors.New("held package installation pruned or changed the existing objectStorage checkpoint")
 			}
 			// Validate the schema installed by the actual package operation too; Helm
@@ -762,6 +763,13 @@ func (s *scenario) assertUpgradeWorkloadPreserved(t *testing.T, before upgradeWo
 	}
 }
 
+// The API encodes metav1.Time in UTC and decodes it in the local zone.
+// Compare instants while preserving all fields, including an explicit false detachEligible.
+func matchesUpgradeStorage(spec *ml.ObjectStorageConfig, status *ml.ObjectStorageStatus, actual *ml.MarklogicCluster) bool {
+	return actual != nil && reflect.DeepEqual(spec, actual.Spec.ObjectStorage) &&
+		apiequality.Semantic.DeepEqualWithNilDifferentFromEmpty(status, actual.Status.ObjectStorage)
+}
+
 func (s *scenario) roundTripUpgradeSchema(t *testing.T) {
 	t.Helper()
 	// No controller is running. Keep a valid bootstrap group in the probe spec;
@@ -815,7 +823,7 @@ func (s *scenario) roundTripUpgradeSchema(t *testing.T) {
 				return false, nil
 			}
 			actual := &ml.MarklogicCluster{}
-			if s.client.Get(ctx, client.ObjectKeyFromObject(probe), actual) != nil || !reflect.DeepEqual(expectedSpec, actual.Spec.ObjectStorage) || !reflect.DeepEqual(status, actual.Status.ObjectStorage) {
+			if s.client.Get(ctx, client.ObjectKeyFromObject(probe), actual) != nil || !matchesUpgradeStorage(expectedSpec, status, actual) {
 				return false, nil
 			}
 		}
@@ -849,10 +857,10 @@ func upgradeAppliedContinuation(before, after *ml.ObjectStorageProviderStatus) e
 		return errors.New("upgrade did not preserve the applied provider binding")
 	}
 	if before.AppliedFingerprint == after.AppliedFingerprint {
-		if !reflect.DeepEqual(before.AppliedSecret, after.AppliedSecret) || !reflect.DeepEqual(before.LastAppliedTime, after.LastAppliedTime) {
+		if !reflect.DeepEqual(before.AppliedSecret, after.AppliedSecret) || !before.LastAppliedTime.Equal(after.LastAppliedTime) {
 			return errors.New("upgrade unnecessarily replaced success for an unchanged fingerprint")
 		}
-	} else if reflect.DeepEqual(before.LastAppliedTime, after.LastAppliedTime) || !reflect.DeepEqual(after.AppliedSecret, after.ObservedSecret) {
+	} else if before.LastAppliedTime.Equal(after.LastAppliedTime) || !reflect.DeepEqual(after.AppliedSecret, after.ObservedSecret) {
 		return errors.New("changed upgrade fingerprint lacks a fresh success checkpoint for the current Secret")
 	}
 	return nil

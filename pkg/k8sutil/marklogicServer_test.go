@@ -120,6 +120,53 @@ func TestMarklogicClusterReconcileOwnerReferences(t *testing.T) {
 	}
 }
 
+func TestMarklogicClusterDoesNotTakeOverAnotherClustersGroup(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	if err := marklogicv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	newCluster := func(name, uid string) *marklogicv1.MarklogicCluster {
+		replicas := int32(1)
+		cluster := &marklogicv1.MarklogicCluster{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: types.UID(uid)}}
+		cluster.Spec.MarkLogicGroups = []*marklogicv1.MarklogicGroups{{Name: "dnode", IsBootstrap: true, Replicas: &replicas}}
+		return cluster
+	}
+	reconcileWith := func(apiClient client.Client, cluster *marklogicv1.MarklogicCluster) error {
+		cc := &ClusterContext{Ctx: ctx, Client: apiClient, APIReader: apiClient, Scheme: scheme, MarklogicCluster: cluster, ReqLogger: logr.Discard()}
+		_, err := cc.ReconsileMarklogicCluster()
+		return err
+	}
+	owner := func(apiClient client.Client) metav1.OwnerReference {
+		group := &marklogicv1.MarklogicGroup{}
+		if err := apiClient.Get(ctx, types.NamespacedName{Name: "dnode", Namespace: "default"}, group); err != nil {
+			t.Fatal(err)
+		}
+		return *metav1.GetControllerOf(group)
+	}
+
+	first, second := newCluster("first", "first-uid"), newCluster("second", "second-uid")
+	apiClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(first, second).Build()
+	if err := reconcileWith(apiClient, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileWith(apiClient, second); err == nil || !strings.Contains(err.Error(), "controlled by MarklogicCluster first") {
+		t.Fatalf("a second cluster must not take over the group, got %v", err)
+	}
+	if got := owner(apiClient); got.UID != "first-uid" {
+		t.Fatalf("group owner changed to %+v", got)
+	}
+
+	// A cluster recreated under the same name after an orphaning delete re-adopts its group.
+	recreated := newCluster("first", "first-uid-2")
+	if err := reconcileWith(apiClient, recreated); err != nil {
+		t.Fatal(err)
+	}
+	if got := owner(apiClient); got.UID != "first-uid-2" {
+		t.Fatalf("recreated cluster must re-adopt its group, owner %+v", got)
+	}
+}
+
 func TestMarklogicClusterReconcileVACOptOut(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()

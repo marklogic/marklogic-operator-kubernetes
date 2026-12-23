@@ -38,6 +38,42 @@ type PodStatus struct {
 	Message           string     `json:"message,omitempty"`
 }
 
+// StatusDiffersOnlyInHeartbeat reports whether two status ConfigMap payloads differ only in the
+// observedAt heartbeat that every sidecar refreshes about every five seconds.
+func StatusDiffersOnlyInHeartbeat(before, after map[string]string) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	for pod, previous := range before {
+		current, ok := after[pod]
+		if !ok {
+			return false
+		}
+		if previous == current {
+			continue
+		}
+		a, okA := withoutHeartbeat(previous)
+		b, okB := withoutHeartbeat(current)
+		if !okA || !okB || a != b {
+			return false
+		}
+	}
+	return true
+}
+
+func withoutHeartbeat(report string) (string, bool) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(report), &fields); err != nil {
+		return "", false
+	}
+	delete(fields, "observedAt")
+	normalized, err := json.Marshal(fields)
+	if err != nil {
+		return "", false
+	}
+	return string(normalized), true
+}
+
 // WatchConfig says where the Kubernetes API, the pod's identity and the files the loop
 // reads and writes are. Production uses the in-cluster values; tests inject their own.
 type WatchConfig struct {
@@ -191,8 +227,10 @@ func WatchWith(ctx context.Context, r Reloader, cfg WatchConfig) error {
 // iterate is one pass of the loop. It returns an error only when the context has ended.
 func (w *watcher) iterate(ctx context.Context) error {
 	w.heartbeat()
-	if err := w.recoverInterrupted(ctx); err != nil {
-		return err
+	if !w.recoverInterrupted(ctx) {
+		// The files can match while the worker still serves the failed
+		// candidate. Do not acknowledge it or report a successful drain.
+		return ctx.Err()
 	}
 	w.observeHAProxy(ctx)
 	candidate, err := w.source.get(ctx)
@@ -224,21 +262,22 @@ func (w *watcher) heartbeat() {
 // recoverInterrupted restores the last confirmed configuration after an interrupted
 // activation, so a running but unready HAProxy regains a current worker without the
 // operator's help.
-func (w *watcher) recoverInterrupted(ctx context.Context) error {
+func (w *watcher) recoverInterrupted(ctx context.Context) bool {
 	err := w.r.WithLock(ctx, func() error {
 		opCtx, cancel := context.WithTimeout(ctx, 2*Timeout)
 		defer cancel()
 		return w.r.Recover(opCtx)
 	})
-	if err == nil || errors.Is(err, os.ErrNotExist) {
+	// Startup can precede the first config. A missing CLI socket during
+	// an actual restore is a failed reload, even if the file was restored.
+	var pathErr *os.PathError
+	if err == nil || (errors.As(err, &pathErr) && errors.Is(err, os.ErrNotExist) &&
+		(pathErr.Path == w.r.path("committed.cfg") || pathErr.Path == w.r.path("active.cfg"))) {
 		w.log.clear("recover")
-		return nil
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+		return true
 	}
 	w.log.report("recover", err, "recovering interrupted reload")
-	return nil
+	return false
 }
 
 // observeHAProxy records the worker and detects a restart of the HAProxy container.

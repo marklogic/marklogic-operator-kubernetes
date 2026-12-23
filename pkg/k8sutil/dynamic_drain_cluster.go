@@ -44,18 +44,26 @@ func DynamicDrainExcludedOrdinal(group *marklogicv1.MarklogicGroup) (int32, bool
 	if drain == nil || dynamicDrainTerminal(drain.Phase) || drain.Target.PodName == "" {
 		return 0, false
 	}
-	if drain.TrafficRestoreAuthorized {
+	if drain.TrafficRestoreAuthorized && !drainRetirementCommitted(drain) {
 		return 0, false
 	}
 	return drain.Target.Ordinal, true
 }
 
-// DynamicDrainWatchKey changes whenever a child group's drain state affects the owning cluster.
+// DynamicDrainWatchKey changes whenever a child group's membership or drain state affects the owning cluster.
 func DynamicDrainWatchKey(group *marklogicv1.MarklogicGroup) string {
 	if group == nil || group.Status.Dynamic == nil {
 		return ""
 	}
-	coverage := fmt.Sprintf("%d", group.Status.Dynamic.DesiredReplicas)
+	dynamic := group.Status.Dynamic
+	var routes strings.Builder
+	fmt.Fprintf(&routes, "%d/%d", dynamic.DesiredReplicas, dynamic.ReadyReplicas)
+	for _, host := range dynamic.Hosts {
+		if routableDynamicMember(host) {
+			fmt.Fprintf(&routes, "|%s=%s", host.PodName, host.PodUID)
+		}
+	}
+	coverage := routes.String()
 	drain := dynamicDrainRecord(group)
 	if drain == nil {
 		return coverage
@@ -83,30 +91,6 @@ func (cc *ClusterContext) ownedGroups() ([]marklogicv1.MarklogicGroup, error) {
 		}
 	}
 	return owned, nil
-}
-
-// dynamicDrainHAProxyExclusions lists, per group, the pod ordinals HAProxy must not route to.
-func (cc *ClusterContext) dynamicDrainHAProxyExclusions() (map[string]map[int]bool, error) {
-	groups, err := cc.ownedGroups()
-	if err != nil {
-		return nil, err
-	}
-	var excluded map[string]map[int]bool
-	for i := range groups {
-		ordinal, found := DynamicDrainExcludedOrdinal(&groups[i])
-		if !found {
-			continue
-		}
-		if excluded == nil {
-			excluded = map[string]map[int]bool{}
-		}
-		name := groups[i].Spec.Name
-		if excluded[name] == nil {
-			excluded[name] = map[int]bool{}
-		}
-		excluded[name][int(ordinal)] = true
-	}
-	return excluded, nil
 }
 
 // dynamicScaleInBlockedCondition is True if any dynamic group's scale-in is blocked, Unknown if

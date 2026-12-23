@@ -248,15 +248,21 @@ void ensureGotestsum() {
     '''
 }
 
-String goTestOverride(String junitFile) {
-    return "GO_TEST='gotestsum --format standard-verbose --junitfile ${junitFile} --'"
+String goTestOverride(String junitFile, String suite = '') {
+    def scope = suite ? "--suite ${suite} " : ''
+    return "GO_TEST='python3 -B test/eks-config/check_report.py run ${scope}--junitfile ${junitFile} --'"
 }
 
 void runTests() {
     ensureGotestsum()
+    // The EKS plan runs these checks on its agent before acquiring the lock.
+    if (params.E2E_RUNTIME != 'eks') {
+        sh 'python3 -B -m unittest discover -s test/eks-config'
+    }
     sh """
         mkdir -p test/test_results
-        rm -f test/test_results/unit-tests.xml
+        rm -f test/test_results/unit-tests.xml test/test_results/upgrade-runner.xml
+        make test-upgrade-runner ${goTestOverride('test/test_results/upgrade-runner.xml')}
         make test ${goTestOverride('test/test_results/unit-tests.xml')}
         make test-haproxy-integration
     """
@@ -280,7 +286,7 @@ void runE2eTests(String scope = 'cluster', String installMode = 'fresh', String 
         ensureGotestsum()
         def candidateOperatorImage = "${operatorRepo}:${VERSION}-candidate"
         sh """
-            make e2e-test-upgrade-cluster IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${candidateOperatorImage} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-upgrade-cluster-${profile}.xml")}
+            make e2e-test-upgrade-cluster IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${candidateOperatorImage} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-upgrade-cluster-${profile}.xml", 'upgrade-cluster')}
         """
         return
     }
@@ -290,7 +296,7 @@ void runE2eTests(String scope = 'cluster', String installMode = 'fresh', String 
     }
     ensureGotestsum()
     sh """
-        make e2e-test-${scope} IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-${scope}-${profile}.xml")}
+        make e2e-test-${scope} IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-${scope}-${profile}.xml", scope)}
     """
 }
 
@@ -305,7 +311,7 @@ void runMinikubeCleanup(String profile = 'minikube', boolean reuse = false) {
 void runIstioE2eTests(String profile = 'minikube') {
     ensureGotestsum()
     sh """
-        make e2e-test-istio IMG=${operatorRepo}:${VERSION} E2E_ISTIO_AMBIENT=true MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-istio-${profile}.xml")}
+        make e2e-test-istio IMG=${operatorRepo}:${VERSION} E2E_ISTIO_AMBIENT=true MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-istio-${profile}.xml", 'istio')}
     """
 }
 
@@ -330,64 +336,117 @@ void withEksCredentials(Closure body) {
     }
 }
 
-void runEKSSetup() {
+// One persistent cluster, so each suite must release the operator before the next install.
+List eksTestPlan(String mode, String scope, boolean istio, boolean vac) {
+    if (!(mode in ['fresh', 'upgrade']) || !(scope in ['cluster', 'namespace-only', 'both'])) {
+        error "EKS supports fresh/upgrade with cluster, namespace-only or both."
+    }
+    if (vac && mode != 'fresh') {
+        error "VERIFY_VAC=true requires a fresh EKS run."
+    }
+    def suites = []
+    if (scope != 'namespace-only') {
+        suites << (mode == 'upgrade' ? 'upgrade-cluster' : 'cluster')
+        if (mode == 'fresh' && istio) { suites << 'istio' }
+        if (vac) { suites << 'vac' }
+    }
+    if (scope != 'cluster') {
+        suites << (mode == 'upgrade' ? 'upgrade-namespace' : 'namespace')
+        if (vac) { suites << 'namespace-vac' }
+    }
+    return suites
+}
+
+void checkEKSBoundary() {
+    withEksCredentials {
+        sh 'make e2e-verify-eks-clean'
+    }
+}
+
+void runEKSSuite(String suite, String parallelism) {
+    def target = suite == 'cluster' ? 'e2e-test-eks' : "e2e-test-eks-${suite}"
+    def report = "test/test_results/e2e-eks-${suite}.xml"
     withEksCredentials {
         sh """
-            make e2e-setup-eks \\
-              E2E_MARKLOGIC_IMAGE_VERSION=${env.EKS_MARKLOGIC_IMAGE_VERSION}
+            set -eu
+            make ${target} \
+              E2E_MARKLOGIC_IMAGE_VERSION="${env.EKS_MARKLOGIC_IMAGE_VERSION}" \
+              E2E_TEST_PARALLELISM=${parallelism} E2E_TOP_LEVEL_PARALLELISM=${parallelism} \
+              E2E_TEST_TIMEOUT=120m E2E_UPGRADE_CLUSTER_TEST_TIMEOUT=150m \
+              E2E_UPGRADE_HELM_NAMESPACE_TEST_TIMEOUT=90m \
+              ${goTestOverride(report, suite)}
         """
     }
 }
 
-void runEKSE2eTests(String parallelism = '1') {
-    withEksCredentials {
-        ensureGotestsum()
-        sh """
-            make e2e-test-eks \\
-              E2E_MARKLOGIC_IMAGE_VERSION=${env.EKS_MARKLOGIC_IMAGE_VERSION} \
-              E2E_TEST_PARALLELISM=${parallelism} \
-              E2E_TOP_LEVEL_PARALLELISM=${parallelism} \
-              ${goTestOverride('test/test_results/e2e-eks-cluster.xml')}
-        """
+void runEKSPlan(List suites, String parallelism) {
+    // Test Python and build the read-only probe before taking the lock or using AWS credentials.
+    sh 'python3 -B -m unittest discover -s test/eks-config'
+    sh 'make -B eks-test-inventory'
+    ensureGotestsum()
+    if (!(params.EKS_MARKLOGIC_IMAGE_TAG ==~ /[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}/)) {
+        error 'Set EKS_MARKLOGIC_IMAGE_TAG to an ECR image tag.'
     }
-}
-
-void runEKSCleanup() {
-    withEksCredentials {
-        sh 'make e2e-cleanup-eks'
+    if (params.VERIFY_ISTIO_AMBIENT && !suites.contains('istio')) {
+        echo 'Istio skipped: requires fresh with cluster or both.'
     }
-}
-
-void runEKSVacE2eTests() {
-    withEksCredentials {
-        ensureGotestsum()
-        sh """
-            make e2e-test-eks-vac \\
-              E2E_MARKLOGIC_IMAGE_VERSION=${env.EKS_MARKLOGIC_IMAGE_VERSION} \\
-              ${goTestOverride('test/test_results/e2e-eks-vac.xml')}
-        """
+    def revision = sh(script: 'git rev-parse --short=12 HEAD', returnStdout: true).trim()
+    // Allow setup, per-suite timeouts and bounded cleanup checks.
+    def minutes = 60
+    for (String suite : suites) {
+        minutes += ['cluster':120, 'namespace':60, 'istio':60, 'vac':90, 'namespace-vac':90,
+                    'upgrade-cluster':150, 'upgrade-namespace':90][suite] + 10
     }
-}
-
-void runEKSIstioSetup() {
-    withEksCredentials {
-        sh """
-            make e2e-setup-eks-istio \\
-              E2E_MARKLOGIC_IMAGE_VERSION=${env.EKS_MARKLOGIC_IMAGE_VERSION}
-        """
-    }
-}
-
-void runEKSIstioE2eTests(String parallelism = '1') {
-    withEksCredentials {
-        ensureGotestsum()
-        sh """
-            make e2e-test-eks-istio \\
-              E2E_MARKLOGIC_IMAGE_VERSION=${env.EKS_MARKLOGIC_IMAGE_VERSION} \
-              E2E_TEST_PARALLELISM=${parallelism} \
-              E2E_TOP_LEVEL_PARALLELISM=${parallelism} \
-              ${goTestOverride('test/test_results/e2e-eks-istio.xml')}
-        """
+    lock(resource: 'jenkinsKubeNinjasEksCluster', inversePrecedence: true) {
+        withEnv(["KUBECONFIG=${pwd(tmp: true)}/eks-${env.BUILD_NUMBER}.config",
+                 "EKS_OPERATOR_TAG=ci-${revision}-${env.BUILD_NUMBER}"]) {
+            // Do not enter the scale-down path until we know the cluster was idle.
+            stage('EKS preflight') {
+                timeout(time: 10, unit: 'MINUTES') {
+                    withEksCredentials { sh 'make e2e-preflight-eks' }
+                }
+            }
+            String failureBeforeCleanup = null
+            try {
+                timeout(time: minutes, unit: 'MINUTES') {
+                    stage('EKS setup') {
+                        withEksCredentials {
+                            sh(suites.contains('istio') ? 'make e2e-setup-eks-istio' : 'make e2e-setup-eks')
+                        }
+                        checkEKSBoundary()
+                    }
+                    for (String suite : suites) {
+                        stage("EKS ${suite}") {
+                            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE', catchInterruptions: false) {
+                                runEKSSuite(suite, parallelism)
+                            }
+                            // A failed test can be followed by another suite only on a clean cluster.
+                            checkEKSBoundary()
+                        }
+                    }
+                }
+            } catch (Throwable failure) {
+                failureBeforeCleanup = failure.toString()
+                throw failure
+            } finally {
+                // Never let a queued build acquire the lock before scale-down has finished.
+                try {
+                    stage('EKS cleanup') {
+                        // Include the ACTIVE waiter, scaling request and the 20-minute idle check.
+                        timeout(time: 45, unit: 'MINUTES') {
+                            withEksCredentials { sh 'make e2e-cleanup-eks' }
+                        }
+                    }
+                } catch (Throwable cleanupFailure) {
+                    if (failureBeforeCleanup == null) { throw cleanupFailure }
+                    if (cleanupFailure instanceof InterruptedException) {
+                        echo "EKS failed before cleanup was interrupted: ${failureBeforeCleanup}"
+                        throw cleanupFailure
+                    }
+                    echo "EKS cleanup also failed: ${cleanupFailure.message}. Check worker and volume cleanup."
+                }
+            }
+        }
     }
 }
 
@@ -399,14 +458,14 @@ void runHelmNamespaceScopedE2eTests(String installMode = 'fresh', String profile
     if (installMode == 'upgrade') {
         ensureGotestsum()
         sh """
-            make e2e-test-upgrade-helm-namespace IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-upgrade-helm-${profile}.xml")}
+            make e2e-test-upgrade-helm-namespace IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${operatorRepo}:${VERSION}-candidate MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-upgrade-helm-${profile}.xml", 'upgrade-namespace')}
         """
         return
     }
 
     ensureGotestsum()
     sh """
-        make e2e-test-helm-namespace IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-helm-${profile}.xml")}
+        make e2e-test-helm-namespace IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${profile} ${goTestOverride("test/test_results/e2e-helm-${profile}.xml", 'namespace')}
     """
 }
 
@@ -489,7 +548,10 @@ pipeline {
 
     environment {
         PATH = "/space/go/bin:${env.PATH}"
-        GOTOOLCHAIN = "go1.26.11+auto"
+        // Both CI platforms provision an expandable default StorageClass.
+        E2E_REQUIRE_VOLUME_RESIZE = 'true'
+        E2E_REQUIRE_UPGRADE_TARGET_IMAGE = 'true'
+        GOTOOLCHAIN = "go1.26.12+auto"
         MINIKUBE_HOME = "/space/minikube/"
         KUBECONFIG = "/space/.kube-config"
         GOPATH = "/space/go"
@@ -497,18 +559,19 @@ pipeline {
 
 
     parameters {
-        string(name: 'E2E_MARKLOGIC_IMAGE_VERSION', defaultValue: 'ml-docker-db-dev-tierpoint.bed-artifactory.bedford.progress.com/marklogic/marklogic-server-ubi-rootless:latest-12', description: 'Docker image to use for tests.', trim: true)
-        string(name: 'VERSION', defaultValue: '1.3.1', description: 'Version to tag the image with.', trim: true)
+        string(name: 'E2E_MARKLOGIC_IMAGE_VERSION', defaultValue: 'ml-docker-db-dev-tierpoint.bed-artifactory.bedford.progress.com/marklogic/marklogic-server-ubi9-rootless:12.1.1-ubi9-rootless-2.4.0', description: 'Docker image to use for tests.', trim: true)
+        string(name: 'VERSION', defaultValue: '1.4.0', description: 'Version to tag the image with.', trim: true)
         choice(name: 'E2E_INSTALL_MODE', choices: ['fresh', 'upgrade'], description: 'Run the standard fresh-install e2e flow or the upgrade validation flow. Default is fresh.')
-        choice(name: 'E2E_SCOPE', choices: ['namespace-only', 'cluster', 'both', 'dynamic-host', 'dynamic-drain', 'dynamic-hpa', 'volume-resize'], description: 'Combined test selector: namespace-only runs Helm namespace suite, cluster runs full cluster suite, both runs cluster+namespace in parallel minikube shards. dynamic-host, dynamic-drain, dynamic-hpa and volume-resize run focused cluster tests. dynamic-hpa covers real-HPA scaling with busy PVC/emptyDir teardown.')
-        choice(name: 'E2E_RUNTIME', choices: ['minikube', 'eks'], description: 'Execution runtime for e2e tests. minikube runs profile-parallel shards; eks runs the EKS suite only.')
+        choice(name: 'E2E_SCOPE', choices: ['namespace-only', 'cluster', 'both', 'dynamic-host', 'dynamic-drain', 'dynamic-hpa', 'volume-resize'], description: 'Combined test selector: namespace-only runs Helm namespace suite, cluster runs full cluster suite, both runs cluster+namespace in parallel on Minikube or serially on EKS. dynamic-host, dynamic-drain, dynamic-hpa and volume-resize run focused cluster tests. dynamic-hpa covers real-HPA scaling with busy PVC/emptyDir teardown.')
+        choice(name: 'E2E_RUNTIME', choices: ['minikube', 'eks'], description: 'Execution runtime for e2e tests. minikube runs profile-parallel shards; eks uses a shared cluster for fresh or upgrade.')
         choice(name: 'E2E_KUBERNETES_VERSION', choices: ['v1.36.6', 'v1.37.2', 'v1.35.10'], description: 'Kubernetes version for minikube e2e clusters. Not used when E2E_RUNTIME=eks, which runs against the existing EKS cluster.')
         booleanParam(name: 'PUBLISH_IMAGE', defaultValue: false, description: 'Publish image to internal registry')
         string(name: 'emailList', defaultValue: emailList, description: 'List of email for build notification', trim: true)
         booleanParam(name: 'VERIFY_ISTIO_AMBIENT', defaultValue: true, description: 'Run Istio ambient mode e2e tests. For Minikube, Istio is installed only when this test path is selected; no dedicated cluster is created.')
         string(name: 'E2E_TOP_LEVEL_PARALLELISM', defaultValue: '', description: 'Max e2e test parallelism (integer 1-4). Defaults to 4 for EKS and 1 for minikube, because minikube profiles already run as parallel shards.', trim: true)
         string(name: 'EKS_MARKLOGIC_IMAGE_TAG', defaultValue: 'latest-12', description: 'MarkLogic image tag to pull from the EKS ECR registry when E2E_RUNTIME=eks. The full ECR URL is constructed at runtime from the AWS account ID resolved via STS.', trim: true)
-        booleanParam(name: 'VERIFY_VAC', defaultValue: false, description: 'Run VolumeAttributesClass e2e tests after the EKS suite. Requires E2E_RUNTIME=eks, E2E_INSTALL_MODE=fresh, and an EKS cluster on Kubernetes 1.34+ with the EBS CSI driver; creates billable gp3 volumes.')
+        booleanParam(name: 'E2E_REQUIRE_OBJECT_STORAGE_FIXTURE', defaultValue: false, description: 'Fail object-storage lifecycle tests if the agent lacks a private E2E_OBJECT_STORAGE_FIXTURE supporting AWS token clearing. Applies to full suites.')
+        booleanParam(name: 'VERIFY_VAC', defaultValue: false, description: 'Run VolumeAttributesClass tests for each selected EKS scope. Requires E2E_RUNTIME=eks, E2E_INSTALL_MODE=fresh, and an EKS cluster on Kubernetes 1.34+ with the EBS CSI driver; creates billable gp3 volumes.')
     }
 
     stages {
@@ -562,9 +625,6 @@ pipeline {
                     }
 
                     if (params.E2E_INSTALL_MODE == 'upgrade') {
-                        if (runOnEks) {
-                            error "E2E_INSTALL_MODE='upgrade' is only supported on the Minikube path right now. Use E2E_RUNTIME='minikube'."
-                        }
                         if (clusterScope != 'cluster') {
                             error "E2E_INSTALL_MODE='upgrade' supports E2E_SCOPE values: cluster, namespace-only, both."
                         }
@@ -575,49 +635,8 @@ pipeline {
                     }
 
                     if (runOnEks) {
-                        if (!runClusterScoped) {
-                            error "E2E_RUNTIME='eks' requires E2E_SCOPE to include cluster tests."
-                        }
-                        if (runNamespaceScoped) {
-                            error "E2E_RUNTIME='eks' does not support namespace-scoped tests. Set E2E_SCOPE='cluster'."
-                        }
-                        if (clusterScope != 'cluster') {
-                            error "E2E_RUNTIME='eks' does not support focused plans '${params.E2E_SCOPE}'. Use E2E_SCOPE='cluster'."
-                        }
-
-                        def runIstioOnEKS = params.E2E_INSTALL_MODE == 'fresh' && params.VERIFY_ISTIO_AMBIENT
-                        try {
-                            lock(resource: 'jenkinsKubeNinjasEksCluster', inversePrecedence: true) {
-                                timeout(time: params.VERIFY_VAC ? 6 : 3, unit: 'HOURS') {
-                                    stage('Setup') {
-                                        if (runIstioOnEKS) { runEKSIstioSetup() }
-                                        else               { runEKSSetup() }
-                                    }
-                                    // Each suite runs even if an earlier one fails; failures still fail the build.
-                                    stage('Run e2e Tests') {
-                                        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE', catchInterruptions: false) { runEKSE2eTests(topLevelParallelism) }
-                                    }
-                                    stage('Run Istio e2e Tests') {
-                                        if (runIstioOnEKS) {
-                                            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE', catchInterruptions: false) { runEKSIstioE2eTests(topLevelParallelism) }
-                                        }
-                                        else { echo "Istio tests skipped (E2E_INSTALL_MODE=${params.E2E_INSTALL_MODE}, VERIFY_ISTIO_AMBIENT=${params.VERIFY_ISTIO_AMBIENT})" }
-                                    }
-                                    stage('Run VAC e2e Tests') {
-                                        if (params.VERIFY_VAC) {
-                                            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE', catchInterruptions: false) { runEKSVacE2eTests() }
-                                        }
-                                        else { echo 'VAC tests skipped (VERIFY_VAC=false)' }
-                                    }
-                                }
-                            }
-                        } finally {
-                            stage('Cleanup') {
-                                catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
-                                    runEKSCleanup()
-                                }
-                            }
-                        }
+                        runEKSPlan(eksTestPlan(params.E2E_INSTALL_MODE, params.E2E_SCOPE,
+                                               params.VERIFY_ISTIO_AMBIENT, params.VERIFY_VAC), topLevelParallelism)
                         return
                     }
 
@@ -627,16 +646,20 @@ pipeline {
                     def namespaceMinikubeProfile = 'e2e-namespace'
                     def runIstio = params.E2E_INSTALL_MODE == 'fresh' && runClusterScoped && clusterScope == 'cluster' && params.VERIFY_ISTIO_AMBIENT
                     def clusterSetupIstio = runIstio ? 'true' : 'false'
-                    def clusterGoTestOverride = goTestOverride("test/test_results/e2e-${clusterScope}-${clusterMinikubeProfile}.xml")
-                    def clusterUpgradeGoTestOverride = goTestOverride("test/test_results/e2e-upgrade-cluster-${clusterMinikubeProfile}.xml")
-                    def namespaceGoTestOverride = goTestOverride("test/test_results/e2e-helm-${namespaceMinikubeProfile}.xml")
-                    def namespaceUpgradeGoTestOverride = goTestOverride("test/test_results/e2e-upgrade-helm-${namespaceMinikubeProfile}.xml")
-                    def istioGoTestOverride = goTestOverride("test/test_results/e2e-istio-${clusterMinikubeProfile}.xml")
+                    def clusterGoTestOverride = goTestOverride("test/test_results/e2e-${clusterScope}-${clusterMinikubeProfile}.xml", clusterScope)
+                    def clusterUpgradeGoTestOverride = goTestOverride("test/test_results/e2e-upgrade-cluster-${clusterMinikubeProfile}.xml", 'upgrade-cluster')
+                    def namespaceGoTestOverride = goTestOverride("test/test_results/e2e-helm-${namespaceMinikubeProfile}.xml", 'namespace')
+                    def namespaceUpgradeGoTestOverride = goTestOverride("test/test_results/e2e-upgrade-helm-${namespaceMinikubeProfile}.xml", 'upgrade-namespace')
+                    def istioGoTestOverride = goTestOverride("test/test_results/e2e-istio-${clusterMinikubeProfile}.xml", 'istio')
                     def candidateOperatorImage = "${operatorRepo}:${VERSION}-candidate"
                     def operatorImage = params.E2E_INSTALL_MODE == 'upgrade' ? candidateOperatorImage : "${operatorRepo}:${VERSION}"
+                    // The full suite includes long-running HPA and drain scenarios at Minikube's default parallelism of one.
+                    def clusterTimeoutOverride = clusterScope == 'cluster' ? 'E2E_TEST_TIMEOUT=120m ' : ''
+                    // The upgrade test reruns the full suite after upgrading, so its outer budget must exceed the inner one.
+                    def clusterUpgradeTimeoutOverride = 'E2E_TEST_TIMEOUT=120m E2E_UPGRADE_CLUSTER_TEST_TIMEOUT=150m '
                     def clusterTestCommand = params.E2E_INSTALL_MODE == 'upgrade'
-                        ? "make e2e-test-upgrade-cluster IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${candidateOperatorImage} MINIKUBE_PROFILE=${clusterMinikubeProfile} ${clusterUpgradeGoTestOverride}"
-                        : "make e2e-test-${clusterScope} IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${clusterMinikubeProfile} ${clusterGoTestOverride}"
+                        ? "make e2e-test-upgrade-cluster IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${candidateOperatorImage} MINIKUBE_PROFILE=${clusterMinikubeProfile} ${clusterUpgradeTimeoutOverride}${clusterUpgradeGoTestOverride}"
+                        : "make e2e-test-${clusterScope} IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${clusterMinikubeProfile} ${clusterTimeoutOverride}${clusterGoTestOverride}"
                     def namespaceTestCommand = params.E2E_INSTALL_MODE == 'upgrade'
                         ? "make e2e-test-upgrade-helm-namespace IMG=${operatorRepo}:${VERSION} E2E_UPGRADE_TARGET_IMAGE=${candidateOperatorImage} MINIKUBE_PROFILE=${namespaceMinikubeProfile} ${namespaceUpgradeGoTestOverride}"
                         : "make e2e-test-helm-namespace IMG=${operatorRepo}:${VERSION} MINIKUBE_PROFILE=${namespaceMinikubeProfile} ${namespaceGoTestOverride}"

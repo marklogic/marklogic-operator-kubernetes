@@ -13,6 +13,7 @@ import (
 	"github.com/GehirnInc/crypt"
 	marklogicv1 "github.com/marklogic/marklogic-operator-kubernetes/api/v1"
 	"github.com/marklogic/marklogic-operator-kubernetes/internal/testhaproxy"
+	"github.com/marklogic/marklogic-operator-kubernetes/pkg/haproxyreload"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -169,12 +170,45 @@ func TestGeneratedHAProxyConfigDoesNotForceDrainingConnectionsToStop(t *testing.
 	}
 }
 
+func TestGeneratedHAProxyServersKeepTheirAddressesAcrossReload(t *testing.T) {
+	cfg := render(newReloadHarness(t).cc.MarklogicCluster.DeepCopy())
+	for _, want := range []string{
+		"  server-state-file " + haproxyreload.RuntimeDir + "/" + haproxyreload.ServerStateFile + "\n",
+		"  load-server-state-from-file global\n",
+	} {
+		if !strings.Contains(cfg, want) {
+			t.Fatalf("configuration must load the saved server state (%q):\n%s", strings.TrimSpace(want), cfg)
+		}
+	}
+	servers := 0
+	for _, line := range strings.Split(cfg, "\n") {
+		if !strings.Contains(line, " resolvers dns ") {
+			continue
+		}
+		servers++
+		// A reloaded worker that starts servers without an address answers 503 until DNS resolves.
+		if !strings.Contains(line, " init-addr last,none") {
+			t.Fatalf("server must start with the address the previous worker resolved: %s", strings.TrimSpace(line))
+		}
+	}
+	if servers == 0 {
+		t.Fatalf("expected backend servers in the generated configuration:\n%s", cfg)
+	}
+}
+
 func TestGeneratedConfigurationPassesRealHAProxyValidation(t *testing.T) {
 	binary := testhaproxy.Binary(t)
+	t.Run("nested path traffic", func(t *testing.T) { testNestedPathTraffic(t, binary, false) })
+	t.Run("root path traffic", func(t *testing.T) { testNestedPathTraffic(t, binary, true) })
+	waiting := newReloadHarness(t).cc.MarklogicCluster.DeepCopy()
+	waiting.Spec.MarkLogicGroups[0].Replicas = new(int32)
+	waiting.Spec.HAProxy.TcpPorts = &marklogicv1.Tcpports{Enabled: true, Ports: []marklogicv1.TcpPort{{Port: 7997}}}
 	for name, cr := range map[string]*marklogicv1.MarklogicCluster{
-		"default":              newReloadHarness(t).cc.MarklogicCluster.DeepCopy(),
-		"stats auth enabled":   clusterWithStatsAuth(t, "admin", "p@ss w0rd$x'\""),
-		"stats auth, bad name": clusterWithStatsAuth(t, "bad name", "x"),
+		"waiting for members":    waiting,
+		"multiple console paths": multiPathCluster(t),
+		"default":                newReloadHarness(t).cc.MarklogicCluster.DeepCopy(),
+		"stats auth enabled":     clusterWithStatsAuth(t, "admin", "p@ss w0rd$x'\""),
+		"stats auth, bad name":   clusterWithStatsAuth(t, "bad name", "x"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "haproxy.cfg")

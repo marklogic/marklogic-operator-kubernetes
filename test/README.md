@@ -8,11 +8,22 @@ the administrator guide in [docs/volume-attributes-class.md](../docs/volume-attr
 Run the VAC suite only on an exclusive, disposable cluster: the e2e harness
 cleans CRDs and namespaces, which is unsafe on shared or demo clusters.
 
+## Offline scope checks
+
+Run `python3 test/scripts/check-scope-examples.py` from the repository root with
+Helm on PATH. It checks the documented install flags against the local chart in
+both install and upgrade mode, including the watch list, manager RBAC and metrics settings.
+
+Run `make test-haproxy-integration` with Docker to exercise the actual HAProxy
+binary. Alongside reload and recovery tests, this sends HTTP requests through
+nested routes to a local echo server and checks the forwarded path, query
+string and trusted console path header. It requires no Kubernetes cluster.
+
 ## Test suites
 
 | Package | Description |
 |---|---|
-| `test/e2e-helm` | **Namespace-scoped tests (default).** Operator installed via `helm install` with `scope.type=namespace`. Validates that Role/RoleBinding per watched namespace is sufficient and no ClusterRole is present. |
+| `test/e2e-helm` | **Namespace-scoped tests (default).** Operator installed via `helm install` with `scope.type=namespace`. Validates that Role/RoleBinding per watched namespace is sufficient and no manager ClusterRole is present. A separate ClusterRole allows storage reads. |
 | `test/e2e` | Cluster-scoped tests. Operator deployed via `make deploy` (kustomize, ClusterRole/ClusterRoleBinding). |
 
 ---
@@ -70,6 +81,20 @@ whose current context matches its profile. The focused object-storage target
 below creates this isolated kubeconfig automatically. The other targets,
 including `e2e-test-upgrade-*`, still require it to be prepared by the caller.
 
+For Jenkins Minikube fresh installs, `E2E_SCOPE=cluster` and `E2E_SCOPE=both`
+give the standard cluster suite a 120-minute Go test timeout to accommodate
+the HPA and drain scenarios. Jenkins cluster upgrade runs reuse that suite after
+upgrading, so they use `E2E_TEST_TIMEOUT=120m` for the reused suite and
+`E2E_UPGRADE_CLUSTER_TEST_TIMEOUT=150m` for the whole upgrade test. The Helm
+namespace suite and namespace upgrade run keep their 60- and 75-minute
+defaults, and focused runs keep their existing timeouts. Local cluster runs
+default to 60 minutes; to reproduce the Jenkins cluster budget, run
+`make e2e-test-cluster E2E_TEST_TIMEOUT=120m`.
+The `VERIFY_HUGE_PAGES=true` path uses the same timeout. Run it on a dedicated
+Linux host. If it needs to increase the page count, it restarts the selected profile
+and restores the previous
+`vm.nr_hugepages` value on exit, including test failures.
+
 `e2e-setup-minikube` and `e2e-cleanup-minikube` also accept `MINIKUBE_REUSE`
 (default: `false`). With `MINIKUBE_REUSE=true`, setup only starts the profile if
 it isn't already running (skipping delete/recreate), and cleanup leaves it
@@ -86,25 +111,42 @@ make e2e-setup-minikube MINIKUBE_PROFILE=e2e-namespace MINIKUBE_REUSE=true E2E_S
 wait
 ```
 
+The cluster logging test requires `ml-cluster-test`, `loki` and `grafana` to be
+absent. It creates those namespaces and deletes them using the original UIDs,
+including when setup fails or skips. The upgrade runner waits for their removal.
+After an interrupted run, verify ownership of any remaining namespaces before
+retrying. Grafana uses a dedicated service account and namespace-scoped RBAC.
+The log check requires a matching entry in the Loki `Line` column. The query
+expression in Grafana metadata cannot satisfy the check.
+
 ---
 
 ## EKS (CI / full test run)
 
 The EKS environment uses a persistent cluster (`jenkins-kube-ninjas`, `us-west-1`).
-Worker nodes are scaled to **0** between runs to save cost; the test targets scale
-them up and back down automatically.
+Jenkins expects **0** workers before setup and scales the group back to zero
+after testing. For manual runs, use an isolated kubeconfig and the same checks.
 
 ```bash
-# One-time bootstrap (first time only):
-bash test/eks-config/setup-eks.sh
-
-# Build and push the operator image, then run all tests:
-make e2e-setup-eks
-E2E_MARKLOGIC_IMAGE_VERSION=<ecr-image-uri> make e2e-test-eks
-make e2e-cleanup-eks
+# Existing dedicated test cluster with exclusive access, cluster scope only.
+(
+  set -e
+  : "${ECR_SERVER_IMAGE:?set the server image}"
+  export EKS_OPERATOR_TAG="ci-$(git rev-parse --short=12 HEAD)-$(date +%s)"
+  export KUBECONFIG="$(mktemp -d)/eks.config"
+  make e2e-preflight-eks
+  trap 'make e2e-cleanup-eks' EXIT
+  make e2e-setup-eks
+  make e2e-verify-eks-clean
+  E2E_MARKLOGIC_IMAGE_VERSION="$ECR_SERVER_IMAGE" make e2e-test-eks E2E_TEST_TIMEOUT=120m
+  make e2e-verify-eks-clean
+)
 ```
 
-For full setup and operational details see [test/eks-config/README.md](eks-config/README.md).
+In Jenkins, EKS supports `fresh` and `upgrade` with `cluster`,
+`namespace-only` and `both`. EKS runs both scopes sequentially under one
+lock. See [EKS parameters, test order and cleanup](eks-config/README.md#running-eks-tests-via-jenkins).
+Standalone Make commands do not acquire the Jenkins lock.
 
 ## VAC Core E2E
 
@@ -159,9 +201,10 @@ go test -v -count=1 -timeout 6h ./test/e2e \
 ```
 
 In Jenkins, set `VERIFY_VAC=true` with `E2E_RUNTIME=eks` and
-`E2E_INSTALL_MODE=fresh`. After the EKS suite, `make e2e-test-eks-vac` applies
+`E2E_INSTALL_MODE=fresh`. For each selected scope, the VAC target applies
 the gp3 profiles in [eks-config/vac-profiles.yaml](eks-config/vac-profiles.yaml)
-and runs the cluster-scoped VAC suite into `test_results/e2e-eks-vac.xml`. The
+and runs `e2e-test-eks-vac` (cluster) or `e2e-test-eks-namespace-vac` (Helm).
+Their reports are `e2e-eks-vac.xml` and `e2e-eks-namespace-vac.xml`. The
 EKS cluster must run Kubernetes 1.34+ with the EBS CSI driver; it is off by
 default and not part of nightly builds.
 
@@ -190,8 +233,11 @@ interrupt shared CSI.
 Each case deletes its own CRs, waits for workloads to stop, then deletes only
 recorded/uniquely marked PVCs with UID preconditions.
 `Retain` reclaim policies still leave billable PVs/EBS volumes requiring manual
-inventory and cleanup. `E2E_VAC_KEEP_RESOURCES=true` skips per-case cleanup,
-but does **not** disable the enclosing harness teardown. Failures dump status,
+inventory and cleanup. `E2E_VAC_KEEP_RESOURCES=true` skips per-case cleanup.
+On EKS, the cluster VAC test preserves its shared `ml-vac` namespace if this
+flag is set or fixture cleanup fails. The next suite then waits for cleanup
+and fails if resources remain. Helm still manages `ml-ns-vac` as part of its
+own teardown. Failures dump status,
 Pods and Events without auth fields. Opt-out, restart-during-modification,
 resize/VAC overlap, provider rejection, API-absent/beta-only and permission-fault
 lanes remain separate qualification work, not passes inferred from this suite.
@@ -219,7 +265,7 @@ Use Make targets when possible so the repository defaults for image/tooling vari
 
 ```bash
 # Dynamic host lifecycle (recommended)
-make e2e-test-dynamic-host
+make e2e-test-dynamic-host IMG=my-operator:candidate
 
 # Dynamic host lifecycle against local code changes (build + minikube image load)
 make e2e-test-dynamic-host-local
@@ -237,7 +283,9 @@ make e2e-test-dynamic-drain-local MINIKUBE_PROFILE=dynamic-drain
 make e2e-test-volume-resize
 ```
 
-When testing newly added operator behavior (such as dynamic-host reconciliation), prefer `make e2e-test-dynamic-host-local`. This target now builds and loads a dedicated local tag (`marklogic-operator-kubernetes:e2e-local` by default), which avoids accidentally reusing a stale released image such as `progressofficial/marklogic-operator-kubernetes:1.2.0`.
+The focused dynamic-host target uses the supplied `IMG` for deployment and verification.
+It logs the running manager image ID. The `-local` target rebuilds `LOCAL_E2E_IMG`
+from the current checkout on every run before loading it into Minikube.
 
 ### Dynamic graceful teardown
 
@@ -248,9 +296,10 @@ selected Minikube profile first with `e2e-setup-minikube`; the focused test targ
 does not create it.
 
 The focused selector runs `TestDynamicDrainPVCClusterScoped` and
-`TestDynamicDrainEmptyDirClusterScoped` with `type=dynamic-drain`. Each uses its
-own namespace, one bootstrap host and two dynamic hosts, and restores two ready
-replicas between scenarios. MarkLogic 12+ and a default PVC StorageClass are
+`TestDynamicDrainEmptyDirClusterScoped` with `type=dynamic-drain`. Busy retirement,
+timeout/retry and cancellation each use a separate namespace with one bootstrap host and two dynamic hosts.
+Each group has its own event budget. Missing required events fail the test.
+MarkLogic 12+ and a default PVC StorageClass are
 required. Images identified as pre-12 are skipped, like the existing dynamic-host
 test. The suite explicitly creates `App-Services` in the dynamic group using
 [`POST /manage/v2/servers`](https://docs.marklogic.com/REST/POST/manage/v2/servers)
@@ -259,7 +308,10 @@ content database `Documents`, authentication `basic` and URL rewriter
 `/MarkLogic/rest-api/8000-rewriter.xml`. Other App Server settings keep their
 defaults. Creation accepts HTTP 201 or 202; fixture readiness and evaluation
 checks run before recording baselines. The suite also configures one Task Server
-thread (this setting restarts MarkLogic).
+thread (this setting restarts MarkLogic). Setup requires three consecutive
+matching reads from both the bootstrap and target hosts. A sustained bootstrap
+mismatch allows another save after 30 seconds, with three saves in total.
+Read errors and target propagation delays do not trigger writes.
 
 Port 8000 and `/v1/eval` are used only to configure these disposable fixtures
 and generate application requests/read-only tasks. Teardown observations use
@@ -299,8 +351,7 @@ chosen `LOCAL_E2E_IMG` before loading it.
 
 In Jenkins select `E2E_SCOPE=dynamic-drain`, `E2E_RUNTIME=minikube` and
 `E2E_INSTALL_MODE=fresh`. Existing JUnit/shard collection applies. Full cluster
-runs, including EKS, discover these tests automatically; namespace-only and
-focused EKS/upgrade restrictions are unchanged.
+runs, including EKS, discover these tests automatically; namespace-only runs omit these cluster tests.
 
 ### Dynamic HPA
 
@@ -330,7 +381,7 @@ The runnable production CPU example and prerequisites are in the
 Focused Make targets pin context/image like dynamic drain. In Jenkins select
 `E2E_SCOPE=dynamic-hpa`, `E2E_RUNTIME=minikube`,
 `E2E_INSTALL_MODE=fresh`. Full cluster runs also discover these tests;
-namespace-only and focused EKS/upgrade restrictions remain unchanged.
+namespace-only runs omit these cluster tests.
 
 Compilation and registration have been checked; the new E2E scenarios have
 **not yet been executed against a cluster**. Compile safely without running
@@ -389,23 +440,35 @@ go test -v -count=1 -timeout 45m ./test/e2e-helm
 
 | Variable | Default | Description |
 |---|---|---|
-| `E2E_DOCKER_IMAGE` | _(none)_ | Operator image (`repo:tag`). If set, loaded into minikube with `pullPolicy=Never`. |
+| `E2E_DOCKER_IMAGE` | _(none)_ | Operator image (`repo:tag`). Minikube preloads the image. EKS pulls the candidate from ECR. |
 | `E2E_MARKLOGIC_IMAGE_VERSION` | _(none)_ | MarkLogic server image used in all CRs. |
 
 ### Watched namespaces
 
-The Helm chart is installed with:
+The default watch list below is the resolved value. The test harness escapes commas when passing it to Helm.
 
 ```
 scope.watchNamespaces=ml-ns-test,ml-ns-ednode,ml-ns-tls,ml-ns-tls-named,ml-ns-tls-ednode,ml-ns-haproxy-path,ml-ns-haproxy,ml-ns-log,ml-ns-resize-a,ml-ns-resize-b,ml-ns-vac,ml-ns-object-storage
 ```
 
-All test namespaces must appear in this list. The operator has no RBAC outside these namespaces.
+All test namespaces must appear in this list. The manager also receives a Role in the release namespace and read-only cluster access for storage validation.
+
+The HAProxy and log collection cases keep their watched namespaces and RBAC between
+tests. Setup and teardown wait up to three minutes for the previous workload to
+disappear. A Kubernetes API error or a timeout fails the case. Inspect the named
+resource and its owner before retrying. HAProxy also waits for its fixture PVC to
+disappear. The log collection cases share a PVC until namespace teardown.
+
+The cleanup regression tests run locally without a cluster.
+
+```bash
+go test ./test/utils -run '^TestCleanupWatchedWorkload$'
+```
 
 ### Run specific test types
 
 ```bash
-# RBAC validation (ClusterRole absent, Role/RoleBinding present per namespace)
+# RBAC validation (manager ClusterRole absent, Role/RoleBinding present per namespace)
 go test -v ./test/e2e-helm -count=1 -args --labels="type=rbac"
 
 # Namespace-scoped cluster reconciliation
@@ -515,21 +578,38 @@ with no token (or an empty one). Other valid fixture combinations still run the
 lifecycle but explicitly skip token clearing. Each `absent_key` / `empty_value`
 variant first re-applies the temporary credentials and privately checks the
 stored token, then applies static credentials and checks that it is absent or
-empty. The verifier uses a separate generated user with `manage` plus the
-`credentials-get-aws` privilege. Authentication and request bodies travel over
-exec stdin; bounded responses stay in memory. No credential GET body is logged,
-and the harness never deletes provider credentials. Unknown JSON response
-shapes fail the test instead of being interpreted as an empty token.
+empty. The Operator omits `session-token` from the PUT payload when the
+Secret's `sessionToken` key is absent or its value is empty.
+
+For the [AWS credential GET](https://docs.marklogic.com/REST/GET/manage/v2/credentials/properties),
+the test keeps the `type=aws` response filter. MarkLogic 12 checks both
+provider read privileges before filtering the response. The temporary
+verifier's single generated role inherits only `manage` and grants three
+execute privileges (`manage-admin`, `credentials-get-aws`, `credentials-get-azure`).
+The verifier can read both providers' credentials. Use it only on an isolated,
+disposable cluster with dedicated test credentials. It never inherits the
+built-in `manage-admin` role or falls back to the bootstrap identity.
+Cleanup removes the user before its role.
+
+Authentication and request bodies travel over exec stdin. Bounded responses
+stay in memory. The harness never logs credential GET bodies or deletes
+provider credentials. Unknown JSON response shapes fail the test.
 
 ```sh
 E2E_OBJECT_STORAGE_FIXTURE=/absolute/private/object-storage.json \
   make e2e-test-object-storage-local MINIKUBE_PROFILE=object-storage-test
 ```
 
-Without the fixture, the credential lifecycle subtest explicitly reports
+For full lifecycle validation, enable `E2E_REQUIRE_OBJECT_STORAGE_FIXTURE=true`
+in Jenkins or the local test environment. Provide the private fixture path on
+the agent. Each selected lifecycle test fails before creating its resources if
+the fixture is missing or cannot cover token clearing. The separate upgrade
+suite still requires its own run.
+
+By default, without the fixture, the credential lifecycle subtest reports
 `SKIP`; this is not live lifecycle evidence. A top-level Go test can pass
-while one of its subtests skips. The suite banner counts top-level tests;
-use verbose subtest output or `go test -json` (for example, set
+while one of its subtests skips. The suite banner counts top-level tests and lists blocked checks separately.
+Use verbose subtest output or `go test -json` (for example, set
 `GO_TEST='go test -json'` on the Make target) to retain each variant's result.
 
 ### Coverage and remaining release evidence

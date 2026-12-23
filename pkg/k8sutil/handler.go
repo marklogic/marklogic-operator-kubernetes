@@ -29,6 +29,14 @@ func (oc *OperatorContext) ReconsileMarklogicGroupHandler() (reconcile.Result, e
 func (oc *OperatorContext) reconcileMarklogicGroup(resizeWait *reconcile.Result) (reconcile.Result, error) {
 	oc.ReqLogger.Info("handler::ReconsileMarklogicGroupHandler")
 
+	// Namespace teardown runs before any create/update reconciler: creates are rejected in a
+	// terminating namespace and would otherwise return before the finalizers are released.
+	if oc.MarklogicGroup.Spec.IsDynamic {
+		if step, handled := oc.releaseDynamicFinalizersForNamespaceTeardown(); handled {
+			return step.Output()
+		}
+	}
+
 	if oc.MarklogicGroup.Spec.IsDynamic && oc.MarklogicGroup.DeletionTimestamp != nil {
 		// During dynamic-group teardown, skip create/update reconcilers so
 		// finalizer cleanup can complete even when the namespace is terminating.
@@ -54,7 +62,7 @@ func (oc *OperatorContext) reconcileMarklogicGroup(resizeWait *reconcile.Result)
 		return result.Output()
 	}
 
-	if oc.MarklogicGroup.Spec.LogCollection.Enabled {
+	if logs := oc.MarklogicGroup.Spec.LogCollection; logs != nil && logs.Enabled {
 		if result := oc.ReconcileFluentBitConfigMap(); result.Completed() {
 			return result.Output()
 		}
@@ -121,7 +129,9 @@ func (cc *ClusterContext) reconcileClusterCore(outcome *reconcileOutcome) {
 	if cc.MarklogicCluster.Spec.HAProxy != nil && cc.MarklogicCluster.Spec.HAProxy.Enabled {
 		if step := cc.ReconcileHAProxy(); step.Completed() {
 			outcome.addStep(step)
-			return
+			if _, committed := step.(committedDrainPoll); !committed {
+				return
+			}
 		}
 		if cc.MarklogicCluster.Spec.HAProxy.Ingress.Enabled {
 			outcome.addStep(cc.ReconcileIngress())

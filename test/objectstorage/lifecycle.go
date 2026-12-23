@@ -71,6 +71,9 @@ func Run(ctx context.Context, t *testing.T, cfg *envconf.Config, opts Options) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if strings.EqualFold(os.Getenv("E2E_REQUIRE_OBJECT_STORAGE_FIXTURE"), "true") && !tokenClearingAvailable(credentials) {
+		t.Fatal("BLOCKED: full lifecycle coverage requires E2E_OBJECT_STORAGE_FIXTURE with initial AWS session token and rotated static credentials")
+	}
 	if opts.Namespace == "" || opts.MarkLogicImage == "" || opts.OperatorNamespace == "" || opts.OperatorImage == "" {
 		t.Fatal("object storage E2E requires explicit namespace, server image and candidate operator image")
 	}
@@ -172,7 +175,7 @@ func Run(ctx context.Context, t *testing.T, cfg *envconf.Config, opts Options) {
 
 	t.Run("credential_lifecycle", func(t *testing.T) {
 		if credentials == nil {
-			t.Skip("BLOCKED: E2E_OBJECT_STORAGE_FIXTURE is unset; real credential application/rotation/detachment not exercised")
+			testutils.SkipCheckf(t, "BLOCKED: E2E_OBJECT_STORAGE_FIXTURE is unset; real credential application/rotation/detachment not exercised")
 		}
 		s.lifecycle(t, credentials)
 	})
@@ -634,7 +637,7 @@ func (s *scenario) deleteSecret(t *testing.T, name string) {
 
 func assertSameSuccess(t *testing.T, a, b *ml.ObjectStorageProviderStatus) {
 	t.Helper()
-	if a == nil || b == nil || a.AuthType != b.AuthType || a.AppliedFingerprint != b.AppliedFingerprint || !reflect.DeepEqual(a.AppliedSecret, b.AppliedSecret) || !reflect.DeepEqual(a.LastAppliedTime, b.LastAppliedTime) {
+	if a == nil || b == nil || a.AuthType != b.AuthType || a.AppliedFingerprint != b.AppliedFingerprint || !reflect.DeepEqual(a.AppliedSecret, b.AppliedSecret) || !a.LastAppliedTime.Equal(b.LastAppliedTime) {
 		t.Fatal("last-success record changed unexpectedly (values suppressed)")
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/marklogic/marklogic-operator-kubernetes/test/utils"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -95,7 +96,11 @@ func TestMetricsEndpoint(t *testing.T) {
 		sa := &corev1.ServiceAccount{
 			ObjectMeta: metav1.ObjectMeta{Name: metricsReaderSA, Namespace: namespace},
 		}
-		if err := client.Resources(namespace).Create(ctx, sa); err != nil && !apierrors.IsAlreadyExists(err) {
+		if isEKS() {
+			if err := utils.CreateTestFixture(ctx, t, client.Resources().GetControllerRuntimeClient(), sa); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := client.Resources(namespace).Create(ctx, sa); err != nil && !apierrors.IsAlreadyExists(err) {
 			t.Fatalf("failed to create metrics-reader ServiceAccount: %v", err)
 		}
 
@@ -110,7 +115,11 @@ func TestMetricsEndpoint(t *testing.T) {
 				{Kind: "ServiceAccount", Name: metricsReaderSA, Namespace: namespace},
 			},
 		}
-		if err := client.Resources().Create(ctx, crb); err != nil && !apierrors.IsAlreadyExists(err) {
+		if isEKS() {
+			if err := utils.CreateTestFixture(ctx, t, client.Resources().GetControllerRuntimeClient(), crb); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := client.Resources().Create(ctx, crb); err != nil && !apierrors.IsAlreadyExists(err) {
 			t.Fatalf("failed to create metrics-reader ClusterRoleBinding: %v", err)
 		}
 
@@ -294,7 +303,7 @@ func TestMetricsEndpoint(t *testing.T) {
 	}
 
 	// ── Teardown ───────────────────────────────────────────────────────────────
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		if !metricsSecure {
 			return ctx
 		}

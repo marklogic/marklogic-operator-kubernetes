@@ -24,7 +24,7 @@ metadata:
   name: ml-dedicated-pool
   namespace: prod
 spec:
-  image: "progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6"
+  image: "progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0"
   imagePullPolicy: IfNotPresent
   imagePullSecrets: 
     - name: regcred
@@ -114,7 +114,7 @@ spec:
       name: dnode
       enableXdqpSsl: true
     isBootstrap: true
-    image: "progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6"
+    image: "progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0"
     imagePullPolicy: IfNotPresent
     imagePullSecrets: 
       - name: regcred

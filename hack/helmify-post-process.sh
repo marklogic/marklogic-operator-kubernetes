@@ -304,8 +304,9 @@ scope:
   type: cluster
 
   # watchNamespaces: which namespace(s) to watch when scope.type = "namespace".
-  # Accepts a single name, a comma-separated string, or a YAML list.
-  # When empty, defaults to the release namespace.
+  # Accepts a single name, a comma-separated string, or a list of strings.
+  # Quote numeric and boolean-like names in YAML or use --set-string.
+  # Empty defaults to the release namespace. Leave empty for cluster scope.
   watchNamespaces: ""
 YAML_EOF
     echo "  [values.yaml] Done (scope)."
@@ -358,34 +359,55 @@ PYEOF
 # 2. deployment.yaml – scope/metrics-conditional args, port, and env vars
 # ──────────────────────────────────────────────────────────────────────────────
 
-# Keep the installer image override configurable after chart regeneration.
-python3 - "${VALUES_FILE}" "${DEPLOYMENT_FILE}" << 'PYEOF'
+# Keep the reloader image settings configurable after chart regeneration. The tag comes from
+# HAPROXY_RELOADER_TAG (the Makefile variable), so it is written in one place only.
+RELOADER_TAG="${HAPROXY_RELOADER_TAG:-}"
+if [ -z "${RELOADER_TAG}" ]; then
+    RELOADER_TAG="$(sed -n 's/^HAPROXY_RELOADER_TAG ?= //p' "$(dirname "$0")/../Makefile" | head -n 1)"
+fi
+if [ -z "${RELOADER_TAG}" ]; then
+    echo "ERROR: HAPROXY_RELOADER_TAG is not set and was not found in the Makefile." >&2
+    exit 1
+fi
+python3 - "${VALUES_FILE}" "${DEPLOYMENT_FILE}" "${RELOADER_TAG}" << 'PYEOF'
 import re
 import sys
 
-values_file, deployment_file = sys.argv[1:]
+values_file, deployment_file, tag = sys.argv[1:]
+
+block = (
+    '    # Image that provides the HAProxy reloader. An init container in every HAProxy pod runs\n'
+    '    # it, and the image is part of the HAProxy pod definition, so changing it restarts the\n'
+    '    # HAProxy pods. When set, this value replaces the default below.\n'
+    '    # - The HAProxy pods pull this image, so spec.haproxy.imagePullSecrets must allow it.\n'
+    '    # - Changing it restarts the HAProxy pods once.\n'
+    '    haproxyReloaderImage: ""\n'
+    '    # Tag of the reloader image when haproxyReloaderImage is empty. The default image is\n'
+    '    # <image.repository>:<haproxyReloaderTag>, so a mirrored operator image (image.repository)\n'
+    '    # is followed automatically; mirror this tag too. The tag is fixed, not the tag of the\n'
+    '    # running operator, so that operator upgrades do not restart the HAProxy pods. It changes\n'
+    '    # only in a release that changes the reloader (the release notes say so). Keep the image\n'
+    '    # available in your registry for as long as HAProxy pods use it. Empty uses image.tag.\n'
+    '    haproxyReloaderTag: "%s"\n' % tag
+)
 with open(values_file) as f:
     values = f.read()
-if not re.search(r'^    haproxyReloaderImage:', values, re.MULTILINE):
-    values, count = re.subn(
-        r'(?m)^  manager:\n',
-        '  manager:\n'
-        '    # Optional operator image mirror for HAProxy reloader installation.\n'
-        '    # Empty uses this chart\'s operator image (repository:tag), so the operator\n'
-        '    # needs no API lookup; HAProxy pods need their own pull secrets for it.\n'
-        '    haproxyReloaderImage: ""\n',
-        values, count=1,
-    )
+# helmify turns the HAPROXY_RELOADER_IMAGE env var into a manager.env value the template does not read.
+values = re.sub(r'(?m)^    env:\n      haproxyReloaderImage: ""\n', '', values)
+if re.search(r'(?m)^    haproxyReloaderTag:', values):
+    values = re.sub(r'(?m)^    haproxyReloaderTag:.*$', lambda _: '    haproxyReloaderTag: "%s"' % tag, values, count=1)
+else:
+    values, count = re.subn(r'(?m)^  manager:\n', lambda _: '  manager:\n' + block, values, count=1)
     if count != 1:
         sys.exit("manager values anchor not found")
-    with open(values_file, 'w') as f:
-        f.write(values)
+with open(values_file, 'w') as f:
+    f.write(values)
 
 with open(deployment_file) as f:
     deployment = f.read()
 env = (
     '        - name: HAPROXY_RELOADER_IMAGE\n'
-    '          value: {{ .Values.controllerManager.manager.haproxyReloaderImage | default (printf "%s:%s" .Values.controllerManager.manager.image.repository (.Values.controllerManager.manager.image.tag | default .Chart.AppVersion)) | quote }}\n'
+    '          value: {{ .Values.controllerManager.manager.haproxyReloaderImage | default (printf "%s:%s" .Values.controllerManager.manager.image.repository (.Values.controllerManager.manager.haproxyReloaderTag | default .Values.controllerManager.manager.image.tag | default .Chart.AppVersion)) | quote }}\n'
 )
 if '- name: HAPROXY_RELOADER_IMAGE\n' in deployment:
     deployment, count = re.subn(
@@ -497,14 +519,8 @@ INJECTION = """          value: {{ quote .Values.kubernetesClusterDomain }}
             fieldRef:
               fieldPath: metadata.namespace
         {{- if eq .Values.scope.type "namespace" }}
-        {{- $ns := .Values.scope.watchNamespaces }}
-        {{- if not $ns }}
-          {{- $ns = .Release.Namespace }}
-        {{- else if kindIs "slice" $ns }}
-          {{- $ns = join "," $ns }}
-        {{- end }}
         - name: WATCH_NAMESPACE
-          value: {{ $ns | quote }}
+          value: {{ include "marklogic-operator-kubernetes.watchNamespaces" . | quote }}
         {{- end }}
 """
 
@@ -652,6 +668,7 @@ rules:
   - networking.k8s.io
   resources:
   - ingresses
+  - networkpolicies
   verbs:
   - create
   - delete
@@ -700,18 +717,7 @@ The operator's own namespace (.Release.Namespace) is always included because
 cmd/main.go adds it to the controller-runtime cache DefaultNamespaces for
 leader-election and CRD informer syncing.
 */}}
-{{- $namespaces := list }}
-{{- if .Values.scope.watchNamespaces }}
-  {{- if kindIs "string" .Values.scope.watchNamespaces }}
-    {{- range $ns := splitList "," .Values.scope.watchNamespaces }}
-      {{- $namespaces = append $namespaces (trim $ns) }}
-    {{- end }}
-  {{- else if kindIs "slice" .Values.scope.watchNamespaces }}
-    {{- $namespaces = .Values.scope.watchNamespaces }}
-  {{- end }}
-{{- else }}
-  {{- $namespaces = list .Release.Namespace }}
-{{- end }}
+{{- $namespaces := splitList "," (include "marklogic-operator-kubernetes.watchNamespaces" .) }}
 {{- /* Always include the operator's own namespace so its cache can watch CRs there */}}
 {{- if not (has .Release.Namespace $namespaces) }}
   {{- $namespaces = append $namespaces .Release.Namespace }}
@@ -722,7 +728,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: marklogic-operator-manager-role
-  namespace: {{ $ns }}
+  namespace: {{ $ns | quote }}
   labels:
   {{- include "marklogic-operator-kubernetes.labels" $ | nindent 4 }}
 rules:
@@ -834,6 +840,7 @@ rules:
   - networking.k8s.io
   resources:
   - ingresses
+  - networkpolicies
   verbs:
   - create
   - delete
@@ -847,7 +854,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: marklogic-operator-manager-rolebinding
-  namespace: {{ $ns }}
+  namespace: {{ $ns | quote }}
   labels:
     app.kubernetes.io/component: rbac
     app.kubernetes.io/created-by: marklogic-operator-kubernetes

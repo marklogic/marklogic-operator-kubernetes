@@ -31,37 +31,26 @@ func runDynamicDrain(t *testing.T, persistent bool) {
 	if persistent {
 		mode = "pvc"
 	}
-	var s *drainScenario
-	t.Cleanup(func() {
-		if s != nil {
-			s.t = t
-			if t.Failed() {
-				s.diagnostics()
-			}
-			s.cleanup(t)
-		}
-	})
-	feature := features.New("Dynamic drain "+mode).WithLabel("type", "dynamic-drain").
-		Setup(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			s = newDrainScenario(ctx, t, cfg, mode, persistent)
+	// Each operation gets its own group UID and event budget. Sharing one
+	// group can exhaust client-go's event burst before cancellation starts.
+	scenario := func(prefix string, run func(*drainScenario)) features.Func {
+		return func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+			s := newDrainScenario(ctx, t, cfg, prefix+mode, persistent)
+			t.Cleanup(func() {
+				if t.Failed() {
+					s.diagnostics()
+				}
+				s.cleanup(t)
+			})
 			s.setup()
+			run(s)
 			return ctx
-		}).
-		Assess("Busy requests and queued tasks drain before exact pod retirement", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			s.ctx, s.t = ctx, t
-			s.busyRetirement()
-			return ctx
-		}).
-		Assess("Timeout stays blocked until an explicit one-use retry", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			s.ctx, s.t = ctx, t
-			s.timeoutRetry()
-			return ctx
-		}).
-		Assess("Pre-commit cancellation restores the original healthy host", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			s.ctx, s.t = ctx, t
-			s.cancellation()
-			return ctx
-		})
+		}
+	}
+	feature := features.New("Dynamic drain "+mode).WithLabel("type", "dynamic-drain").
+		Assess("Busy requests and queued tasks drain before exact pod retirement", scenario("", (*drainScenario).busyRetirement)).
+		Assess("Timeout stays blocked until an explicit one-use retry", scenario("retry-", (*drainScenario).timeoutRetry)).
+		Assess("Pre-commit cancellation restores the original healthy host", scenario("cancel-", (*drainScenario).cancellation))
 	testEnv.Test(t, feature.Feature())
 }
 
@@ -291,7 +280,7 @@ func (s *drainScenario) finishRetirement(before drainBaseline, operationID strin
 		return workers == 0, err
 	})
 	s.assertGone()
-	present, err := s.manage.HostPresent(s.ctx, "dynamic", s.hostname(), before.hostID)
+	present, err := s.hostListed(before.hostID)
 	s.must(err)
 	if present != s.persistent {
 		s.t.Fatalf("membership retention=%t, expected %t", present, s.persistent)
@@ -317,6 +306,24 @@ func (s *drainScenario) finishRetirement(before drainBaseline, operationID strin
 	s.assertUnchanged(before)
 	s.assertPVCs(before)
 	s.assertRoute(after.hostID)
+}
+
+// hostListed reads membership from the group host list. A retained host whose Pod is gone is offline, and
+// MarkLogic then reports XDMP-HOSTOFFLINE in its status view, which HostPresent rejects as errored.
+func (s *drainScenario) hostListed(hostID string) (bool, error) {
+	members, err := s.manage.ListGroupHosts(s.ctx, "dynamic")
+	if err != nil {
+		return false, err
+	}
+	for _, member := range members {
+		if member.Name == s.hostname() {
+			if member.HostID != hostID {
+				return false, fmt.Errorf("hostname is listed with a different host identity")
+			}
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *drainScenario) waitOperation(before drainBaseline) *ml.DynamicDrainStatus {
@@ -359,15 +366,17 @@ func (s *drainScenario) assertEvents(before drainBaseline, operation string, rea
 		}
 		found := make(map[string]bool)
 		for _, event := range events.Items {
-			if event.InvolvedObject.UID == before.group.UID &&
-				strings.Contains(event.Message, "operation "+operation+" ") &&
+			if event.InvolvedObject.UID != before.group.UID {
+				continue
+			}
+			if strings.Contains(event.Message, "operation "+operation+" ") &&
 				strings.Contains(event.Message, "("+string(before.pod.UID)+")") {
 				found[event.Reason] = true
 			}
 		}
 		for _, reason := range reasons {
 			if !found[reason] {
-				return false, nil
+				return false, fmt.Errorf("missing event %s for pod %s", reason, before.pod.UID)
 			}
 		}
 		return true, nil

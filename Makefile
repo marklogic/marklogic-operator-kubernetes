@@ -5,7 +5,14 @@
 # To re-generate a bundle for another specific version without changing the standard setup, you can:
 # - use the VERSION as arg of the bundle target (e.g make bundle VERSION=0.0.2)
 # - use environment variables to overwrite this value (e.g export VERSION=0.0.2)
-VERSION ?= 1.3.1
+VERSION ?= 1.4.0
+
+# Tag of the operator image that provides the HAProxy reloader. The Helm chart pins the
+# reloader image to this tag instead of the running operator's tag, so operator upgrades do not
+# restart the HAProxy pods. Change it only in a release that changes the reloader; the test in
+# pkg/haproxyreload (see hack/haproxy-reloader.lock) fails when the reloader sources change
+# without a new tag.
+HAPROXY_RELOADER_TAG ?= 1.4.0
 
 # Tool Versions
 KUSTOMIZE_VERSION ?= v5.5.0
@@ -23,8 +30,8 @@ VERIFY_HUGE_PAGES ?= false
 export E2E_DOCKER_IMAGE ?= $(IMG)
 export E2E_KUSTOMIZE_VERSION ?= $(KUSTOMIZE_VERSION)
 export E2E_CONTROLLER_TOOLS_VERSION ?= $(CONTROLLER_TOOLS_VERSION)
-export E2E_MARKLOGIC_IMAGE_VERSION ?= progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6
-export FLUENT_BIT_IMAGE ?= fluent/fluent-bit:5.1.3
+export E2E_MARKLOGIC_IMAGE_VERSION ?= progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0
+export FLUENT_BIT_IMAGE ?= fluent/fluent-bit:5.2.1
 export E2E_KUBERNETES_VERSION ?= v1.36.6
 export E2E_ISTIO_AMBIENT ?= false
 export E2E_TEST_TIMEOUT ?= 60m
@@ -112,9 +119,12 @@ EKS_WAIT_FOR_SCALE_DOWN ?= true
 EKS_REGION ?= us-west-1
 AWS_ACCOUNT_ID ?= $(shell aws sts get-caller-identity --query Account --output text 2>/dev/null)
 ECR_REGISTRY ?= $(AWS_ACCOUNT_ID).dkr.ecr.$(EKS_REGION).amazonaws.com
-ECR_OPERATOR_IMAGE ?= $(ECR_REGISTRY)/$(EKS_CLUSTER_NAME)/marklogic-kubernetes-operator:$(VERSION)
+EKS_OPERATOR_TAG ?= $(VERSION)
+ECR_OPERATOR_IMAGE ?= $(ECR_REGISTRY)/$(EKS_CLUSTER_NAME)/marklogic-kubernetes-operator:$(EKS_OPERATOR_TAG)
 E2E_TEST_PARALLELISM ?= 4
-GO_TEST ?= go test
+# Keep -v local to plain go test. Passing it through gotestsum overrides
+# go test -json's test2json framing when parallel tests print partial lines.
+GO_TEST ?= go test -v
 
 
 # CHANNELS define the bundle channels used in the bundle.
@@ -228,12 +238,18 @@ kill-envtest: ## Kill any stale envtest kube-apiserver and etcd processes left b
 
 .PHONY: test
 test: manifests generate fmt vet envtest ## Run tests.
-	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" $(GO_TEST) -v $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" $(GO_TEST) $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+
+# Only the offline tests are safe in the unit stage. The same build tag
+# includes the real upgrade scenarios and their destructive cleanup target.
+.PHONY: test-upgrade-runner
+test-upgrade-runner: ## Test upgrade safeguards with isolated CLI fixtures.
+	$(GO_TEST) -tags upgradee2e -count=1 ./test -run '^Test(EKSUpgradeImage|CleanupFailsClosed|ReusedSuiteOutput|UpgradeCRDGuard)$$'
 
 # The tests that drive a real HAProxy (hitless reload, rollback, recovery, connection preservation)
 # skip when no haproxy binary is on PATH, so `make test` may not run them. This target runs them in
 # the HAProxy image the operator deploys and fails, instead of skipping, if haproxy is missing.
-HAPROXY_IMAGE ?= haproxytech/haproxy:alpine-3.4.7
+HAPROXY_IMAGE ?= haproxytech/haproxy:alpine-3.4.9
 HAPROXY_TEST_DIR = $(LOCALBIN)/haproxy-tests
 .PHONY: test-haproxy-integration
 test-haproxy-integration: ## Run the real-HAProxy integration tests inside the HAProxy image.
@@ -272,7 +288,7 @@ e2e-test-istio:
 	else \
 		echo "=====Minikube profile $(MINIKUBE_PROFILE) not found or not running; skipping image load====="; \
 	fi
-	IMG=$(IMG) E2E_ISTIO_AMBIENT=true $(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 30m ./test/e2e -run "Test(Istio|NonIstio)" -context=$(MINIKUBE_PROFILE)
+	IMG=$(IMG) E2E_ISTIO_AMBIENT=true $(GO_TEST) -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 30m ./test/e2e -run "Test(Istio|NonIstio)" -context=$(MINIKUBE_PROFILE)
 
 # NOTE: There is intentionally no `e2e-test-namespace` target here.
 # The `test/e2e` suite always deploys the operator via `make deploy`
@@ -285,30 +301,10 @@ e2e-test-istio:
 
 .PHONY: e2e-test-cluster  ## Run e2e tests against a cluster-scoped operator install (kustomize, ClusterRole/ClusterRoleBinding)
 e2e-test-cluster:
-	@echo "=====Check Huges pages test is enabled or not for e2e test"
+	@echo "=====Running cluster E2E (VERIFY_HUGE_PAGES=$(VERIFY_HUGE_PAGES))"
 ifeq ($(VERIFY_HUGE_PAGES), true)
-	@echo "=====Setting hugepages value to 1280 for hugepages-e2e test"
-	sudo sysctl -w vm.nr_hugepages=1280
-
-	@echo "=====Restart minikube cluster to apply hugepages value"
-	minikube -p $(MINIKUBE_PROFILE) stop
-	minikube -p $(MINIKUBE_PROFILE) start
-	@if minikube -p $(MINIKUBE_PROFILE) status >/dev/null 2>&1; then \
-		echo "=====Loading operator image $(IMG) into minikube profile $(MINIKUBE_PROFILE)====="; \
-		minikube -p $(MINIKUBE_PROFILE) image load $(IMG); \
-	else \
-		echo "=====Minikube profile $(MINIKUBE_PROFILE) not found or not running; skipping image load====="; \
-	fi
-
-	@echo "=====Running e2e test including hugepages test"
-	IMG=$(IMG) $(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 60m ./test/e2e -verifyHugePages -context=$(MINIKUBE_PROFILE)
-
-	@echo "=====Resetting hugepages value to 0"
-	sudo sysctl -w vm.nr_hugepages=0
-
-	@echo "=====Restart minikube cluster"
-	minikube -p $(MINIKUBE_PROFILE) stop
-	minikube -p $(MINIKUBE_PROFILE) start
+	bash test/scripts/with-hugepages.sh '$(MINIKUBE_PROFILE)' '$(IMG)' \
+		$(GO_TEST) -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(E2E_TEST_TIMEOUT) ./test/e2e -verifyHugePages -context=$(MINIKUBE_PROFILE)
 else
 	@echo "=====Running e2e test without hugepages test"
 	@if minikube -p $(MINIKUBE_PROFILE) status >/dev/null 2>&1; then \
@@ -317,7 +313,7 @@ else
 	else \
 		echo "=====Minikube profile $(MINIKUBE_PROFILE) not found or not running; skipping image load====="; \
 	fi
-	IMG=$(IMG) $(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(E2E_TEST_TIMEOUT) ./test/e2e -context=$(MINIKUBE_PROFILE)
+	IMG=$(IMG) $(GO_TEST) -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(E2E_TEST_TIMEOUT) ./test/e2e -context=$(MINIKUBE_PROFILE)
 endif
 
 .PHONY: e2e-test-helm-namespace  ## Run namespace-scoped e2e tests via Helm chart install (validates Role/RoleBinding, no ClusterRole, insecure metrics on :8080)
@@ -329,21 +325,32 @@ e2e-test-helm-namespace:
 	else \
 		echo "=====Minikube profile $(MINIKUBE_PROFILE) not found or not running; skipping image load====="; \
 	fi
-	E2E_DOCKER_IMAGE=$(IMG) $(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(E2E_HELM_TEST_TIMEOUT) ./test/e2e-helm -context=$(MINIKUBE_PROFILE)
+	E2E_DOCKER_IMAGE=$(IMG) $(GO_TEST) -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(E2E_HELM_TEST_TIMEOUT) ./test/e2e-helm -context=$(MINIKUBE_PROFILE)
 
 .PHONY: e2e-test-upgrade  ## Run both upgrade validation scenarios (cluster + namespace) and then reuse the matching e2e suites.
 e2e-test-upgrade:
 	@$(MAKE) e2e-test-upgrade-cluster IMG=$(IMG)
 	@$(MAKE) e2e-test-upgrade-helm-namespace IMG=$(IMG)
 
-.PHONY: e2e-test-upgrade-cluster  ## Run the cluster-scoped upgrade validation and then reuse the cluster-scoped e2e suite.
-# NOTE: this target shells out directly to kubectl/helm, so it relies on kubectl's current-context
-# (rather than an explicit --context flag) and is not safe to run concurrently against multiple
-# MINIKUBE_PROFILE clusters from the same shell.
-e2e-test-upgrade-cluster:
-	@echo "=====Running cluster-scoped upgrade validation (minikube profile: $(MINIKUBE_PROFILE))====="
+.PHONY: e2e-test-upgrade-cluster e2e-test-upgrade-helm-namespace
+# These targets rely on kubectl's current context. Separate concurrently running
+# profiles must use separate KUBECONFIGs, as in the Jenkins Minikube shards.
+e2e-test-upgrade-cluster: MINIKUBE_UPGRADE_CASE = TestUpgradeClusterScope
+e2e-test-upgrade-cluster: MINIKUBE_UPGRADE_TIMEOUT = $(E2E_UPGRADE_CLUSTER_TEST_TIMEOUT)
+e2e-test-upgrade-helm-namespace: MINIKUBE_UPGRADE_CASE = TestUpgradeNamespaceScope
+e2e-test-upgrade-helm-namespace: MINIKUBE_UPGRADE_TIMEOUT = $(E2E_UPGRADE_HELM_NAMESPACE_TEST_TIMEOUT)
+e2e-test-upgrade-cluster e2e-test-upgrade-helm-namespace: ## Upgrade the operator and run the matching workload suite.
+	@echo "=====Running $(MINIKUBE_UPGRADE_CASE) (minikube profile: $(MINIKUBE_PROFILE))====="
 	@TARGET_IMG='$(E2E_UPGRADE_TARGET_IMAGE)'; \
-	if minikube -p $(MINIKUBE_PROFILE) status >/dev/null 2>&1; then \
+	if [ '$(E2E_REQUIRE_UPGRADE_TARGET_IMAGE)' = true ]; then \
+		if [ -z "$$TARGET_IMG" ] || [ "$$TARGET_IMG" = '$(LOCAL_E2E_IMG)' ]; then \
+			echo "ERROR: CI requires an explicit upgrade candidate image" >&2; exit 1; \
+		fi; \
+		minikube -p '$(MINIKUBE_PROFILE)' status >/dev/null || exit 1; \
+		docker image inspect "$$TARGET_IMG" >/dev/null || exit 1; \
+		echo "=====Loading candidate $$TARGET_IMG into minikube profile $(MINIKUBE_PROFILE)====="; \
+		minikube -p '$(MINIKUBE_PROFILE)' image load --overwrite=true "$$TARGET_IMG" || exit 1; \
+	elif minikube -p '$(MINIKUBE_PROFILE)' status >/dev/null 2>&1; then \
 		if ! docker image inspect "$$TARGET_IMG" >/dev/null 2>&1; then \
 			if docker image inspect '$(LOCAL_E2E_IMG)' >/dev/null 2>&1; then \
 				echo "=====Requested image $$TARGET_IMG is not in local Docker; falling back to $(LOCAL_E2E_IMG) for minikube upgrade test====="; \
@@ -354,52 +361,25 @@ e2e-test-upgrade-cluster:
 			fi; \
 		fi; \
 		echo "=====Loading operator image $$TARGET_IMG into minikube profile $(MINIKUBE_PROFILE)====="; \
-		minikube -p $(MINIKUBE_PROFILE) image load "$$TARGET_IMG"; \
+		minikube -p '$(MINIKUBE_PROFILE)' image load "$$TARGET_IMG" || exit 1; \
 	else \
 		echo "=====Minikube profile $(MINIKUBE_PROFILE) not found or not running; skipping image load====="; \
 	fi; \
 	E2E_UPGRADE_SOURCE_VERSION='$(E2E_UPGRADE_SOURCE_VERSION)' \
 	E2E_UPGRADE_TARGET_IMAGE="$$TARGET_IMG" \
 	E2E_MARKLOGIC_IMAGE_VERSION='$(E2E_MARKLOGIC_IMAGE_VERSION)' \
-	$(GO_TEST) -tags upgradee2e -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(E2E_UPGRADE_CLUSTER_TEST_TIMEOUT) ./test -run '^TestUpgradeClusterScope$$'
+	$(GO_TEST) -tags upgradee2e -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(MINIKUBE_UPGRADE_TIMEOUT) ./test -run '^$(MINIKUBE_UPGRADE_CASE)$$'
 
-.PHONY: e2e-test-upgrade-helm-namespace  ## Run the namespace-scoped upgrade validation and then reuse the Helm namespace-scoped e2e suite.
-# NOTE: this target shells out directly to kubectl/helm, so it relies on kubectl's current-context
-# (rather than an explicit --context flag) and is not safe to run concurrently against multiple
-# MINIKUBE_PROFILE clusters from the same shell.
-e2e-test-upgrade-helm-namespace:
-	@echo "=====Running namespace-scoped upgrade validation (minikube profile: $(MINIKUBE_PROFILE))====="
-	@TARGET_IMG='$(E2E_UPGRADE_TARGET_IMAGE)'; \
-	if minikube -p $(MINIKUBE_PROFILE) status >/dev/null 2>&1; then \
-		if ! docker image inspect "$$TARGET_IMG" >/dev/null 2>&1; then \
-			if docker image inspect '$(LOCAL_E2E_IMG)' >/dev/null 2>&1; then \
-				echo "=====Requested image $$TARGET_IMG is not in local Docker; falling back to $(LOCAL_E2E_IMG) for minikube upgrade test====="; \
-				TARGET_IMG='$(LOCAL_E2E_IMG)'; \
-			else \
-				echo "=====Requested image $$TARGET_IMG is not in local Docker and fallback image $(LOCAL_E2E_IMG) is unavailable====="; \
-				exit 1; \
-			fi; \
-		fi; \
-		echo "=====Loading operator image $$TARGET_IMG into minikube profile $(MINIKUBE_PROFILE)====="; \
-		minikube -p $(MINIKUBE_PROFILE) image load "$$TARGET_IMG"; \
-	else \
-		echo "=====Minikube profile $(MINIKUBE_PROFILE) not found or not running; skipping image load====="; \
-	fi; \
-	E2E_UPGRADE_SOURCE_VERSION='$(E2E_UPGRADE_SOURCE_VERSION)' \
-	E2E_UPGRADE_TARGET_IMAGE="$$TARGET_IMG" \
-	E2E_MARKLOGIC_IMAGE_VERSION='$(E2E_MARKLOGIC_IMAGE_VERSION)' \
-	$(GO_TEST) -tags upgradee2e -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(E2E_UPGRADE_HELM_NAMESPACE_TEST_TIMEOUT) ./test -run '^TestUpgradeNamespaceScope$$'
-
-.PHONY: e2e-test-upgrade-cleanup  ## Delete upgrade-test releases and namespaces, optionally filtered by E2E_UPGRADE_RUN_ID.
+.PHONY: e2e-test-upgrade-cleanup  ## Delete one exact E2E_UPGRADE_RUN_ID or all upgrade runs when empty.
+e2e-test-upgrade-cleanup: export E2E_UPGRADE_RUN_ID := $(value E2E_UPGRADE_RUN_ID)
 e2e-test-upgrade-cleanup:
 	@echo "=====Cleaning upgrade-test resources====="
-	E2E_UPGRADE_RUN_ID=$(E2E_UPGRADE_RUN_ID) \
-	$(GO_TEST) -tags upgradee2e -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(E2E_UPGRADE_CLEANUP_TIMEOUT) ./test -run '^TestCleanupUpgradeResources$$'
+	$(GO_TEST) -tags upgradee2e -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(E2E_UPGRADE_CLEANUP_TIMEOUT) ./test -run '^TestCleanupUpgradeResources$$'
 
 .PHONY: e2e-test-volume-resize  ## Run ONLY the cluster-scoped volume resize test (two namespaces in parallel)
 e2e-test-volume-resize:
 	@echo "=====Running cluster-scoped volume-resize e2e test (parallel, 2 namespaces)====="
-	IMG=$(IMG) $(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 30m ./test/e2e -run TestVolumeResizeClusterScoped -context=$(MINIKUBE_PROFILE)
+	IMG=$(IMG) $(GO_TEST) -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 30m ./test/e2e -run TestVolumeResizeClusterScoped -context=$(MINIKUBE_PROFILE)
 
 .PHONY: e2e-test-object-storage
 e2e-test-object-storage: ## Run object-storage tests in E2E_SCOPE (namespace by default), pinned to E2E_CONTEXT.
@@ -416,7 +396,7 @@ e2e-test-object-storage: ## Run object-storage tests in E2E_SCOPE (namespace by 
 	export KUBECONFIG="$$object_storage_kubeconfig"; \
 	$(KUBECTL) config use-context '$(E2E_CONTEXT)' >/dev/null; \
 	IMG='$(IMG)' E2E_DOCKER_IMAGE='$(IMG)' \
-	$(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout "$$object_storage_timeout" \
+	$(GO_TEST) -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout "$$object_storage_timeout" \
 		"$$object_storage_package" -run '^TestObjectStorage' -args --labels='type=object-storage' --context='$(E2E_CONTEXT)'
 
 .PHONY: e2e-test-object-storage-local
@@ -443,7 +423,7 @@ e2e-test-object-storage-upgrade: ## Upgrade object-storage workloads between sup
 	E2E_OBJECT_STORAGE_UPGRADE_CONTEXT='$(E2E_CONTEXT)' \
 	E2E_OBJECT_STORAGE_UPGRADE_TARGET_DIR='$(E2E_OBJECT_STORAGE_UPGRADE_TARGET_DIR)' \
 	E2E_OBJECT_STORAGE_UPGRADE_TARGET_IMAGE='$(E2E_OBJECT_STORAGE_UPGRADE_TARGET_IMAGE)' \
-	$(GO_TEST) -v -count=1 -timeout $(E2E_TEST_TIMEOUT) ./test/objectstorage-upgrade -run "$$object_storage_test"
+	$(GO_TEST) -count=1 -timeout $(E2E_TEST_TIMEOUT) ./test/objectstorage-upgrade -run "$$object_storage_test"
 
 .PHONY: e2e-test-dynamic-drain e2e-test-dynamic-hpa
 e2e-test-dynamic-hpa: ## Run real-HPA PVC/emptyDir scale-up and graceful busy scale-down tests.
@@ -462,7 +442,7 @@ e2e-test-dynamic-hpa e2e-test-dynamic-drain:
 		minikube -p '$(MINIKUBE_PROFILE)' image load '$(IMG)'; \
 	fi; \
 	IMG='$(IMG)' E2E_DOCKER_IMAGE='$(IMG)' \
-	$(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout '$(E2E_TEST_TIMEOUT)' \
+	$(GO_TEST) -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout '$(E2E_TEST_TIMEOUT)' \
 		./test/e2e -run '^TestDynamic$(if $(filter e2e-test-dynamic-hpa,$@),HPA,Drain)(PVC|EmptyDir)ClusterScoped$$' \
 		-args --labels='type=$(patsubst e2e-test-%,%,$@)' --context='$(E2E_CONTEXT)'
 
@@ -480,31 +460,17 @@ e2e-test-dynamic-hpa-local: ## Build/load the local candidate and run focused HP
 
 .PHONY: e2e-test-dynamic-host  ## Run ONLY the cluster-scoped dynamic-host lifecycle test
 e2e-test-dynamic-host:
-	@if minikube -p $(MINIKUBE_PROFILE) status >/dev/null 2>&1; then \
-		echo "=====Minikube profile $(MINIKUBE_PROFILE) detected; using local image flow to avoid remote pull failures====="; \
-		$(MAKE) e2e-test-dynamic-host-local MINIKUBE_PROFILE=$(MINIKUBE_PROFILE); \
-	else \
-		echo "=====Running cluster-scoped dynamic-host lifecycle e2e test (controller image: $(IMG))====="; \
-		IMG=$(IMG) $(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 45m ./test/e2e -args --labels=\"type=dynamic-host\" --context=$(MINIKUBE_PROFILE); \
+	@if minikube -p '$(MINIKUBE_PROFILE)' status >/dev/null 2>&1; then \
+		minikube -p '$(MINIKUBE_PROFILE)' image load --overwrite=true '$(IMG)'; \
 	fi
+	IMG='$(IMG)' E2E_DOCKER_IMAGE='$(IMG)' $(GO_TEST) -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) \
+		-timeout 45m ./test/e2e -run '^TestDynamicHostLifecycleClusterScoped$$' -args --labels=type=dynamic-host --context='$(MINIKUBE_PROFILE)'
 
-.PHONY: e2e-test-dynamic-host-local  ## Build/load local operator image (minikube context) and run ONLY dynamic-host lifecycle test
-e2e-test-dynamic-host-local:
-	@echo "=====Preparing local image for dynamic-host lifecycle e2e test (controller image: $(LOCAL_E2E_IMG))====="
-	@if docker image inspect $(LOCAL_E2E_IMG) >/dev/null 2>&1; then \
-		echo "=====Reusing existing local operator image $(LOCAL_E2E_IMG)====="; \
-	else \
-		echo "=====Local image not found; building $(LOCAL_E2E_IMG)====="; \
-		$(MAKE) docker-build IMG=$(LOCAL_E2E_IMG); \
-	fi
-	@if minikube -p $(MINIKUBE_PROFILE) status >/dev/null 2>&1; then \
-		echo "=====Loading local operator image into minikube profile $(MINIKUBE_PROFILE)====="; \
-		minikube -p $(MINIKUBE_PROFILE) image load $(LOCAL_E2E_IMG); \
-	else \
-		echo "=====Minikube profile $(MINIKUBE_PROFILE) not found or not running; skipping minikube image load====="; \
-	fi
-	@echo "=====Running cluster-scoped dynamic-host lifecycle e2e test against local image====="
-	IMG=$(LOCAL_E2E_IMG) $(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 45m ./test/e2e -args --labels="type=dynamic-host" --context=$(MINIKUBE_PROFILE)
+.PHONY: e2e-test-dynamic-host-local
+e2e-test-dynamic-host-local: ## Rebuild and load the current operator into a running Minikube profile.
+	minikube -p '$(MINIKUBE_PROFILE)' status
+	$(MAKE) docker-build IMG='$(LOCAL_E2E_IMG)'
+	$(MAKE) e2e-test-dynamic-host IMG='$(LOCAL_E2E_IMG)'
 
 .PHONY: e2e-test-volume-resize-local  ## Build/load local operator image (minikube context) and run ONLY volume-resize test; ensures CSI hostpath is default SC
 e2e-test-volume-resize-local:
@@ -529,7 +495,7 @@ e2e-test-volume-resize-local:
 		echo "=====Minikube profile $(MINIKUBE_PROFILE) not found or not running; skipping minikube image load and storage class setup====="; \
 	fi
 	@echo "=====Running cluster-scoped volume-resize e2e test against local image====="
-	IMG=$(LOCAL_E2E_IMG) $(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 30m ./test/e2e -run TestVolumeResizeClusterScoped -context=$(MINIKUBE_PROFILE)
+	IMG=$(LOCAL_E2E_IMG) $(GO_TEST) -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 30m ./test/e2e -run TestVolumeResizeClusterScoped -context=$(MINIKUBE_PROFILE)
 
 .PHONY: e2e-test-helm-volume-resize  ## Run ONLY the namespace-scoped volume resize test via Helm (two watched namespaces in parallel)
 e2e-test-helm-volume-resize:
@@ -540,7 +506,7 @@ e2e-test-helm-volume-resize:
 	else \
 		echo "=====Minikube profile $(MINIKUBE_PROFILE) not found or not running; skipping image load====="; \
 	fi
-	E2E_DOCKER_IMAGE=$(IMG) $(GO_TEST) -v -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 30m ./test/e2e-helm -run TestVolumeResizeNamespaceScoped -context=$(MINIKUBE_PROFILE)
+	E2E_DOCKER_IMAGE=$(IMG) $(GO_TEST) -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout 30m ./test/e2e-helm -run TestVolumeResizeNamespaceScoped -context=$(MINIKUBE_PROFILE)
 
 .PHONY: e2e-test-jenkins-volume-resize  ## Run ONLY volume resize tests on Jenkins (cluster-scoped + namespace-scoped via Helm). Optimized for CI/CD pipeline.
 e2e-test-jenkins-volume-resize: e2e-test-volume-resize e2e-test-helm-volume-resize
@@ -592,7 +558,7 @@ else
 endif
 	minikube -p $(MINIKUBE_PROFILE) image load $(IMG)
 	minikube -p $(MINIKUBE_PROFILE) image load $(E2E_MARKLOGIC_IMAGE_VERSION)
-	minikube -p $(MINIKUBE_PROFILE) image load "docker.io/haproxytech/haproxy:alpine-3.4.7"
+	minikube -p $(MINIKUBE_PROFILE) image load "docker.io/haproxytech/haproxy:alpine-3.4.9"
 	minikube -p $(MINIKUBE_PROFILE) image load $(FLUENT_BIT_IMAGE)
 	minikube -p $(MINIKUBE_PROFILE) image ls
 
@@ -659,11 +625,8 @@ eks-scale-down: ## Scale EKS worker nodes to 0.
 	  --region $(EKS_REGION)
 
 ifeq ($(EKS_WAIT_FOR_SCALE_DOWN), true)
-	@echo "=====Waiting for all worker nodes to deregister====="
-	@until [ "$$(kubectl get nodes --no-headers 2>/dev/null | wc -l | tr -d ' ')" = "0" ]; do \
-	  echo "Waiting for nodes to terminate..."; sleep 15; \
-	done
-	@echo "=====All worker nodes terminated====="
+	@echo "=====Waiting for $(EKS_NODEGROUP_NAME) worker nodes to deregister====="
+	@PATH="$(LOCALBIN):$$PATH" python3 test/eks-config/check_boundary.py --wait-idle "$(EKS_REGION)" "$(EKS_CLUSTER_NAME)" "$(EKS_NODEGROUP_NAME)"
 else
 	@echo "=====Skipping wait for worker node deregistration (EKS_WAIT_FOR_SCALE_DOWN=$(EKS_WAIT_FOR_SCALE_DOWN))====="
 endif
@@ -699,7 +662,7 @@ eks-update-kubeconfig: | $(LOCALBIN) ## Configure kubectl for the EKS cluster.
 .PHONY: e2e-setup-eks
 e2e-setup-eks: kustomize controller-gen build ecr-login eks-update-kubeconfig eks-scale-up ## Setup EKS cluster for e2e tests.
 	@echo "=====Building operator image for EKS====="
-	$(CONTAINER_TOOL) buildx build --platform="linux/amd64" -t $(ECR_OPERATOR_IMAGE) .
+	$(CONTAINER_TOOL) buildx build --platform="linux/amd64" --load -t $(ECR_OPERATOR_IMAGE) .
 	@echo "=====Pushing operator image to ECR====="
 	$(CONTAINER_TOOL) push $(ECR_OPERATOR_IMAGE)
 	@echo "=====Waiting for AWS Load Balancer Controller webhook to be ready====="
@@ -710,11 +673,33 @@ e2e-setup-eks: kustomize controller-gen build ecr-login eks-update-kubeconfig ek
 # Run the standard e2e tests against the EKS cluster.
 # IMG is set to ECR_OPERATOR_IMAGE so that the test framework's internal 'make deploy'
 # deploys the correct image from ECR.
-.PHONY: e2e-test-eks
-e2e-test-eks: ## Run e2e tests on EKS.
-	@echo "=====Running e2e tests on EKS====="
-	PATH=$(LOCALBIN):$$PATH IMG=$(ECR_OPERATOR_IMAGE) E2E_DOCKER_IMAGE=$(ECR_OPERATOR_IMAGE) \
-	  $(GO_TEST) -v -count=1 -parallel $(E2E_TEST_PARALLELISM) -timeout 60m ./test/e2e
+EKS_TEST_ENV = PATH="$(LOCALBIN):$$PATH" E2E_RUNTIME=eks IMG="$(ECR_OPERATOR_IMAGE)" E2E_DOCKER_IMAGE="$(ECR_OPERATOR_IMAGE)" E2E_MARKLOGIC_IMAGE_VERSION="$(E2E_MARKLOGIC_IMAGE_VERSION)"
+
+.PHONY: e2e-preflight-eks
+e2e-preflight-eks: eks-test-inventory eks-update-kubeconfig ## Require idle workers and a clean cluster before taking ownership.
+	@PATH="$(LOCALBIN):$$PATH" helm version --short
+	PATH="$(LOCALBIN):$$PATH" python3 test/eks-config/check_boundary.py "$(AWS_ACCOUNT_ID)" "$(EKS_REGION)" "$(EKS_CLUSTER_NAME)" "$(EKS_NODEGROUP_NAME)"
+
+.PHONY: e2e-verify-eks-clean
+e2e-verify-eks-clean: eks-test-inventory ## Check the dedicated EKS context and wait for the previous suite to release resources.
+	PATH="$(LOCALBIN):$$PATH" python3 test/eks-config/check_boundary.py "$(AWS_ACCOUNT_ID)" "$(EKS_REGION)" "$(EKS_CLUSTER_NAME)"
+
+.PHONY: e2e-test-eks e2e-test-eks-namespace
+e2e-test-eks: ## Run the cluster-scoped suite on EKS.
+	$(EKS_TEST_ENV) $(GO_TEST) -count=1 -parallel $(E2E_TEST_PARALLELISM) -timeout $(E2E_TEST_TIMEOUT) ./test/e2e
+
+e2e-test-eks-namespace: ## Install the local Helm chart using the ECR candidate.
+	$(EKS_TEST_ENV) $(GO_TEST) -count=1 -parallel $(E2E_TEST_PARALLELISM) -timeout $(E2E_HELM_TEST_TIMEOUT) ./test/e2e-helm
+
+# Reuse the upgrade runner directly. Never load a Minikube image or use its local fallback.
+.PHONY: e2e-test-eks-upgrade-cluster e2e-test-eks-upgrade-namespace
+e2e-test-eks-upgrade-cluster: EKS_UPGRADE_CASE = TestUpgradeClusterScope
+e2e-test-eks-upgrade-cluster: EKS_UPGRADE_TIMEOUT = $(E2E_UPGRADE_CLUSTER_TEST_TIMEOUT)
+e2e-test-eks-upgrade-namespace: EKS_UPGRADE_CASE = TestUpgradeNamespaceScope
+e2e-test-eks-upgrade-namespace: EKS_UPGRADE_TIMEOUT = $(E2E_UPGRADE_HELM_NAMESPACE_TEST_TIMEOUT)
+e2e-test-eks-upgrade-cluster e2e-test-eks-upgrade-namespace:
+	$(EKS_TEST_ENV) E2E_UPGRADE_SOURCE_VERSION="$(E2E_UPGRADE_SOURCE_VERSION)" E2E_UPGRADE_TARGET_IMAGE="$(ECR_OPERATOR_IMAGE)" \
+	  $(GO_TEST) -tags upgradee2e -count=1 -parallel $(E2E_TOP_LEVEL_PARALLELISM) -timeout $(EKS_UPGRADE_TIMEOUT) ./test -run '^$(EKS_UPGRADE_CASE)$$'
 
 E2E_VAC_STORAGE_CLASS ?= ml-e2e-vac-gp3
 E2E_VAC_STANDARD_CLASS ?= ml-e2e-vac-standard
@@ -722,15 +707,20 @@ E2E_VAC_PERFORMANCE_CLASS ?= ml-e2e-vac-performance
 E2E_VAC_TEST_TIMEOUT ?= 90m
 
 # Run the opt-in VolumeAttributesClass e2e suite on EKS (Kubernetes 1.34+ with the EBS CSI driver).
-.PHONY: e2e-test-eks-vac
-e2e-test-eks-vac: ## Run VolumeAttributesClass e2e tests on EKS.
+.PHONY: e2e-test-eks-vac e2e-test-eks-namespace-vac
+e2e-test-eks-vac: EKS_VAC_PACKAGE = ./test/e2e
+e2e-test-eks-vac: EKS_VAC_CASE = TestVolumeAttributesClassClusterScoped
+e2e-test-eks-namespace-vac: EKS_VAC_PACKAGE = ./test/e2e-helm
+e2e-test-eks-namespace-vac: EKS_VAC_CASE = TestVolumeAttributesClassNamespaceScoped
+e2e-test-eks-vac e2e-test-eks-namespace-vac: ## Run the matching VAC suite on EKS.
 	@echo "=====Applying VAC e2e storage profiles====="
 	$(LOCALBIN)/kubectl apply -f test/eks-config/vac-profiles.yaml
 	@echo "=====Running VAC e2e tests on EKS====="
-	PATH=$(LOCALBIN):$$PATH IMG=$(ECR_OPERATOR_IMAGE) E2E_DOCKER_IMAGE=$(ECR_OPERATOR_IMAGE) AWS_REGION=$(EKS_REGION) \
+	$(EKS_TEST_ENV) AWS_REGION=$(EKS_REGION) \
 	  E2E_VAC_ENABLED=true E2E_VAC_STORAGE_CLASS=$(E2E_VAC_STORAGE_CLASS) \
 	  E2E_VAC_STANDARD_CLASS=$(E2E_VAC_STANDARD_CLASS) E2E_VAC_PERFORMANCE_CLASS=$(E2E_VAC_PERFORMANCE_CLASS) \
-	  $(GO_TEST) -v -count=1 -timeout $(E2E_VAC_TEST_TIMEOUT) ./test/e2e -run '^TestVolumeAttributesClassClusterScoped$$'
+	  $(GO_TEST) -count=1 -timeout $(E2E_VAC_TEST_TIMEOUT) $(EKS_VAC_PACKAGE) -run '^$(EKS_VAC_CASE)$$'
+
 # Scale EKS worker nodes back to 0 after a test run.
 # Note: Kubernetes resources (operator, test namespaces) are removed by the
 # test framework's teardown during the test run itself. This target only scales
@@ -743,7 +733,7 @@ e2e-cleanup-eks: eks-scale-down ## Scale EKS worker nodes to 0 after e2e tests.
 .PHONY: e2e-setup-eks-istio
 e2e-setup-eks-istio: kustomize controller-gen build istioctl ecr-login eks-update-kubeconfig eks-scale-up ## Setup EKS cluster with Istio ambient mode.
 	@echo "=====Building operator image for EKS====="
-	$(CONTAINER_TOOL) buildx build --platform="linux/amd64" -t $(ECR_OPERATOR_IMAGE) .
+	$(CONTAINER_TOOL) buildx build --platform="linux/amd64" --load -t $(ECR_OPERATOR_IMAGE) .
 	@echo "=====Pushing operator image to ECR====="
 	$(CONTAINER_TOOL) push $(ECR_OPERATOR_IMAGE)
 	@echo "=====Waiting for AWS Load Balancer Controller webhook to be ready====="
@@ -760,8 +750,8 @@ e2e-setup-eks-istio: kustomize controller-gen build istioctl ecr-login eks-updat
 .PHONY: e2e-test-eks-istio
 e2e-test-eks-istio: ## Run Istio ambient mode e2e tests on EKS.
 	@echo "=====Running Istio ambient mode e2e tests on EKS====="
-	PATH=$(LOCALBIN):$$PATH IMG=$(ECR_OPERATOR_IMAGE) E2E_DOCKER_IMAGE=$(ECR_OPERATOR_IMAGE) E2E_ISTIO_AMBIENT=true \
-	  $(GO_TEST) -v -count=1 -parallel $(E2E_TEST_PARALLELISM) -timeout 60m ./test/e2e -run "Test(Istio|NonIstio)"
+	$(EKS_TEST_ENV) E2E_ISTIO_AMBIENT=true \
+	  $(GO_TEST) -count=1 -parallel $(E2E_TEST_PARALLELISM) -timeout 60m ./test/e2e -run "Test(Istio|NonIstio)"
 
 GOLANGCI_LINT = $(shell pwd)/bin/golangci-lint
 golangci-lint:
@@ -833,8 +823,17 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
+ifeq ($(E2E_RUNTIME),eks)
+	# Check retained Helm CRDs before a conflicting apply can leave cluster RBAC behind.
+	$(KUSTOMIZE) build config/crd | $(KUBECTL) apply --server-side --dry-run=server -f - -o name
+endif
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
+ifeq ($(E2E_RUNTIME)/$(EKS_RENDER_ONLY),eks/true)
+	# The EKS test harness creates and tracks each cluster RBAC object by UID.
+	$(KUSTOMIZE) build config/default > "$$EKS_RENDER_FILE"
+else
 	$(KUSTOMIZE) build config/default | $(KUBECTL) apply --server-side -f -
+endif
 
 .PHONY: undeploy
 undeploy: ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
@@ -846,6 +845,11 @@ undeploy: ## Undeploy controller from the K8s cluster specified in ~/.kube/confi
 LOCALBIN ?= $(shell pwd)/bin
 $(LOCALBIN):
 	mkdir -p $(LOCALBIN)
+
+.PHONY: eks-test-inventory
+eks-test-inventory: $(LOCALBIN)/eks-test-inventory
+$(LOCALBIN)/eks-test-inventory: test/eks-config/inventory/main.go go.mod go.sum | $(LOCALBIN)
+	go build -mod=readonly -o "$@" ./test/eks-config/inventory
 
 ## Tool Binaries
 KUBECTL ?= kubectl
@@ -998,7 +1002,7 @@ $(HELMIFY): $(LOCALBIN)
 helm: manifests kustomize helmify
 	cd config/manager && $(KUSTOMIZE) edit set image controller=$(IMG)
 	$(KUSTOMIZE) build config/default | $(HELMIFY) -image-pull-secrets -original-name charts/marklogic-operator-kubernetes
-	bash hack/helmify-post-process.sh
+	HAPROXY_RELOADER_TAG=$(HAPROXY_RELOADER_TAG) bash hack/helmify-post-process.sh
 
 .PHONY: image-scan
 image-scan: docker-build

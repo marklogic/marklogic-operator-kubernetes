@@ -39,7 +39,7 @@ spec:
         - /manager
         env:
         - name: HAPROXY_RELOADER_IMAGE
-          value: {{ .Values.controllerManager.manager.haproxyReloaderImage | default (printf "%s:%s" .Values.controllerManager.manager.image.repository (.Values.controllerManager.manager.image.tag | default .Chart.AppVersion)) | quote }}
+          value: {{ .Values.controllerManager.manager.haproxyReloaderImage | default (printf "%s:%s" .Values.controllerManager.manager.image.repository (.Values.controllerManager.manager.haproxyReloaderTag | default .Values.controllerManager.manager.image.tag | default .Chart.AppVersion)) | quote }}
         - name: POD_NAME
           valueFrom:
             fieldRef:
@@ -51,14 +51,8 @@ spec:
         - name: KUBERNETES_CLUSTER_DOMAIN
           value: {{ quote .Values.kubernetesClusterDomain }}
         {{- if eq .Values.scope.type "namespace" }}
-        {{- $ns := .Values.scope.watchNamespaces }}
-        {{- if not $ns }}
-          {{- $ns = .Release.Namespace }}
-        {{- else if kindIs "slice" $ns }}
-          {{- $ns = join "," $ns }}
-        {{- end }}
         - name: WATCH_NAMESPACE
-          value: {{ $ns | quote }}
+          value: {{ include "marklogic-operator-kubernetes.watchNamespaces" . | quote }}
         {{- end }}
         image: {{ .Values.controllerManager.manager.image.repository }}:{{ .Values.controllerManager.manager.image.tag
           | default .Chart.AppVersion }}

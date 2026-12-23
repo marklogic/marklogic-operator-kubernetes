@@ -45,6 +45,7 @@ type drainML struct {
 	removalAppliedWithError bool
 	afterObserve            func()
 	hostWork                map[string]mlmanage.HostWorkload
+	listErr                 error
 }
 
 func newDrainML(hosts ...string) *drainML {
@@ -56,7 +57,7 @@ func newDrainML(hosts ...string) *drainML {
 }
 
 func (m *drainML) ListGroupHosts(ctx context.Context, groupName string) ([]mlmanage.GroupHost, error) {
-	return append([]mlmanage.GroupHost(nil), m.members...), nil
+	return append([]mlmanage.GroupHost(nil), m.members...), m.listErr
 }
 
 func (m *drainML) RemoveDynamicHost(ctx context.Context, clusterName, hostID string) error {
@@ -139,7 +140,7 @@ func readyDynamicPod(name string) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: drainTestNamespace, UID: types.UID(name + "-uid"),
 			Labels: getSelectorLabelsByComponent("dynamic", true), Finalizers: []string{dynamicHostCleanupFinalizer}},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
 	}
 }
 
@@ -170,6 +171,7 @@ func newDrainHarness(t *testing.T, current, desired int32, pvc bool, objects ...
 	h.ml = newDrainML(hosts...)
 	all = append(all, objects...)
 	h.client = fake.NewClientBuilder().WithScheme(drainTestScheme(t)).
+		WithIndex(&corev1.PersistentVolumeClaim{}, PrecreatedPVCGroupUIDIndex, PrecreatedPVCGroupUIDs).
 		WithStatusSubresource(&marklogicv1.MarklogicGroup{}, &marklogicv1.MarklogicCluster{}).
 		WithObjects(all...).
 		WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -604,6 +606,44 @@ func TestDynamicDrainCancellationBeforeRetirement(t *testing.T) {
 	}
 }
 
+func TestDynamicDrainRetiresUnjoinedPendingPod(t *testing.T) {
+	h := newDrainHarness(t, 2, 1, false)
+	h.ml.members = h.ml.members[:1] // dynamic-1 never joined MarkLogic
+	pod := &corev1.Pod{}
+	if err := h.client.Get(context.Background(), types.NamespacedName{Name: "dynamic-1", Namespace: drainTestNamespace}, pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Status = corev1.PodStatus{Phase: corev1.PodPending}
+	if err := h.client.Status().Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	h.runUntil(marklogicv1.DynamicDrainPhaseDeletingPod, 8)
+	h.pass()
+	if drain := h.drain(); drain.Reason == drainReasonIdentityChanged || h.replicas() != 1 || len(h.ml.removed) != 0 {
+		t.Fatalf("an unjoined Pending pod must be retired without MarkLogic changes: %+v replicas %d", drain, h.replicas())
+	}
+}
+
+func TestDynamicDrainCancellationOfUnjoinedTargetCompletes(t *testing.T) {
+	h := newDrainHarness(t, 2, 1, false)
+	h.ml.members = h.ml.members[:1] // dynamic-1 never joined MarkLogic
+	h.pass()
+	if drain := h.drain(); drain == nil || drain.Target.PodName != "dynamic-1" || drain.Target.HostID != "" {
+		t.Fatalf("expected an operation for the unjoined dynamic-1, got %+v", drain)
+	}
+	h.setDesired(2)
+	h.runUntil(marklogicv1.DynamicDrainPhaseCancelled, 4)
+	if _, excluded := DynamicDrainExcludedOrdinal(h.group()); excluded {
+		t.Fatal("a cancelled operation must not keep the target excluded")
+	}
+	if len(h.ml.removed) != 0 || h.replicas() != 2 {
+		t.Fatalf("cancellation must not retire or scale in: removed %v replicas %d", h.ml.removed, h.replicas())
+	}
+	if _, handled := h.pass(); handled {
+		t.Fatal("after cancellation the join path must run again")
+	}
+}
+
 func TestDynamicDrainCancellationOfUnhealthyHostKeepsExclusion(t *testing.T) {
 	h := newDrainHarness(t, 2, 1, false)
 	h.ml.requests = 1
@@ -967,17 +1007,21 @@ func jsonMarshal(value any) (string, error) {
 
 func TestDynamicDrainPVCRetryRestartsDrainAfterIdentityChange(t *testing.T) {
 	h := newDrainHarness(t, 2, 1, true)
-	h.runUntil(marklogicv1.DynamicDrainPhaseDeletingPod, 6)
-	// The pod is replaced before the reduction is applied.
+	// Rediscovery is only permitted before the reduction is authorized.
+	h.runUntil(marklogicv1.DynamicDrainPhaseRetiringHost, 6)
+	if cp := h.drain().Checkpoint; cp == nil || cp.AuthorizedAt != nil || cp.RemovalRequested {
+		t.Fatalf("expected an uncommitted PVC drain: %+v", cp)
+	}
 	h.deletePod("dynamic-1")
 	replacement := readyDynamicPod("dynamic-1")
 	replacement.UID = "dynamic-1-new"
 	if err := h.client.Create(context.Background(), replacement); err != nil {
 		t.Fatal(err)
 	}
-	h.updateDrain(func(d *marklogicv1.DynamicDrainStatus) {
-		d.Phase, d.ResumePhase, d.Reason = marklogicv1.DynamicDrainPhaseBlocked, marklogicv1.DynamicDrainPhaseDeletingPod, drainReasonIdentityChanged
-	})
+	h.pass()
+	if h.drain().Reason != drainReasonIdentityChanged {
+		t.Fatal("expected identity change before retry")
+	}
 	h.ml.requests = 1
 	group := h.group()
 	group.Annotations = map[string]string{DynamicDrainRetryAnnotation: h.drain().OperationID + "/1"}
@@ -988,7 +1032,8 @@ func TestDynamicDrainPVCRetryRestartsDrainAfterIdentityChange(t *testing.T) {
 		h.pass()
 	}
 	drain := h.drain()
-	if drain.Phase != marklogicv1.DynamicDrainPhaseWaitingForWork || drain.Checkpoint != nil || h.replicas() != 2 {
+	if drain.Phase != marklogicv1.DynamicDrainPhaseWaitingForWork || drain.Target.PodUID != string(replacement.UID) ||
+		drain.Checkpoint != nil || h.replicas() != 2 {
 		t.Fatalf("a retained host's new identity must be drained again before deletion: %+v replicas %d", drain, h.replicas())
 	}
 }

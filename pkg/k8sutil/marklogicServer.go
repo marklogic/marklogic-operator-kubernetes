@@ -212,6 +212,14 @@ func (cc *ClusterContext) ReconsileMarklogicCluster() (reconcile.Result, error) 
 				return result.Error(err).Output()
 			}
 		} else {
+			// Two clusters declaring the same group name in one namespace would otherwise overwrite
+			// each other's child on every reconcile. A same-named parent may still re-adopt it.
+			if owner := metav1.GetControllerOf(currentMlg); owner != nil && owner.UID != cr.UID &&
+				(owner.Kind != "MarklogicCluster" || owner.Name != cr.Name) {
+				err := fmt.Errorf("MarklogicGroup %s/%s is controlled by %s %s; group names must be unique within a namespace", namespace, name, owner.Kind, owner.Name)
+				logger.Error(err, "MarkLogicGroup is owned by another resource")
+				return result.Error(err).Output()
+			}
 			if err := immutableMarklogicGroupSpecMismatch(currentMlg, markLogicGroupDef); err != nil {
 				logger.Error(err, "Existing MarkLogicGroup cannot be reconciled to desired immutable spec")
 				return result.Error(err).Output()

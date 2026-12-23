@@ -24,6 +24,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -91,7 +92,7 @@ func objectStorageTestCluster(namespace, name string, mutate func(*marklogicv1.M
 		TypeMeta:   metav1.TypeMeta{Kind: "MarklogicCluster", APIVersion: "marklogic.progress.com/v1"},
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec: marklogicv1.MarklogicClusterSpec{
-			Image: "progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6",
+			Image: "progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0",
 			MarkLogicGroups: []*marklogicv1.MarklogicGroups{{
 				Name:        "dnode",
 				IsBootstrap: true,
@@ -345,8 +346,98 @@ var _ = Describe("MarklogicCluster object storage schema", func() {
 	})
 })
 
+// envtest runs the operator, but has no StatefulSet controller or kubelet.
+// Supply only the missing ordinal and its status after the real owners exist.
+func createObjectStorageBootstrapPod(ctx context.Context, cluster *marklogicv1.MarklogicCluster, provider string) {
+	GinkgoHelper()
+	key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Spec.MarkLogicGroups[0].Name}
+	sts := &appsv1.StatefulSet{}
+	Eventually(func(g Gomega) {
+		group := &marklogicv1.MarklogicGroup{}
+		g.Expect(k8sClient.Get(ctx, key, group)).To(Succeed())
+		g.Expect(metav1.IsControlledBy(group, cluster)).To(BeTrue())
+		g.Expect(group.DeletionTimestamp).To(BeNil())
+		svc := &corev1.Service{}
+		g.Expect(k8sClient.Get(ctx, key, svc)).To(Succeed())
+		g.Expect(metav1.IsControlledBy(svc, group)).To(BeTrue())
+		g.Expect(svc.DeletionTimestamp).To(BeNil())
+		g.Expect(svc.Spec.ClusterIP).To(Equal(corev1.ClusterIPNone))
+		g.Expect(k8sClient.Get(ctx, key, sts)).To(Succeed())
+		g.Expect(metav1.IsControlledBy(sts, group)).To(BeTrue())
+		g.Expect(sts.DeletionTimestamp).To(BeNil())
+		g.Expect(sts.Spec.ServiceName).To(Equal(svc.Name))
+	}, 45*time.Second, 250*time.Millisecond).Should(Succeed())
+	Expect(objectStorageStub.count(provider)).To(BeZero())
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: key.Name + "-0", Namespace: key.Namespace, Labels: sts.Spec.Template.Labels,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))},
+		},
+		Spec: corev1.PodSpec{
+			Hostname: key.Name + "-0", Subdomain: sts.Spec.ServiceName,
+			Containers: []corev1.Container{{Name: "marklogic-server", Image: cluster.Spec.Image}},
+		},
+	}
+	Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.PodIP = "192.0.2.10"
+	Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+}
+
 var _ = Describe("MarklogicCluster object storage reconciliation", func() {
 	ctx := context.Background()
+
+	It("retries a pre-existing Secret only after the bootstrap Service is owned", func() {
+		const ns = "os-bootstrap"
+		createNamespace(ctx, ns)
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "os-azure"},
+			StringData: map[string]string{"storageAccount": "test-account", "storageKey": "SECRET-VALUE-dummy"},
+		}
+		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+		cluster := objectStorageTestCluster(ns, "startup", func(c *marklogicv1.MarklogicCluster) {
+			c.Spec.ObjectStorage = &marklogicv1.ObjectStorageConfig{Azure: &marklogicv1.AzureObjectStorage{SecretName: secret.Name}}
+		})
+		// Block only the governing Service while both real controllers run.
+		blocker := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: cluster.Spec.MarkLogicGroups[0].Name},
+			Spec:       corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Ports: []corev1.ServicePort{{Port: 8002}}},
+		}
+		Expect(k8sClient.Create(ctx, blocker)).To(Succeed())
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		key := client.ObjectKeyFromObject(cluster)
+		const timeout, poll = 45 * time.Second, 250 * time.Millisecond
+		Eventually(func(g Gomega) {
+			current := &marklogicv1.MarklogicCluster{}
+			g.Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
+			g.Expect(current.Status.ObjectStorage).NotTo(BeNil())
+			g.Expect(current.Status.ObjectStorage.Azure).NotTo(BeNil())
+			g.Expect(current.Status.ObjectStorage.Azure.Reason).To(Equal(marklogicv1.ObjectStorageReasonBootstrapNotReady))
+			group := &marklogicv1.MarklogicGroup{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(blocker), group)).To(Succeed())
+			g.Expect(metav1.IsControlledBy(group, current)).To(BeTrue())
+		}, timeout, poll).Should(Succeed())
+		Expect(objectStorageStub.count("azure")).To(BeZero())
+		live := &corev1.Service{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(blocker), live)).To(Succeed())
+		Expect(live.UID).To(Equal(blocker.UID))
+		Expect(live.OwnerReferences).To(BeEmpty())
+		Expect(live.Spec.Selector).To(BeEmpty())
+
+		// Remove only the fixture. Recovery must not require a Secret edit.
+		Expect(k8sClient.Delete(ctx, blocker, client.Preconditions{UID: &blocker.UID})).To(Succeed())
+		createObjectStorageBootstrapPod(ctx, cluster, "azure")
+		Eventually(func(g Gomega) {
+			current := &marklogicv1.MarklogicCluster{}
+			g.Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
+			ok, reason := testutils.ObjectStorageReady(current, testutils.ObjectStorageAzure, testutils.SecretMeta{
+				Name: secret.Name, UID: string(secret.UID), ResourceVersion: secret.ResourceVersion,
+			})
+			g.Expect(ok).To(BeTrue(), reason)
+		}, timeout, poll).Should(Succeed())
+		Expect(objectStorageStub.count("azure")).To(Equal(1))
+	})
 
 	It("reconciles through real Secret and cluster watches", func() {
 		const ns = "os-watch"
@@ -366,19 +457,32 @@ var _ = Describe("MarklogicCluster object storage reconciliation", func() {
 			return current.Status.ObjectStorage.AWS
 		}
 		// Every poll fetches the current cluster and Secret metadata.
-		ready := func() bool {
+		notReadyReason := func() string {
 			current := &marklogicv1.MarklogicCluster{}
 			secret := &corev1.Secret{}
 			if k8sClient.Get(ctx, key, current) != nil || k8sClient.Get(ctx, secretKey, secret) != nil {
-				return false
+				return "cluster or provider Secret unavailable"
 			}
-			ok, _ := testutils.ObjectStorageReady(current, testutils.ObjectStorageAWS, testutils.SecretMeta{Name: secret.Name, UID: string(secret.UID), ResourceVersion: secret.ResourceVersion})
-			return ok
+			ok, reason := testutils.ObjectStorageReady(current, testutils.ObjectStorageAWS, testutils.SecretMeta{Name: secret.Name, UID: string(secret.UID), ResourceVersion: secret.ResourceVersion})
+			if ok {
+				return ""
+			}
+			if status := current.Status.ObjectStorage; status != nil && status.AWS != nil {
+				return reason + " (" + string(status.AWS.Reason) + ")"
+			}
+			return reason
 		}
 		const timeout, poll = 45 * time.Second, 250 * time.Millisecond
 
 		By("reporting a missing Secret")
 		Eventually(awsEntry, timeout, poll).Should(And(Not(BeNil()), HaveField("Reason", marklogicv1.ObjectStorageReasonSecretNotFound)))
+
+		// SecretNotFound can be reported before the group controller creates
+		// the bootstrap Service. Isolate the Secret event from that startup
+		// race, and verify that the real controllers established ownership.
+		By("waiting for the owned bootstrap group, headless Service and StatefulSet")
+		createObjectStorageBootstrapPod(ctx, cluster, "aws")
+		Expect(objectStorageStub.count("aws")).To(BeZero())
 
 		By("applying when the Secret is created")
 		secret := &corev1.Secret{
@@ -386,7 +490,7 @@ var _ = Describe("MarklogicCluster object storage reconciliation", func() {
 			StringData: map[string]string{"accessKey": "SECRET-VALUE-ak-1", "secretKey": "SECRET-VALUE-sk-1"},
 		}
 		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
-		Eventually(ready, timeout, poll).Should(BeTrue())
+		Eventually(notReadyReason, timeout, poll).Should(BeEmpty())
 		Expect(objectStorageStub.count("aws")).To(Equal(1))
 		applied := awsEntry().DeepCopy()
 
@@ -394,7 +498,7 @@ var _ = Describe("MarklogicCluster object storage reconciliation", func() {
 		Expect(k8sClient.Get(ctx, secretKey, secret)).To(Succeed())
 		secret.Annotations = map[string]string{"touched": "1"}
 		Expect(k8sClient.Update(ctx, secret)).To(Succeed())
-		Eventually(ready, timeout, poll).Should(BeTrue())
+		Eventually(notReadyReason, timeout, poll).Should(BeEmpty())
 		Expect(objectStorageStub.count("aws")).To(Equal(1))
 		Expect(awsEntry().LastAppliedTime.Equal(applied.LastAppliedTime)).To(BeTrue())
 		Expect(*awsEntry().AppliedSecret).To(Equal(*applied.AppliedSecret))
@@ -404,7 +508,7 @@ var _ = Describe("MarklogicCluster object storage reconciliation", func() {
 		secret.Data = map[string][]byte{"accessKey": []byte("SECRET-VALUE-ak-2"), "secretKey": []byte("SECRET-VALUE-sk-2")}
 		Expect(k8sClient.Update(ctx, secret)).To(Succeed())
 		Eventually(func() int { return objectStorageStub.count("aws") }, timeout, poll).Should(Equal(2))
-		Eventually(ready, timeout, poll).Should(BeTrue())
+		Eventually(notReadyReason, timeout, poll).Should(BeEmpty())
 		Expect(awsEntry().AppliedFingerprint).NotTo(Equal(applied.AppliedFingerprint))
 
 		By("detaching after an eligible deletion")
@@ -418,7 +522,7 @@ var _ = Describe("MarklogicCluster object storage reconciliation", func() {
 			StringData: map[string]string{"accessKey": "SECRET-VALUE-ak-2", "secretKey": "SECRET-VALUE-sk-2"},
 		}
 		Expect(k8sClient.Create(ctx, recreated)).To(Succeed())
-		Eventually(ready, timeout, poll).Should(BeTrue())
+		Eventually(notReadyReason, timeout, poll).Should(BeEmpty())
 		Expect(objectStorageStub.count("aws")).To(Equal(3))
 
 		By("retrying a failed provider through the reconcile-request annotation without rolling pods")
@@ -432,7 +536,7 @@ var _ = Describe("MarklogicCluster object storage reconciliation", func() {
 		Expect(k8sClient.Get(ctx, key, cluster)).To(Succeed())
 		cluster.Annotations = map[string]string{"marklogic.progress.com/reconcile-request": "1"}
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
-		Eventually(ready, timeout, poll).Should(BeTrue())
+		Eventually(notReadyReason, timeout, poll).Should(BeEmpty())
 
 		group := &marklogicv1.MarklogicGroup{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "dnode"}, group)).To(Succeed())

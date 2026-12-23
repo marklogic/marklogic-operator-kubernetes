@@ -86,17 +86,16 @@ func TestMlClusterWithEdnode(t *testing.T) {
 	// Setup for MarklogicCluster creation
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
-		namespace := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   mlClusterNs,
-				Labels: namespaceLabels(),
-			},
-		}
-		if err := client.Resources().Create(ctx, namespace); err != nil && !apierrors.IsAlreadyExists(err) {
-			t.Fatalf("Failed to create namespace: %s", err)
-		}
-		if p := e2eutils.RunCommand("kubectl -n ednode delete secret ml-admin-secrets --ignore-not-found=true"); p.Err() != nil {
-			t.Logf("Warning: failed deleting existing ml-admin-secrets: %s", p.Result())
+		if isEKS() {
+			createFixtureNamespace(ctx, t, client, mlClusterNs)
+		} else {
+			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: mlClusterNs, Labels: namespaceLabels()}}
+			if err := client.Resources().Create(ctx, namespace); err != nil && !apierrors.IsAlreadyExists(err) {
+				t.Fatalf("Failed to create namespace: %s", err)
+			}
+			if p := e2eutils.RunCommand("kubectl -n ednode delete secret ml-admin-secrets --ignore-not-found=true"); p.Err() != nil {
+				t.Logf("Warning: failed deleting existing ml-admin-secrets: %s", p.Result())
+			}
 		}
 
 		p := e2eutils.RunCommand("kubectl -n ednode create secret generic ml-admin-secrets --from-literal=username=admin --from-literal=password=Admin@8001 ")
@@ -215,7 +214,7 @@ func TestMlClusterWithEdnode(t *testing.T) {
 	})
 
 	// Using feature.Teardown to clean up
-	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	localFixtureTeardown(feature, func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client := c.Client()
 		if err := client.Resources(mlClusterNs).Delete(ctx, mlcluster); err != nil {
 			t.Fatalf("Failed to delete MarklogicCluster: %s", err)

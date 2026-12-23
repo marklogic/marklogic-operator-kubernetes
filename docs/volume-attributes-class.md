@@ -123,7 +123,7 @@ metadata:
 spec:
   auth:
     secretName: ml-admin
-  image: progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6
+  image: progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0
   serviceAccountName: marklogic-workload
   updateStrategy: OnDelete
   hugePages:
@@ -175,7 +175,7 @@ spec:
   name: vac-group
   replicas: 1
   secretName: ml-admin
-  image: progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6
+  image: progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0
   serviceAccountName: marklogic-workload
   updateStrategy: OnDelete
   hugePages:
@@ -272,6 +272,13 @@ Historical StatefulSet claim templates remain unchanged. New replicas receive
 the latest effective selection; retained claims are reused, not replaced. Only
 active, verified operator-managed claims are modified. Externally supplied PVCs
 under `additionalVolumes` are not managed by this feature.
+
+Claims retained by a scale-down under operator 1.3.x carry no ownership record.
+While a selection differs from the StatefulSet's claim template, a scale-up that
+would reuse such a claim is held rather than attaching an unverified volume.
+After upgrading, scale those groups back up and verify the reused data before
+selecting a class; if a scale-up is already held, remove the selection, scale
+up, and then select the class again.
 
 Removing or emptying the selection stops future VAC management; it does **not**
 clear an existing PVC reference, revert cloud performance, or cancel native work.

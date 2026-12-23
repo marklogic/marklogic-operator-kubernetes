@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	DefaultImage = "progressofficial/marklogic-db:12.0.3-ubi9-rootless-2.2.6"
+	DefaultImage = "progressofficial/marklogic-db:12.1.1-ubi9-rootless-2.4.0"
 	DefaultName  = "marklogic"
 )
 
